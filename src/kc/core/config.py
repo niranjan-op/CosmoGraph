@@ -68,6 +68,7 @@ class Settings(DbSettings):
     research_min_new_findings_per_wave: int = 1
     research_plan_drafts_per_day: int = 3
     research_monthly_runs: int = 1
+    research_checkpoint_pool_size: int = 4
     research_heartbeat_timeout_seconds: int = 60
     research_lease_seconds: int = 90
     # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;

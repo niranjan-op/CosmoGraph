@@ -288,9 +288,7 @@ async def test_research_and_artifact_background_never_store_user_secrets_in_jobs
 
     proj_id = str(uuid.uuid4())
     user_id = str(uuid.uuid4())
-    run_id = str(uuid.uuid4())
     enqueued_calls: list[dict] = []
-    detached_research: list[dict] = []
     detached_artifacts: list[dict] = []
 
     class FakeSession:
@@ -312,25 +310,16 @@ async def test_research_and_artifact_background_never_store_user_secrets_in_jobs
     async def fake_member(*_a, **_kw):
         return "owner"
 
-    async def fake_create_run(*_a, **_kw):
-        return {"run_uuid": run_id, "status": "running", "search_source": "serpapi"}
-
     async def fake_enqueue(_sess, **kwargs):
         enqueued_calls.append(kwargs)
         return str(uuid.uuid4())
-
-    def fake_launch_research(**kwargs):
-        detached_research.append(kwargs)
-        return None
 
     def fake_launch_artifact(**kwargs):
         detached_artifacts.append(kwargs)
         return None
 
     monkeypatch.setattr(main, "_ensure_member", fake_member)
-    monkeypatch.setattr(main, "create_research_run", fake_create_run)
     monkeypatch.setattr(main, "enqueue_job", fake_enqueue)
-    monkeypatch.setattr(main, "launch_detached_research_run", fake_launch_research)
     monkeypatch.setattr(main, "launch_detached_artifact_job", fake_launch_artifact)
     monkeypatch.setattr(main, "_has_background_worker", lambda: True)
     main.app.dependency_overrides[get_current_user] = override_user
@@ -340,14 +329,6 @@ async def test_research_and_artifact_background_never_store_user_secrets_in_jobs
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=main.app), base_url="http://test"
         ) as client:
-            r1 = await client.post(
-                f"/projects/{proj_id}/research/runs",
-                headers={"X-SerpApi-Key": "SECRET_SERP_XYZ", "X-LLM-Api-Key": "SECRET_LLM_ABC"},
-                json={"question": "Investigate caching", "mode": "byok", "auto_run": True},
-            )
-            assert r1.status_code == 200
-            assert r1.json().get("job_uuid")
-
             r2 = await client.post(
                 f"/projects/{proj_id}/artifacts",
                 headers={"X-LLM-Api-Key": "SECRET_LLM_ABC"},
@@ -360,8 +341,6 @@ async def test_research_and_artifact_background_never_store_user_secrets_in_jobs
         serialized = json.dumps(enqueued_calls)
         assert "SECRET_SERP_XYZ" not in serialized
         assert "SECRET_LLM_ABC" not in serialized
-        assert len(detached_research) == 1
-        assert detached_research[0]["serp_api_key"] == "SECRET_SERP_XYZ"
         assert len(detached_artifacts) == 1
         assert detached_artifacts[0]["byok_api_key"] == "SECRET_LLM_ABC"
     finally:

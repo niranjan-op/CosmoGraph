@@ -361,7 +361,6 @@ def test_bare_8_hex_chunk_prefix_removed():
 
 def test_strengthened_prompts_include_cot_tot_cove_and_onboarding():
     from src.kc.modules.chat.prompts import (
-        RESEARCH_PLAN_SYSTEM_PROMPT,
         SIMPLE_AGENT_SYSTEM_PROMPT,
         build_reasoning_effort_directive,
     )
@@ -373,7 +372,6 @@ def test_strengthened_prompts_include_cot_tot_cove_and_onboarding():
     assert "<conversation_and_onboarding>" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "<workspace_manifest>" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "Breaking Down Every Point in Detail" not in SIMPLE_AGENT_SYSTEM_PROMPT
-    assert "SURE" in RESEARCH_PLAN_SYSTEM_PROMPT and "IMPOSSIBLE" in RESEARCH_PLAN_SYSTEM_PROMPT
 
     low_dir = build_reasoning_effort_directive("low")
     med_dir = build_reasoning_effort_directive("medium")

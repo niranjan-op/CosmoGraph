@@ -162,6 +162,7 @@ async def _run_attempt(
     model: BaseChatModel,
     session: AsyncSession | None,
     emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+    meter_standalone: bool = False,
 ) -> tuple[FindingsV1 | None, int, str | None]:
     max_tool_calls = max(0, int(task.budget.max_tool_calls))
     attempt_ctx.max_tool_calls = max_tool_calls
@@ -194,7 +195,9 @@ async def _run_attempt(
             runnable = model.bind_tools(active_tools, tool_choice="any")
 
         try:
-            reply = await ainvoke_metered(runnable, msgs, session=session)
+            reply = await ainvoke_metered(
+                runnable, msgs, session=session, meter_standalone=meter_standalone
+            )
         except Exception as exc:
             if "tool_choice" not in str(exc).lower() or tool_choice_relaxed:
                 raise
@@ -202,7 +205,9 @@ async def _run_attempt(
             relaxed = model.bind_tools(active_tools)
             if use_all:
                 bound_all = relaxed
-            reply = await ainvoke_metered(relaxed, msgs, session=session)
+            reply = await ainvoke_metered(
+                relaxed, msgs, session=session, meter_standalone=meter_standalone
+            )
         llm_calls += 1
         return reply
 
@@ -277,6 +282,7 @@ async def run_subagent(
     model_factory: Callable[[Literal["subagent", "subagent_escalated"]], BaseChatModel],
     session: AsyncSession | None,
     emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+    meter_standalone: bool = False,
 ) -> SubagentOutcome:
     """Run one research sub-agent task with fixed harness, single escalation retry, and ledger verification."""
     system_prompt = build_subagent_system_prompt(task.specialty)
@@ -293,6 +299,7 @@ async def run_subagent(
         model=model,
         session=session,
         emit=emit,
+        meter_standalone=meter_standalone,
     )
     total_llm_calls = calls_1
     active_ctx = ctx
@@ -314,6 +321,7 @@ async def run_subagent(
             model=escalated_model,
             session=session,
             emit=emit,
+            meter_standalone=meter_standalone,
         )
         total_llm_calls += calls_2
         active_ctx = retry_ctx

@@ -4,7 +4,7 @@ SSE streaming, window-bound deep research, chat-to-decision proposals, conflict 
 versioned artifacts, and FastAPI routes."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
 import logging
 import socket
@@ -14,11 +14,10 @@ import uuid
 import httpx
 import pytest
 
-from src.kc.core.llm import clear_redacted_secrets_for_tests, register_secret_for_redaction
+from src.kc.core.llm import clear_redacted_secrets_for_tests
 from src.kc.modules.artifacts.service import generate_project_artifact
 from src.kc.modules.chat import agent, byok, citations, tools as chat_tools
 from src.kc.modules.graph import conflicts, proposals, read_tools
-from src.kc.modules.research import service as research_svc
 from src.kc.modules.search import graph_rag
 from src.kc.modules.usage import service as usage_svc
 from src.kc.modules.websearch import fetch as web_fetch, service as web_svc
@@ -528,294 +527,6 @@ async def test_query_rewriter_citation_scoping_and_agent_turn(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 6. Window-Bound Deep Research Checkpointing & Heartbeat Auto-Pause (D021)
-# ---------------------------------------------------------------------------
-
-
-class FakeResearchSession:
-    def __init__(self) -> None:
-        self.run: dict | None = None
-
-    async def execute(self, stmt, params=None):
-        sql = " ".join(str(stmt).split())
-        p = params or {}
-
-        if "SELECT run_uuid FROM research_runs WHERE user_uuid = :u AND status IN" in sql:
-            active_id = self.run["run_uuid"] if (self.run and self.run["status"] in ("planned", "running")) else None
-            return FakeScalarResult(one_or_none=active_id)
-
-        if "INSERT INTO conversations" in sql:
-            return FakeScalarResult(
-                mapping={
-                    "convo_uuid": str(uuid.uuid4()),
-                    "project_uuid": p["p"],
-                    "created_by": p["u"],
-                    "title": p["t"],
-                    "visibility": p["v"],
-                    "created_at": datetime.now(timezone.utc),
-                    "updated_at": datetime.now(timezone.utc),
-                }
-            )
-
-        if "INSERT INTO research_runs" in sql:
-            self.run = {
-                "run_uuid": str(uuid.uuid4()),
-                "project_uuid": p["p"],
-                "convo_uuid": p["c"],
-                "user_uuid": p["u"],
-                "question": p["q"],
-                "plan": json.loads(p["plan"]),
-                "status": "running",
-                "mode": p["mode"],
-                "search_source": p["ss"],
-                "searches_used": 0,
-                "search_budget": p["sb"],
-                "steps_used": 0,
-                "runner_id": p["rid"],
-                "lease_until": p["lease"],
-                "last_heartbeat_at": p["hb"],
-                "expires_at": p["exp"],
-                "finished_at": None,
-            }
-            return FakeScalarResult(mapping=self.run)
-
-        if "SELECT * FROM research_runs WHERE run_uuid = :r AND user_uuid = :u" in sql:
-            return FakeScalarResult(mapping=self.run)
-
-        if "UPDATE research_runs SET status = 'paused', updated_at = now()" in sql:
-            assert self.run is not None
-            self.run["status"] = "paused"
-            return FakeScalarResult(mapping=self.run)
-
-        if "UPDATE research_runs SET status = CASE WHEN status = 'completed'" in sql:
-            assert self.run is not None
-            if self.run["status"] != "completed":
-                self.run["status"] = "running"
-            self.run["runner_id"] = p["rid"]
-            self.run["last_heartbeat_at"] = p["hb"]
-            self.run["lease_until"] = p["lease"]
-            return FakeScalarResult(mapping=self.run)
-
-        if "UPDATE research_runs SET plan = CAST(:plan AS jsonb)" in sql:
-            assert self.run is not None
-            self.run["plan"] = json.loads(p["plan"])
-            self.run["status"] = p["st"]
-            if "ss" in p:
-                self.run["search_source"] = p["ss"]
-            self.run["searches_used"] = p["su"]
-            self.run["steps_used"] = p["steps"]
-            self.run["runner_id"] = p["rid"]
-            self.run["lease_until"] = p["lease"]
-            hb_val = p.get("hb") or datetime.now(timezone.utc)
-            prev_hb = self.run.get("last_heartbeat_at")
-            self.run["last_heartbeat_at"] = max(prev_hb, hb_val) if prev_hb else hb_val
-            if p["st"] == "completed":
-                self.run["finished_at"] = p.get("hb") or datetime.now(timezone.utc)
-            return FakeScalarResult(mapping=self.run)
-
-        return FakeScalarResult()
-
-
-async def test_deep_research_lease_heartbeat_pause_and_checkpoint_resume(monkeypatch):
-    sess = FakeResearchSession()
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(
-            aio=SimpleNamespace(
-                interactions=SimpleNamespace(
-                    create=lambda **kw: _async_val(SimpleNamespace(output_text='{"sub_questions": ["Sub Q1", "Sub Q2"]}'))
-                )
-            )
-        ),
-    )
-
-    # First create succeeds; second simultaneous active run fails (max 1 active run/user)
-    monkeypatch.setattr(
-        research_svc,
-        "check_and_consume_quota",
-        lambda *a, **kw: _async_val("ev-research-1"),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_generate_sub_questions",
-        lambda *a, **kw: _async_val(["Sub Q1", "Sub Q2"]),
-    )
-    run = await research_svc.create_research_run(
-        sess,  # type: ignore[arg-type]
-        project_uuid="p1",
-        user_uuid="u1",
-        question="Analyze system scalability",
-        mode="byok",
-        byok_api_key="byok_test_key_123456",
-        runner_id="tab-1",
-    )
-    assert run["status"] == "running"
-    assert len(run["plan"]["sub_questions"]) == 2
-
-    with pytest.raises(research_svc.ActiveResearchRunLimitError):
-        await research_svc.create_research_run(
-            sess,  # type: ignore[arg-type]
-            project_uuid="p1",
-            user_uuid="u1",
-            question="Second run",
-            mode="byok",
-            byok_api_key="byok_test_key_123456",
-            runner_id="tab-2",
-        )
-
-    # Second tab cannot step while tab-1 lease is active
-    with pytest.raises(research_svc.ResearchLeaseConflictError):
-        await research_svc.step_research_run(
-            sess,  # type: ignore[arg-type]
-            run_uuid=run["run_uuid"],
-            user_uuid="u1",
-            runner_id="tab-2",
-            byok_api_key="byok_test_key_123456",
-        )
-
-    # Step 1 completes on tab-1
-    monkeypatch.setattr(
-        graph_rag,
-        "retrieve_context",
-        lambda **kw: _async_val({"chunks": [{"chunk_id": "c1", "doc_uuid": "d1", "text": "Evidence"}], "graph": {"nodes": []}, "embed_queries": 1}),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_synthesize_step_summary",
-        lambda **kw: _async_val("Completed sub-question summary."),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_synthesize_final_report",
-        lambda **kw: _async_val({"report": "# Final Report", "citations": {"chunk_ids": ["c1"], "node_uuids": [], "urls": []}, "citation_details": []}),
-    )
-
-    after_step_1 = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        byok_api_key="byok_test_key_123456",
-    )
-    assert after_step_1["steps_used"] == 1
-    assert after_step_1["status"] == "running"
-    assert after_step_1["plan"]["sub_questions"][0]["status"] == "completed"
-    assert after_step_1["plan"]["sub_questions"][1]["status"] == "pending"
-
-    # Simulate stale heartbeat (> 60s) -> auto-pauses at step boundary instead of executing step 2
-    assert sess.run is not None
-    sess.run["last_heartbeat_at"] = datetime.now(timezone.utc) - timedelta(seconds=90)
-    paused = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        byok_api_key="byok_test_key_123456",
-    )
-    assert paused["status"] == "paused"
-    assert paused["steps_used"] == 1
-
-    # Resume with new tab runner_id and finish remaining step without repeating Sub Q1
-    resumed = await research_svc.resume_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-2",
-    )
-    assert resumed["status"] == "running"
-    finished = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-2",
-        byok_api_key="byok_test_key_123456",
-    )
-    assert finished["status"] == "completed"
-    assert finished["steps_used"] == 2
-    assert finished["plan"]["final_report"]["report"] == "# Final Report"
-
-
-async def test_deep_research_slow_step_advances_heartbeat_past_tx_start(monkeypatch):
-    """Steps exceeding 60s must advance last_heartbeat_at to completion time, not tx start now()."""
-    clock = {"now": datetime(2026, 11, 14, 16, 41, 38, tzinfo=timezone.utc)}
-
-    class FakeDateTime:
-        @staticmethod
-        def now(tz=None):
-            return clock["now"] if tz else clock["now"].replace(tzinfo=None)
-
-    monkeypatch.setattr(research_svc, "datetime", FakeDateTime)
-
-    class TxTimestampSession(FakeResearchSession):
-        async def execute(self, stmt, params=None):
-            sql = " ".join(str(stmt).split())
-            if "UPDATE research_runs SET plan = CAST(:plan AS jsonb)" in sql:
-                # Guard against Postgres now() backdating last_heartbeat_at across long LLM/RAG calls.
-                assert "last_heartbeat_at = now()" not in sql
-                assert (params or {}).get("hb") == clock["now"]
-            return await super().execute(stmt, params)
-
-    sess = TxTimestampSession()
-    monkeypatch.setattr(
-        research_svc,
-        "_generate_sub_questions",
-        lambda *a, **kw: _async_val(["Sub Q1", "Sub Q2"]),
-    )
-    monkeypatch.setattr(
-        graph_rag,
-        "retrieve_context",
-        lambda **kw: _async_val({"chunks": [], "graph": {"nodes": []}, "embed_queries": 1}),
-    )
-
-    async def slow_synthesis(**kw):
-        # Simulate slow step (85s > 60s research_heartbeat_timeout_seconds)
-        clock["now"] = clock["now"] + timedelta(seconds=85)
-        return "Completed slow step summary."
-
-    monkeypatch.setattr(research_svc, "_synthesize_step_summary", slow_synthesis)
-    monkeypatch.setattr(
-        research_svc,
-        "_synthesize_final_report",
-        lambda **kw: _async_val({"report": "# Done", "citations": {}, "citation_details": []}),
-    )
-
-    run = await research_svc.create_research_run(
-        sess,  # type: ignore[arg-type]
-        project_uuid="p1",
-        user_uuid="u1",
-        question="Long slow deep research test",
-        mode="byok",
-        byok_api_key="byok_test_key_123456",
-        runner_id="tab-1",
-    )
-
-    step1 = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        byok_api_key="byok_test_key_123456",
-    )
-    assert step1["status"] == "running"
-    assert step1["steps_used"] == 1
-    assert step1["last_heartbeat_at"] == clock["now"].isoformat()
-
-    # Step 2 starts 1s after Step 1 finishes: must continue to completion rather than pausing
-    clock["now"] = clock["now"] + timedelta(seconds=1)
-    step2 = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        byok_api_key="byok_test_key_123456",
-    )
-    assert step2["status"] == "completed"
-    assert step2["steps_used"] == 2
-    assert step2["plan"]["final_report"]["report"] == "# Done"
-
-
-# ---------------------------------------------------------------------------
 # 7. Proposals, Conflict Detector & Versioned Artifacts (T089, T099, T100)
 # ---------------------------------------------------------------------------
 
@@ -1045,11 +756,6 @@ async def test_fastapi_agentic_routes(monkeypatch):
 
     monkeypatch.setattr(
         main,
-        "step_research_run",
-        lambda *a, **kw: _async_fail(research_svc.ResearchLeaseConflictError("Another tab active")),
-    )
-    monkeypatch.setattr(
-        main,
         "run_agentic_turn",
         lambda *a, **kw: _async_fail(
             usage_svc.QuotaExceededError(
@@ -1076,13 +782,6 @@ async def test_fastapi_agentic_routes(monkeypatch):
             usage = await ac.get("/usage")
             assert usage.status_code == 200
             assert usage.json()["daily_used"]["llm_call"] == 3
-
-            # Lease conflict returns 409
-            step_resp = await ac.post(
-                f"/projects/{proj_id}/research/runs/{run_id}/step",
-                json={"runner_id": "tab-2"},
-            )
-            assert step_resp.status_code == 409
 
             # QuotaExceeded returns 429 with structured code + byok_available
             q_resp = await ac.post(
@@ -1833,97 +1532,6 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
     clear_redacted_secrets_for_tests()
 
 
-async def test_deep_research_serpapi_resume_and_error_reporting(monkeypatch):
-    sess = FakeResearchSession()
-    assert not hasattr(research_svc.settings, "serpapi_api_key")
-    monkeypatch.setattr(research_svc.settings, "openrouter_api_key", "or_dummy_key")
-    monkeypatch.setattr(
-        research_svc,
-        "check_and_consume_quota",
-        lambda *a, **kw: _async_val("ev-research-1"),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_generate_sub_questions",
-        lambda *a, **kw: _async_val(["Sub Q1", "Sub Q2"]),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "compute_source_scope",
-        lambda *a, **kw: _async_val((["d1"], [], {"d1": {"doc_uuid": "d1", "filename": "notes.md"}})),
-    )
-    monkeypatch.setattr(
-        graph_rag,
-        "retrieve_context",
-        lambda **kw: _async_val({"chunks": [], "graph": {"nodes": []}, "embed_queries": 1}),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_synthesize_step_summary",
-        lambda **kw: _async_val("Step done."),
-    )
-    monkeypatch.setattr(
-        research_svc,
-        "_synthesize_final_report",
-        lambda **kw: _async_val({"report": "# Final", "citations": {"chunk_ids": [], "node_uuids": [], "urls": []}, "citation_details": []}),
-    )
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(create=lambda **kw: _async_val(SimpleNamespace(output_text=""))))),
-    )
-
-    # Created without SerpApi -> search_source="none" with clear search_note in plan
-    run = await research_svc.create_research_run(
-        sess,  # type: ignore[arg-type]
-        project_uuid="p1",
-        user_uuid="u1",
-        question="Analyze frameworks",
-        mode="managed",
-        serp_api_key=None,
-        runner_id="tab-1",
-    )
-    assert run["search_source"] == "none"
-    assert "SerpApi" in run["plan"]["search_note"]
-
-    # Step 1 supplies a SerpApi key after run creation -> still executes SerpApi & upgrades search_source
-    async def ok_serp(session, *, query, **kwargs):
-        return {
-            "source": "serpapi",
-            "cached": False,
-            "results": [{"title": "Ref", "url": "https://example.com/ref", "snippet": "Facts"}],
-            "queries_metered": 1,
-        }
-
-    monkeypatch.setattr(research_svc, "route_and_execute_web_search", ok_serp)
-    step1 = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        serp_api_key="serp_added_later_123",
-    )
-    assert step1["search_source"] == "serpapi"
-    assert step1["searches_used"] == 1
-    assert step1["plan"]["findings"][0]["search_source"] == "serpapi"
-
-    # Step 2 fails SerpApi -> finding records search_error visibly instead of silent drop
-    monkeypatch.setattr(
-        research_svc,
-        "route_and_execute_web_search",
-        lambda *a, **kw: _async_fail(RuntimeError("SerpApi HTTP 401: Invalid API key")),
-    )
-    step2 = await research_svc.step_research_run(
-        sess,  # type: ignore[arg-type]
-        run_uuid=run["run_uuid"],
-        user_uuid="u1",
-        runner_id="tab-1",
-        serp_api_key="serp_bad_later_123",
-    )
-    assert step2["status"] == "completed"
-    assert "Invalid API key" in step2["plan"]["findings"][1]["search_error"]
-
-
 async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch):
     import main
     from src.kc.core.auth import get_current_user
@@ -1932,7 +1540,6 @@ async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch)
     user_id = str(uuid.uuid4())
     proj_id = str(uuid.uuid4())
     convo_id = str(uuid.uuid4())
-    run_id = str(uuid.uuid4())
     captured: list[tuple[str, str | None, object]] = []
 
     class RouteSession:
@@ -1966,77 +1573,40 @@ async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch)
     async def override_sess():
         yield RouteSession()
 
-    async def fake_create_run(session, **kw):
-        captured.append(("create_run", kw.get("serp_api_key"), None))
-        return {"run_uuid": run_id, "status": "running", "search_source": "serpapi"}
-
-    async def fake_step_run(session, **kw):
-        captured.append(("step_run", kw.get("serp_api_key"), kw.get("search_limits_override")))
-        return {"run_uuid": run_id, "status": "completed", "search_source": "serpapi"}
-
     async def fake_agent_turn(**kw):
         captured.append(("agent_turn", kw.get("serp_api_key"), kw.get("research_mode")))
         return {"answer": "ok", "citations": {}, "metrics": {}}
 
     main.app.dependency_overrides[get_current_user] = override_user
     main.app.dependency_overrides[get_session] = override_sess
-    monkeypatch.setattr(main, "create_research_run", fake_create_run)
-    monkeypatch.setattr(main, "step_research_run", fake_step_run)
     monkeypatch.setattr(main, "run_agentic_turn", fake_agent_turn)
 
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as ac:
-            hdrs = {"X-SerpApi-Key": "serp_header_value_123"}
-            r_create = await ac.post(
-                f"/projects/{proj_id}/research/runs",
-                headers=hdrs,
-                json={"question": "Research Next.js benchmarks", "convo_uuid": convo_id, "runner_id": "tab-1"},
-            )
-            assert r_create.status_code == 200
-
-            r_step = await ac.post(
-                f"/projects/{proj_id}/research/runs/{run_id}/step",
-                headers=hdrs,
-                json={"runner_id": "tab-1", "search_limits": {"serp_per_hour": 10, "serp_per_day": 25, "serp_per_month": 250}},
-            )
-            assert r_step.status_code == 200
-
             r_msg = await ac.post(
                 f"/projects/{proj_id}/conversations/{convo_id}/messages",
-                headers=hdrs,
+                headers={"X-SerpApi-Key": "serp_header_value_123"},
                 json={"query": "Search web", "research_mode": "web"},
             )
             assert r_msg.status_code == 200
 
             # Legacy hyphenated header also still accepted
             r_legacy = await ac.post(
-                f"/projects/{proj_id}/research/runs",
+                f"/projects/{proj_id}/conversations/{convo_id}/messages",
                 headers={"X-Serp-Api-Key": "serp_legacy_456"},
-                json={"question": "Legacy header check", "convo_uuid": convo_id, "runner_id": "tab-1"},
+                json={"query": "Legacy header check", "research_mode": "web"},
             )
             assert r_legacy.status_code == 200
     finally:
         main.app.dependency_overrides.clear()
 
     assert captured == [
-        ("create_run", "serp_header_value_123", None),
-        ("step_run", "serp_header_value_123", {"serp_per_hour": 10, "serp_per_day": 25, "serp_per_month": 250}),
         ("agent_turn", "serp_header_value_123", "web"),
-        ("create_run", "serp_legacy_456", None),
+        ("agent_turn", "serp_legacy_456", "web"),
     ]
 
 
-async def test_deep_research_web_query_sanitization_and_answer_box_fallback():
-    cleaned = research_svc._format_web_search_query(
-        "What is the ProofPath Next.js architecture as defined in ProofPath Blueprint and final.pdf?"
-    )
-    assert "final.pdf" not in cleaned
-    assert "as defined in" not in cleaned.lower()
-    assert "Next.js" in cleaned
-
-    unchanged = research_svc._format_web_search_query("Compare PostgreSQL pgvector vs Qdrant latency 2025")
-    assert unchanged == "Compare PostgreSQL pgvector vs Qdrant latency 2025"
-
+async def test_serpapi_answer_box_fallback():
     def answer_box_handler(_req: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,

@@ -87,3 +87,5 @@ class ResearchContext:
     excluded_docs: list[str]
     docs_meta: dict[str, dict[str, Any]]
     session: AsyncSession | None = None
+    meter_global: bool = False
+    workspace_manifest: str | None = None

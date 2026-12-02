@@ -143,10 +143,16 @@ async def invoke_structured[TModel: BaseModel](
     messages: list[BaseMessage],
     *,
     session: AsyncSession | None = None,
+    meter_standalone: bool = False,
 ) -> TModel:
     """Invoke `model.with_structured_output(schema)` through `ainvoke_metered` for metering and retries."""
     structured = model.with_structured_output(schema)
-    result = await ainvoke_metered(cast(BaseChatModel, structured), messages, session=session)
+    result = await ainvoke_metered(
+        cast(BaseChatModel, structured),
+        messages,
+        session=session,
+        meter_standalone=meter_standalone,
+    )
     if isinstance(result, schema):
         return result
     if isinstance(result, dict):
@@ -155,6 +161,8 @@ async def invoke_structured[TModel: BaseModel](
 
 
 async def _workspace_manifest(ctx: ResearchContext) -> str:
+    if ctx.workspace_manifest is not None:
+        return ctx.workspace_manifest
     return await build_workspace_manifest(
         ctx.session,
         project_uuid=ctx.project_uuid,
@@ -380,6 +388,7 @@ async def _analyse_node(
                 HumanMessage(content=build_analyse_prompt(state["question"], manifest)),
             ],
             session=ctx.session,
+            meter_standalone=ctx.meter_global,
         )
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="analyse")
@@ -435,6 +444,7 @@ async def _extract_requirements_node(
                 ),
             ],
             session=ctx.session,
+            meter_standalone=ctx.meter_global,
         )
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="extract_requirements")
@@ -481,6 +491,7 @@ async def _plan_node(
                 ),
             ],
             session=ctx.session,
+            meter_standalone=ctx.meter_global,
         )
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="plan")
@@ -533,6 +544,7 @@ async def _validate_node(
                     ),
                 ],
                 session=ctx.session,
+                meter_standalone=ctx.meter_global,
             )
         except AppShutdownError as exc:
             return await _global_cap_command(ctx, exc, return_node="validate")
@@ -712,6 +724,7 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
                 model_factory=_factory,
                 session=ctx.session,
                 emit=_emit_sub,
+                meter_standalone=ctx.meter_global,
             )
     except AppShutdownError as exc:
         await events.emit(
@@ -861,6 +874,7 @@ async def _assess_node(
                 ),
             ],
             session=ctx.session,
+            meter_standalone=ctx.meter_global,
         )
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="assess")
@@ -990,6 +1004,7 @@ async def _write_report_node(
                 ),
             ],
             session=ctx.session,
+            meter_standalone=ctx.meter_global,
         )
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="write_report")
@@ -1071,6 +1086,7 @@ async def _verify_report_node(
                     HumanMessage(content=build_report_verifier_prompt(candidates=candidates, ledger=ledger)),
                 ],
                 session=ctx.session,
+                meter_standalone=ctx.meter_global,
             )
         except AppShutdownError as exc:
             return await _global_cap_command(ctx, exc, return_node="verify_report")

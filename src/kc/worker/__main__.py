@@ -3,10 +3,12 @@ import asyncio
 import logging
 import signal
 import socket
+import sys
 
 from src.kc.core.config import settings
 from src.kc.core.db import engine
 from src.kc.modules.ingestion.parsers.parse import reap
+from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
 from src.kc.worker.runner import run_worker
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -19,6 +21,7 @@ async def main():
     except NotImplementedError:
         pass
 
+    await setup_checkpointer()
     await reap()
     host = socket.gethostname()
     try:
@@ -29,8 +32,12 @@ async def main():
             )
         )
     finally:
+        await close_checkpointer()
         await engine.dispose()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.platform == "win32":
+        asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(main())

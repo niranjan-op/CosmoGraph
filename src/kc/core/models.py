@@ -242,10 +242,16 @@ async def ainvoke_metered(
     messages: list[BaseMessage],
     *,
     session: AsyncSession | None = None,
+    meter_standalone: bool = False,
 ) -> AIMessage:
-    """Invoke a LangChain chat model under concurrency/retry guards and optional global metering."""
+    """Invoke a LangChain chat model under concurrency/retry guards and optional global metering.
+
+    When `session` is provided, meters within that session. When `session` is None and
+    `meter_standalone=True` (e.g. parallel LangGraph sub-agents), calls `consume_global_resource(None, ...)`
+    which uses its own short concurrency-safe DB session.
+    """
     assert_not_shutdown_sync()
-    if session is not None:
+    if session is not None or meter_standalone:
         await consume_global_resource(
             session,
             kind="llm_call",

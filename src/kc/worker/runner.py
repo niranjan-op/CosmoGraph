@@ -14,7 +14,8 @@ from src.kc.modules.ingestion.parsers.parse import (
     reap,
     requeue_without_penalty,
 )
-from src.kc.modules.research.service import run_research_job
+from src.kc.modules.research.checkpoint import setup_checkpointer
+from src.kc.modules.research.service import requeue_due_paused_runs, run_research_job
 from src.kc.modules.usage.budget import (
     AppShutdownError,
     consume_global_resource,
@@ -39,6 +40,11 @@ async def run_worker(
     stop: asyncio.Event | None = None,
 ):
     """Claim and run jobs one at a time. Local dev: poll forever. Cloud Run Job: exit once the queue is empty."""
+    try:
+        await setup_checkpointer()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Worker checkpointer setup skipped/failed: %s", exc)
+
     while not (stop and stop.is_set()):
         try:
             status = await get_circuit_breaker_status(bypass_cache=True)
@@ -50,6 +56,12 @@ async def run_worker(
                 continue
         except Exception as exc:  # noqa: BLE001
             logger.debug("Worker circuit breaker check failed: %s", exc)
+
+        # Scheduler-tick requeue: resume paused managed deep-research runs whose daily reset has passed.
+        try:
+            await requeue_due_paused_runs()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Paused research run requeue check failed: %s", exc)
 
         if exit_when_empty:
             job = await claim(worker_id)

@@ -96,19 +96,13 @@ from src.kc.modules.ingestion.parsers.parse import (
     request_job_cancel,
 )
 from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
+from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.service import (
-    ActiveResearchRunLimitError,
-    ResearchLeaseConflictError,
-    create_research_run,
-    get_research_run,
-    heartbeat_research_run,
-    launch_detached_research_run,
-    list_research_runs,
-    pause_research_run,
-    research_task_registry,
-    resume_research_run,
-    step_research_run,
+    ResearchConflictError,
+    ResearchQuotaError,
+    detached_research_runner,
+    stop_run,
 )
 from src.kc.modules.usage.budget import (
     AppShutdownError,
@@ -132,6 +126,7 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await setup_checkpointer()
     # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
     tasks = (
         [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
@@ -140,11 +135,12 @@ async def lifespan(app: FastAPI):
     )
     yield
     await chat_turn_manager.shutdown()
-    await research_task_registry.shutdown()
+    await detached_research_runner.shutdown()
     await artifact_task_registry.shutdown()
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    await close_checkpointer()
     await engine.dispose()
 
 
@@ -299,8 +295,10 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, ConversationWindowFullError):
         return HTTPException(status_code=409, detail=exc.to_dict())
-    if isinstance(exc, (ResearchLeaseConflictError, ActiveResearchRunLimitError)):
+    if isinstance(exc, ResearchConflictError):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, ResearchQuotaError):
+        return HTTPException(status_code=402, detail=exc.to_dict())
     if isinstance(exc, PermissionError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, LookupError):
@@ -1164,10 +1162,9 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
     payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
     if row["type"] == "research" and payload.get("run_uuid"):
         run_id = str(payload["run_uuid"])
-        research_task_registry.cancel(run_id)
         try:
-            await pause_research_run(session, run_uuid=run_id, user_uuid=str(user["user_uuid"]))
-        except LookupError:
+            await stop_run(session, run_uuid=run_id, user_uuid=str(user["user_uuid"]))
+        except (LookupError, PermissionError):
             pass
     elif row["type"] == "artifact":
         artifact_task_registry.cancel(str(job_uuid))
@@ -1892,282 +1889,8 @@ async def export_conversation_message(
     )
 
 
-# ---------------------------------------------------------------------------
-# Window-Bound Deep Research Runs (D021, T097)
-# ---------------------------------------------------------------------------
-
-
-class CreateResearchRunRequest(BaseModel):
-    question: str = Field(min_length=1)
-    convo_uuid: uuid.UUID | None = None
-    mode: Literal["managed", "byok"] = "managed"
-    model: str | None = None
-    search_budget: int | None = Field(default=None, ge=0, le=20)
-    runner_id: str | None = None
-    base_url: str | None = None
-    search_limits: dict[str, int] | None = None
-    auto_run: bool = False
-
-
 def _has_background_worker() -> bool:
     return bool(settings.run_local_workers or settings.queue_dispatcher == "cloudrun")
-
-
-async def _dispatch_research_run(
-    session: AsyncSession,
-    *,
-    project_uuid: str,
-    user_uuid: str,
-    run_uuid: str,
-    byok_api_key: str | None,
-    serp_api_key: str | None,
-    base_url: str | None,
-    search_limits: dict[str, int] | None,
-) -> str | None:
-    """Queue managed runs in Postgres `jobs` (drained by worker); keep ephemeral BYOK/SerpApi keys in-memory."""
-    has_ephemeral_secrets = bool((byok_api_key or "").strip() or (serp_api_key or "").strip())
-    use_queue_worker = (not has_ephemeral_secrets) and _has_background_worker()
-    job_payload = {
-        "run_uuid": str(run_uuid),
-        "user_uuid": str(user_uuid),
-        "base_url": base_url,
-        "search_limits": search_limits,
-    }
-    job_id: str | None = None
-    if hasattr(session, "execute"):
-        job_id = await enqueue_job(
-            session,
-            project_uuid=str(project_uuid),
-            user_uuid=str(user_uuid),
-            job_type="research",
-            payload=job_payload,
-            idempotency_key=f"research:{run_uuid}",
-            initial_status="queued" if use_queue_worker else "running",
-            locked_by=None if use_queue_worker else "api-detached",
-            stage="queued" if use_queue_worker else "starting",
-        )
-        await session.commit()
-
-    if use_queue_worker:
-        await trigger_worker()
-    else:
-        launch_detached_research_run(
-            run_uuid=str(run_uuid),
-            user_uuid=str(user_uuid),
-            job_id=job_id,
-            byok_api_key=byok_api_key,
-            serp_api_key=serp_api_key,
-            base_url=base_url,
-            search_limits_override=search_limits,
-        )
-    return job_id
-
-
-@app.get("/projects/{project_uuid}/research/runs")
-async def get_project_research_runs(
-    project_uuid: uuid.UUID,
-    user: CurrentUser,
-    session: DBSession,
-    convo_uuid: uuid.UUID | None = Query(default=None),
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    return await list_research_runs(
-        session,
-        project_uuid=str(project_uuid),
-        user_uuid=str(user["user_uuid"]),
-        convo_uuid=str(convo_uuid) if convo_uuid else None,
-    )
-
-
-@app.post("/projects/{project_uuid}/research/runs")
-async def start_research_run(
-    project_uuid: uuid.UUID,
-    body: CreateResearchRunRequest,
-    user: CurrentUser,
-    session: DBSession,
-    x_llm_api_key: str | None = Header(default=None),
-    x_serp_api_key: SerpApiKeyHeader = None,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        run = await create_research_run(
-            session,
-            project_uuid=str(project_uuid),
-            user_uuid=str(user["user_uuid"]),
-            question=body.question,
-            convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
-            mode=body.mode,
-            model=body.model,
-            serp_api_key=x_serp_api_key,
-            byok_api_key=x_llm_api_key,
-            base_url=body.base_url,
-            search_budget=body.search_budget,
-            runner_id=body.runner_id,
-        )
-        await session.commit()
-        if body.auto_run:
-            job_id = await _dispatch_research_run(
-                session,
-                project_uuid=str(project_uuid),
-                user_uuid=str(user["user_uuid"]),
-                run_uuid=str(run["run_uuid"]),
-                byok_api_key=x_llm_api_key,
-                serp_api_key=x_serp_api_key,
-                base_url=body.base_url,
-                search_limits=body.search_limits,
-            )
-            run = {**run, "job_uuid": job_id}
-        return run
-    except Exception as exc:  # noqa: BLE001
-        await session.rollback()
-        _raise_domain_http_error(exc)
-
-
-@app.get("/projects/{project_uuid}/research/runs/{run_uuid}")
-async def read_research_run(
-    project_uuid: uuid.UUID,
-    run_uuid: uuid.UUID,
-    user: CurrentUser,
-    session: DBSession,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        return await get_research_run(session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"]))
-    except Exception as exc:  # noqa: BLE001
-        _raise_domain_http_error(exc)
-
-
-class RunnerLeaseRequest(BaseModel):
-    runner_id: str = Field(min_length=1)
-    base_url: str | None = None
-    search_limits: dict[str, int] | None = None
-    auto_run: bool = False
-
-
-@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/heartbeat")
-async def heartbeat_run(
-    project_uuid: uuid.UUID,
-    run_uuid: uuid.UUID,
-    body: RunnerLeaseRequest,
-    user: CurrentUser,
-    session: DBSession,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        res = await heartbeat_research_run(
-            session,
-            run_uuid=str(run_uuid),
-            user_uuid=str(user["user_uuid"]),
-            runner_id=body.runner_id,
-        )
-        await session.commit()
-        return res
-    except Exception as exc:  # noqa: BLE001
-        await session.rollback()
-        _raise_domain_http_error(exc)
-
-
-@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/step")
-async def execute_research_step(
-    project_uuid: uuid.UUID,
-    run_uuid: uuid.UUID,
-    body: RunnerLeaseRequest,
-    user: CurrentUser,
-    session: DBSession,
-    x_llm_api_key: str | None = Header(default=None),
-    x_serp_api_key: SerpApiKeyHeader = None,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        res = await step_research_run(
-            session,
-            run_uuid=str(run_uuid),
-            user_uuid=str(user["user_uuid"]),
-            runner_id=body.runner_id,
-            byok_api_key=x_llm_api_key,
-            serp_api_key=x_serp_api_key,
-            base_url=body.base_url,
-            search_limits_override=body.search_limits,
-        )
-        await session.commit()
-        return res
-    except Exception as exc:  # noqa: BLE001
-        await session.rollback()
-        if not isinstance(exc, (ResearchLeaseConflictError, LookupError)):
-            try:
-                await pause_research_run(session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"]))
-                await session.commit()
-            except Exception:  # noqa: BLE001
-                await session.rollback()
-        _raise_domain_http_error(exc)
-
-
-@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/pause")
-async def pause_run(
-    project_uuid: uuid.UUID,
-    run_uuid: uuid.UUID,
-    user: CurrentUser,
-    session: DBSession,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        research_task_registry.cancel(str(run_uuid))
-        res = await pause_research_run(session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"]))
-        if hasattr(session, "execute"):
-            await session.execute(
-                text(
-                    """
-                    UPDATE jobs
-                    SET cancel_requested = true,
-                        status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END,
-                        finished_at = CASE WHEN status = 'queued' THEN now() ELSE finished_at END
-                    WHERE idempotency_key = :key AND status IN ('queued', 'running')
-                    """
-                ),
-                {"key": f"research:{run_uuid}"},
-            )
-        await session.commit()
-        return res
-    except Exception as exc:  # noqa: BLE001
-        await session.rollback()
-        _raise_domain_http_error(exc)
-
-
-@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/resume")
-async def resume_run(
-    project_uuid: uuid.UUID,
-    run_uuid: uuid.UUID,
-    body: RunnerLeaseRequest,
-    user: CurrentUser,
-    session: DBSession,
-    x_llm_api_key: str | None = Header(default=None),
-    x_serp_api_key: SerpApiKeyHeader = None,
-):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    try:
-        res = await resume_research_run(
-            session,
-            run_uuid=str(run_uuid),
-            user_uuid=str(user["user_uuid"]),
-            runner_id=body.runner_id,
-        )
-        await session.commit()
-        if body.auto_run and res.get("status") == "running":
-            job_id = await _dispatch_research_run(
-                session,
-                project_uuid=str(project_uuid),
-                user_uuid=str(user["user_uuid"]),
-                run_uuid=str(run_uuid),
-                byok_api_key=x_llm_api_key,
-                serp_api_key=x_serp_api_key,
-                base_url=body.base_url,
-                search_limits=body.search_limits,
-            )
-            res = {**res, "job_uuid": job_id}
-        return res
-    except Exception as exc:  # noqa: BLE001
-        await session.rollback()
-        _raise_domain_http_error(exc)
 
 
 # ---------------------------------------------------------------------------
