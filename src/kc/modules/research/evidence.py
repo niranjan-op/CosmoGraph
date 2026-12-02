@@ -23,7 +23,9 @@ def ledger_from_tool_context(ctx: TurnToolContext) -> list[EvidenceItem]:
         if text:
             items.append(EvidenceItem(id=str(nid), type="node", title=n.get("name"), text=text))
     for url, u in ctx.shown_urls.items():
-        text = u.get("text") or u.get("snippet")
+        # shown_urls keeps only a short snippet of fetched pages; the full text is in web_items.
+        full = max((w.get("content") or w.get("snippet") or "" for w in ctx.web_items if w.get("url") == url), default="")
+        text = full or u.get("text") or u.get("snippet")
         if text:
             items.append(EvidenceItem(id=url, type="url", url=url, title=u.get("title"), text=text))
     return items

@@ -29,6 +29,7 @@ def assess(
     unmet = [r.id for r in requirements if r.id not in covered]
     conflicts = list(open_conflicts or [])
     results = results or {}
+    # a complete task with no result entry is treated as criteria-met
     criteria_met = all(
         c.met
         for t in tasks

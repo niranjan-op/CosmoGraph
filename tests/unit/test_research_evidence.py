@@ -39,8 +39,20 @@ def test_ledger_from_tool_context():
         },
         shown_nodes={"n1": {"node_uuid": "n1", "summary": "sum", "name": "Node"}},
         shown_urls={"http://a": {"title": "T", "snippet": "snip"}},
+        web_items=[],
     )
     got = {i.id: i for i in ledger_from_tool_context(ctx)}
     assert set(got) == {"c1", "n1", "http://a"}
     assert got["c1"].page == 3 and got["c1"].title == "f.pdf"
     assert got["n1"].title == "Node" and got["http://a"].text == "snip"
+
+
+def test_fetched_url_uses_full_content_from_web_items():
+    tail = "deep detail found only far past the snippet"
+    ctx = SimpleNamespace(
+        shown_chunks={}, shown_nodes={},
+        shown_urls={"http://a": {"title": "T", "snippet": "short"}},
+        web_items=[{"url": "http://a", "title": "T", "content": "short " + "x " * 200 + tail}],
+    )
+    ledger = merge_ledger({}, ledger_from_tool_context(ctx))
+    assert len(verify_findings([finding("http://a", tail)], ledger)) == 1
