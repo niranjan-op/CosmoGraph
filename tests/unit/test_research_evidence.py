@@ -56,3 +56,14 @@ def test_fetched_url_uses_full_content_from_web_items():
     )
     ledger = merge_ledger({}, ledger_from_tool_context(ctx))
     assert len(verify_findings([finding("http://a", tail)], ledger)) == 1
+
+
+def test_longest_web_item_content_wins_not_lexicographic():
+    tail = "quoted tail beyond the snippet"
+    ctx = SimpleNamespace(
+        shown_chunks={}, shown_nodes={},
+        shown_urls={"http://a": {"title": "T", "snippet": "zzz"}},
+        web_items=[{"url": "http://a", "content": "zzz"}, {"url": "http://a", "content": "aaa " + tail}],
+    )
+    ledger = merge_ledger({}, ledger_from_tool_context(ctx))
+    assert len(verify_findings([finding("http://a", tail)], ledger)) == 1
