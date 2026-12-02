@@ -1,0 +1,2014 @@
+import { getDeviceId } from './device'
+
+export const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || 'http://127.0.0.1:8000'
+
+export interface ProjectInviteApiRecord {
+  invite_uuid: string
+  project_uuid: string
+  email: string
+  role: 'edit' | 'view'
+  invited_by: string
+  expires_at: string | null
+  accepted_at: string | null
+  created_at: string | null
+}
+
+export interface ProjectRecord {
+  project_uuid: string
+  name: string
+  description?: string | null
+  role: 'owner' | 'edit' | 'view'
+  created_by?: string
+  max_members?: number
+  max_docs?: number
+  max_chunks?: number
+  max_graph_nodes?: number
+  daily_llm_calls?: number
+  daily_uploads?: number
+  created_at?: string | null
+  doc_count?: number
+  convo_count?: number
+  invites?: ProjectInviteApiRecord[]
+}
+
+export interface ConversationApiRecord {
+  convo_uuid: string
+  project_uuid: string
+  created_by: string
+  title: string
+  visibility: 'shared' | 'private'
+  excluded_doc_uuids: string[]
+  summary?: string | null
+  compacted_message_count?: number
+  compacted_at?: string | null
+  message_count?: number
+  max_messages?: number
+  has_active_turn?: boolean
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ConversationCitationApiRecord {
+  citation_id: string
+  source_kind: 'chunk' | 'node' | 'url'
+  source_id: string
+  doc_uuid?: string | null
+  filename: string
+  heading_path: string
+  page_label: string
+  page_start?: number
+  page_end?: number
+  para_start?: number
+  para_end?: number
+  excerpt: string
+  rank: number
+  score: string
+}
+
+export interface ConversationMessageApiRecord {
+  message_uuid: string
+  convo_uuid: string
+  user_uuid: string | null
+  content: string
+  type: 'human' | 'ai'
+  status: 'pending' | 'streaming' | 'paused' | 'answered' | 'failed' | 'cancelled'
+  mode: 'managed' | 'byok'
+  model: string
+  input_tokens: number
+  output_tokens: number
+  source_scope: string[]
+  citations?: ConversationCitationApiRecord[]
+  error?: string | null
+  created_at: string | null
+}
+
+export interface ConversationDetailApiRecord extends ConversationApiRecord {
+  messages: ConversationMessageApiRecord[]
+}
+
+export interface JobStatusRecord {
+  job_id: string
+  project_uuid: string
+  doc_uuid: string | null
+  type: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'dead' | 'cancelled'
+  stage: string | null
+  cancel_requested?: boolean
+  attempts: number
+  max_attempts: number
+  error: string | null
+  payload?: Record<string, unknown> | null
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface UsageResourceItem {
+  key: string
+  label: string
+  category: 'ai' | 'search' | 'storage' | 'research' | 'workspace' | string
+  used: number
+  limit: number | null
+  window: 'daily' | 'hourly' | 'monthly' | 'concurrent' | 'total' | string
+  unit: string
+  active_used?: number
+  total_used?: number
+  today_used?: number
+  input_used?: number
+  output_used?: number
+  total_input_used?: number
+  total_output_used?: number
+  max_file_bytes?: number
+  max_per_conversation?: number
+  max_steps_per_run?: number
+  max_searches_per_run?: number
+}
+
+export interface UsageTotalsRecord {
+  llm_calls: number
+  llm_input_tokens: number
+  llm_output_tokens: number
+  llm_total_tokens: number
+  web_searches: number
+  serp_searches: number
+  serp_used_hour: number
+  serp_used_month: number
+  deep_research_runs: number
+  active_research_runs: number
+  documents_uploaded: number
+  storage_bytes: number
+  artifacts_created: number
+  conversations: number
+  messages: number
+}
+
+export interface UsageSummaryRecord {
+  day: string
+  resets_at?: string
+  daily_used: {
+    llm_call: number
+    doc_upload: number
+    web_search: number
+    serp_search: number
+    deep_research_runs?: number
+    llm_input_tokens?: number
+    llm_output_tokens?: number
+    llm_total_tokens?: number
+    artifacts_created?: number
+    messages_sent?: number
+    upload_bytes?: number
+  }
+  daily_limits: {
+    llm_call: number
+    doc_upload: number
+    web_search: number
+    serp_search: number
+    active_research_runs?: number
+    max_file_size_bytes?: number
+    max_messages_per_conversation?: number
+    max_query_chars?: number
+    query_rate_per_minute?: number
+    global_daily_exports?: number
+    global_daily_upload_mb?: number
+  }
+  search_limits: {
+    serp_per_hour: number
+    serp_per_day: number
+    serp_per_month: number
+  }
+  totals?: UsageTotalsRecord
+  resources?: UsageResourceItem[]
+  web_search_status?: {
+    vertex_enabled: boolean
+  }
+  global_budget?: Record<string, unknown>
+}
+
+export interface KnowledgeBaseStatsRecord {
+  project_uuid: string
+  total_nodes: number
+  total_relationships: number
+  node_types_count: number
+  node_types: Record<string, number>
+  relationship_types: Record<string, number>
+  total_passages: number
+  total_documents: number
+  ready_documents: number
+  total_pages: number
+  total_size_bytes: number
+  total_artifacts: number
+  graph_status: 'synced' | 'ready' | string
+}
+
+export interface ProjectGraphRecord {
+  nodes: Array<{
+    node_uuid: string
+    type: string
+    role: string | null
+    layer: string | null
+    name: string
+    summary: string | null
+    text: string | null
+    aliases: string[]
+    status: string | null
+  }>
+  edges: Array<{
+    edge_uuid: string
+    src_node: string
+    dst_node: string
+    type: string
+    kind: string | null
+    scope: string | null
+    aspects: string[]
+    status: string | null
+  }>
+}
+
+export interface ConversationTraceStepApiRecord {
+  id: string
+  kind: 'reasoning' | 'rag_hybrid' | 'graph_query' | 'web_search'
+  title: string
+  description?: string
+  status?: 'running' | 'error' | 'pending'
+  output?: string
+}
+
+export interface ConversationMessageTurnResponse {
+  answer?: string
+  cancelled?: boolean
+  message_uuid?: string | null
+  human_message_uuid?: string | null
+  convo_uuid?: string | null
+  conversation_title?: string | null
+  citation_details?: ConversationCitationApiRecord[]
+  artifacts?: ArtifactRecord[]
+  created_artifacts?: ArtifactRecord[]
+  trace_steps?: ConversationTraceStepApiRecord[]
+  metrics?: {
+    embed_queries?: number
+    llm_calls?: number
+    tool_calls_used?: number
+    input_tokens?: number
+    output_tokens?: number
+  }
+  chunks?: Array<{
+    chunk_id?: string
+    doc_uuid?: string
+    heading_path?: string
+    page_start?: number
+    text?: string
+    score?: number
+  }>
+  mode?: string
+  model?: string
+  source_scope?: string[]
+  compaction?: {
+    compacted: boolean
+    convo_uuid?: string
+    summary?: string | null
+    newly_compacted_messages?: number
+    compacted_message_count?: number
+    remaining_recent_messages?: number
+    compacted_at?: string | null
+  } | null
+  window?: {
+    message_count: number
+    max_messages: number
+    compacted_message_count: number
+    has_summary: boolean
+  } | null
+}
+
+export interface ConversationCompactResponse {
+  compacted: boolean
+  convo_uuid: string
+  summary: string | null
+  newly_compacted_messages: number
+  compacted_message_count: number
+  remaining_recent_messages: number
+  compacted_at: string | null
+}
+
+export class ApiError extends Error {
+  status: number
+  detail: unknown
+  code?: string | null
+  resetsAt?: string | null
+  body?: Record<string, unknown>
+
+  constructor(
+    message: string,
+    status: number,
+    detail?: unknown,
+    body?: Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.detail = detail
+    this.body = body
+    const detailObj =
+      detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : null
+    const rawCode = body?.code ?? detailObj?.code
+    const rawResets = body?.resets_at ?? detailObj?.resets_at
+    this.code = typeof rawCode === 'string' ? rawCode : null
+    this.resetsAt = typeof rawResets === 'string' ? rawResets : null
+  }
+}
+
+const DEFAULT_LOCAL_DEV_TOKEN =
+  'dev:dev_user_1:niranjan@cosmograph.local:Niranjan Gadgil'
+
+export function getEffectiveIdToken(idToken?: string | null): string {
+  if (idToken && idToken.trim()) {
+    return idToken.trim()
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const saved = window.localStorage.getItem('kc_workspace_session')
+      if (saved) {
+        const parsed = JSON.parse(saved) as { idToken?: string }
+        if (parsed.idToken && parsed.idToken.trim()) {
+          return parsed.idToken.trim()
+        }
+      }
+    } catch {
+      // ignore localStorage read errors
+    }
+  }
+  const hasProdFirebase = Boolean(
+    import.meta.env.VITE_FIREBASE_API_KEY &&
+    import.meta.env.VITE_FIREBASE_API_KEY !== 'demo-local-api-key',
+  )
+  return hasProdFirebase ? '' : DEFAULT_LOCAL_DEV_TOKEN
+}
+
+export interface DailyShutdownInfo {
+  code: string
+  shutdown: boolean
+  reason_code: string
+  message: string
+  detail?: string | null
+  resets_at: string
+  retry_after_seconds: number
+}
+
+export interface SystemStatusResponse {
+  status: 'operational' | 'shutdown'
+  shutdown: boolean
+  reason_code: string | null
+  message: string
+  detail: string | null
+  resets_at: string
+  retry_after_seconds: number
+  budget?: {
+    daily_limit_usd: number
+    fixed_infra_reserved_usd: number
+    variable_limit_usd: number
+    estimated_total_spent_usd: number
+    percent_used: number
+  }
+}
+
+type ShutdownListener = (info: DailyShutdownInfo | null) => void
+const shutdownListeners = new Set<ShutdownListener>()
+
+export function subscribeDailyShutdown(listener: ShutdownListener): () => void {
+  shutdownListeners.add(listener)
+  return () => {
+    shutdownListeners.delete(listener)
+  }
+}
+
+export function notifyDailyShutdown(info: DailyShutdownInfo | null): void {
+  for (const listener of shutdownListeners) {
+    listener(info)
+  }
+}
+
+function nextUtcMidnightFallbackIso(): string {
+  const now = new Date()
+  const next = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0),
+  )
+  return next.toISOString()
+}
+
+export function detectShutdownResponse(res: Response, body: unknown): DailyShutdownInfo | null {
+  if (res.status !== 503) return null
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : null
+  const detail = record && 'detail' in record ? record.detail : record
+  const detailObj = detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : null
+  const isShutdownHeader = res.headers.get('X-KC-Shutdown') === 'daily-limit'
+  const isShutdownCode = detailObj?.code === 'APP_DAILY_LIMIT_REACHED'
+  if (!isShutdownHeader && !isShutdownCode) return null
+
+  const retryHeader = Number(res.headers.get('Retry-After'))
+  const info: DailyShutdownInfo = {
+    code: String(detailObj?.code || 'APP_DAILY_LIMIT_REACHED'),
+    shutdown: true,
+    reason_code: String(detailObj?.reason_code || 'DAILY_LIMIT_REACHED'),
+    message: String(
+      detailObj?.message ||
+        'CosmoGraph has reached its daily capacity limit and is resting until tomorrow. Please come back after the daily reset.',
+    ),
+    detail: detailObj?.detail ? String(detailObj.detail) : null,
+    resets_at: String(detailObj?.resets_at || nextUtcMidnightFallbackIso()),
+    retry_after_seconds: Number.isFinite(Number(detailObj?.retry_after_seconds))
+      ? Number(detailObj?.retry_after_seconds)
+      : Number.isFinite(retryHeader) && retryHeader > 0
+        ? retryHeader
+        : 3600,
+  }
+  notifyDailyShutdown(info)
+  return info
+}
+
+export async function fetchSystemStatus(): Promise<SystemStatusResponse | null> {
+  try {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 3000)
+    const res = await fetch(`${API_BASE_URL}/system/status`, {
+      signal: controller.signal,
+    })
+    window.clearTimeout(timer)
+    if (!res.ok) return null
+    return (await res.json()) as SystemStatusResponse
+  } catch {
+    return null
+  }
+}
+
+async function readApiResponse<T>(res: Response, fallbackMsg = 'Request failed'): Promise<T> {
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({ detail: res.statusText }))) as Record<
+      string,
+      unknown
+    >
+    const shutdownInfo = detectShutdownResponse(res, body)
+    if (shutdownInfo) {
+      throw new ApiError(shutdownInfo.message, res.status, shutdownInfo, body)
+    }
+    const detail = body?.detail
+    const message =
+      typeof detail === 'string'
+        ? detail
+        : detail && typeof detail === 'object' && 'message' in detail
+          ? String((detail as { message?: string }).message || fallbackMsg)
+          : fallbackMsg
+    throw new ApiError(message || `${fallbackMsg} (${res.status})`, res.status, detail, body)
+  }
+  return (await res.json()) as T
+}
+
+export interface UploadResponse {
+  doc_uuid: string
+  job_uuid: string | null
+}
+
+export interface ProjectDocumentRecord {
+  doc_uuid: string
+  project_uuid: string
+  filename: string
+  doc_hash: string
+  uploaded_by: string
+  mime_type: string | null
+  size_bytes: number | null
+  storage_path: string | null
+  status: 'pending' | 'uploaded' | 'processing' | 'ready' | 'failed'
+  doc_kind: string
+  description: string
+  page_count: number | null
+  error: string | null
+  created_at: string | null
+}
+
+export type ResearchModelSet = 'nvidia' | 'gemini'
+
+export type ResearchRunStatus =
+  | 'drafting'
+  | 'awaiting_input'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export type ResearchTaskStatus =
+  | 'pending'
+  | 'running'
+  | 'complete'
+  | 'partial'
+  | 'blocked'
+  | 'failed'
+
+export interface ResearchRequirement {
+  id: string
+  text: string
+  source: 'question' | 'clarification' | 'user_edit'
+}
+
+export interface ResearchTaskBudget {
+  max_tool_calls: number
+  max_output_tokens: number
+}
+
+export interface ResearchTask {
+  task_id: string
+  objective: string
+  owns: string[]
+  reads: string[]
+  depends_on: string[]
+  specialty: string
+  tools: string[]
+  budget: ResearchTaskBudget
+  acceptance_criteria: string[]
+  out_of_scope: string[]
+  output_schema: 'findings_v1'
+  status: ResearchTaskStatus
+}
+
+export interface PlanViolation {
+  rule:
+    | 'completeness'
+    | 'exclusivity'
+    | 'dependency'
+    | 'budget'
+    | 'tools'
+    | 'independence'
+    | 'coverage'
+  detail: string
+  task_ids: string[]
+  requirement_ids: string[]
+}
+
+export interface ResearchEvidenceItem {
+  id: string
+  type: 'chunk' | 'node' | 'url'
+  doc_uuid?: string | null
+  page?: number | null
+  url?: string | null
+  title?: string | null
+  text: string
+}
+
+export interface ResearchReportSentence {
+  text: string
+  evidence_ids: string[]
+}
+
+export interface ResearchReportSection {
+  requirement_id: string
+  heading: string
+  sentences: ResearchReportSentence[]
+}
+
+export interface ResearchReport {
+  title: string
+  executive_summary: string
+  sections: ResearchReportSection[]
+  evidence_gaps: string[]
+  conflicts: string[]
+  citations: ResearchEvidenceItem[]
+  markdown: string
+}
+
+export type PendingInterrupt =
+  | {
+      type: 'clarify'
+      questions: string[]
+    }
+  | {
+      type: 'approve_plan'
+      requirements: ResearchRequirement[]
+      tasks: ResearchTask[]
+      violations: PlanViolation[]
+    }
+  | {
+      type: 'cap_hit'
+      reason: 'global' | 'run_budget'
+      resets_at?: string
+      options: Array<'report_now' | 'wait'>
+    }
+  | {
+      type: 'keys_required'
+    }
+
+export interface ResearchRun {
+  run_uuid: string
+  project_uuid: string
+  convo_uuid: string
+  user_uuid: string
+  question: string
+  status: ResearchRunStatus
+  mode: 'managed' | 'byok'
+  model_set: ResearchModelSet | null
+  web_enabled: boolean
+  source_scope: string[]
+  pending_interrupt: PendingInterrupt | null
+  report: ResearchReport | null
+  stop_reason: string | null
+  approved_at: string | null
+  quota_consumed_at: string | null
+  quota_refunded_at: string | null
+  resume_after: string | null
+  created_at: string | null
+  updated_at: string | null
+  finished_at: string | null
+  expires_at: string | null
+}
+
+export interface ResearchEvent {
+  event_id: number
+  created_at: string | null
+  kind: string
+  payload: Record<string, unknown>
+}
+
+export type ResearchRespondPayload =
+  | { action: 'skip'; model?: string; base_url?: string }
+  | { answers: string[]; model?: string; base_url?: string }
+  | { action: 'approve'; model?: string; base_url?: string }
+  | {
+      action: 'edit'
+      requirements: Array<{ id?: string; text: string; source?: string }>
+      note?: string
+      model?: string
+      base_url?: string
+    }
+  | { action: 'report_now' | 'wait'; model?: string; base_url?: string }
+
+export type ModelTierName = 'light' | 'medium' | 'reasoning'
+
+export interface ModelTierMap {
+  light: string
+  medium: string
+  reasoning: string
+}
+
+export type ModelSetsResponse = Record<ResearchModelSet, ModelTierMap>
+
+export type ModelCatalogResponse = Record<ResearchModelSet, Record<ModelTierName, string[]>>
+
+export type ExpertiseLevel = 'beginner' | 'intermediate' | 'advanced' | 'expert'
+
+export interface UserProfileExpertise {
+  area: string
+  level: ExpertiseLevel
+}
+
+export interface UserProfile {
+  name?: string | null
+  profession?: string | null
+  interests?: string[]
+  expertise?: UserProfileExpertise[]
+  updated_at?: string | null
+}
+
+export interface ArtifactRecord {
+  artifact_uuid: string
+  project_uuid: string
+  convo_uuid: string | null
+  created_by?: string
+  type: string
+  title: string
+  status: string
+  version?: number
+  current_version: number
+  preferred_format?: ArtifactExportFormat
+  format?: ArtifactExportFormat
+  content?: string
+  source_refs?: { chunk_ids?: string[]; node_uuids?: string[] }
+  model?: string
+  mode?: string
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface ArtifactVersionRecord {
+  version: number
+  content: string
+  source_refs?: { chunk_ids?: string[]; node_uuids?: string[] }
+  model?: string
+  mode?: string
+  created_at?: string | null
+}
+
+export interface ArtifactDetailRecord extends ArtifactRecord {
+  versions: ArtifactVersionRecord[]
+}
+
+export interface DocumentChunkRecord {
+  chunk_id: string
+  doc_uuid: string
+  ordinal: number
+  kind: string
+  heading_path: string
+  page_start: number
+  page_end: number
+  para_start: number
+  para_end: number
+  page_label: string
+  text: string
+  payload: Record<string, unknown>
+}
+
+export function buildRuntimeHeaders(
+  idToken: string,
+  options?: { byokKey?: string | null; serpKey?: string | null; json?: boolean },
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${idToken}`,
+    'X-Device-Id': getDeviceId(),
+  }
+  if (options?.json) {
+    headers['Content-Type'] = 'application/json'
+  }
+  if (options?.byokKey?.trim()) {
+    headers['X-LLM-Api-Key'] = options.byokKey.trim()
+  }
+  if (options?.serpKey?.trim()) {
+    headers['X-SerpApi-Key'] = options.serpKey.trim()
+  }
+  return headers
+}
+
+export const SUPPORTED_EXTENSIONS = [
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.md',
+  '.txt',
+  '.docx',
+  '.csv',
+  '.xlsx',
+] as const
+
+const EXTENSION_TO_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.md': 'text/markdown',
+  '.txt': 'text/plain',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.csv': 'text/csv',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+}
+
+export const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 // 5 MB cap matching src/kc/modules/ingestion/parsers/types.py
+
+export function validateUploadFile(file: File): string | null {
+  const lower = file.name.toLowerCase()
+  const hasValidExt = SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext))
+  if (!hasValidExt) {
+    return `Unsupported file format "${file.name}". Allowed: ${SUPPORTED_EXTENSIONS.join(', ')}.`
+  }
+  if (file.size <= 0) {
+    return `File "${file.name}" is empty (0 bytes).`
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    const mb = (file.size / (1024 * 1024)).toFixed(2)
+    return `File "${file.name}" is ${mb} MB, which exceeds the 5 MB per-document limit.`
+  }
+  return null
+}
+
+function normalizeUploadFile(file: File): File {
+  const lower = file.name.toLowerCase()
+  const matchedExt = SUPPORTED_EXTENSIONS.find((ext) => lower.endsWith(ext))
+  if (!matchedExt) {
+    return file
+  }
+  const expectedMime = EXTENSION_TO_MIME[matchedExt]
+  if (expectedMime && file.type !== expectedMime) {
+    return new File([file], file.name, {
+      type: expectedMime,
+      lastModified: file.lastModified,
+    })
+  }
+  return file
+}
+
+export async function checkBackendHealth(): Promise<boolean> {
+  try {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 2200)
+    const res = await fetch(`${API_BASE_URL}/healthz`, {
+      signal: controller.signal,
+    })
+    window.clearTimeout(timer)
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+export async function startDeviceSession(
+  idToken: string,
+  customDeviceId?: string,
+): Promise<{ ok: boolean }> {
+  const res = await fetch(`${API_BASE_URL}/session/start`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'X-Device-Id': customDeviceId || getDeviceId(),
+    },
+  })
+  return readApiResponse<{ ok: boolean }>(res, 'Session start failed')
+}
+
+export async function fetchProjectsApi(idToken: string): Promise<ProjectRecord[]> {
+  const res = await fetch(`${API_BASE_URL}/projects`, {
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'X-Device-Id': getDeviceId(),
+    },
+  })
+  return readApiResponse<ProjectRecord[]>(res, 'Failed to load projects')
+}
+
+export async function createProjectApi(
+  idToken: string,
+  name: string,
+): Promise<ProjectRecord> {
+  const url = `${API_BASE_URL}/projects?name=${encodeURIComponent(name.trim())}`
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  const data = await readApiResponse<ProjectRecord>(res, 'Failed to create project')
+  return {
+    ...data,
+    role: data.role || 'owner',
+  }
+}
+
+export async function updateProjectApi(
+  idToken: string,
+  projectUuid: string,
+  name: string,
+): Promise<{ project_uuid: string; name: string; description?: string | null }> {
+  const url = `${API_BASE_URL}/projects/${projectUuid}?name=${encodeURIComponent(name.trim())}`
+  const res = await fetch(url, {
+    method: 'PATCH',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ project_uuid: string; name: string; description?: string | null }>(
+    res,
+    'Failed to update project',
+  )
+}
+
+export async function updateProjectDescriptionApi(
+  idToken: string,
+  projectUuid: string,
+  description: string | null,
+): Promise<{ project_uuid: string; name: string; description: string | null }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}`, {
+    method: 'PATCH',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify({ description }),
+  })
+  return readApiResponse<{ project_uuid: string; name: string; description: string | null }>(
+    res,
+    'Failed to update project description',
+  )
+}
+
+export async function deleteProjectApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<{ deleted: boolean; project_uuid: string }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean; project_uuid: string }>(res, 'Failed to delete project')
+}
+
+export async function createProjectInviteApi(
+  idToken: string,
+  projectUuid: string,
+  email: string,
+  role: 'edit' | 'view',
+): Promise<ProjectInviteApiRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/invites`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify({ email: email.trim().toLowerCase(), role }),
+  })
+  return readApiResponse<ProjectInviteApiRecord>(res, 'Failed to invite collaborator')
+}
+
+export async function deleteProjectInviteApi(
+  idToken: string,
+  projectUuid: string,
+  inviteUuid: string,
+): Promise<{ deleted: boolean; invite_uuid: string }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/invites/${inviteUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean; invite_uuid: string }>(res, 'Failed to remove invite')
+}
+
+export async function uploadDocumentApi(
+  idToken: string,
+  projectUuid: string,
+  file: File,
+  normalizeMime = true,
+): Promise<UploadResponse> {
+  const form = new FormData()
+  form.append('file', normalizeMime ? normalizeUploadFile(file) : file)
+  const url = `${API_BASE_URL}/upload?project_uuid=${encodeURIComponent(projectUuid)}`
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'X-Device-Id': getDeviceId(),
+    },
+    body: form,
+  })
+  return readApiResponse<UploadResponse>(res, 'Upload failed')
+}
+
+export async function fetchProjectDocumentsApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ProjectDocumentRecord[]> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/documents`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ProjectDocumentRecord[]>(res, 'Failed to load documents')
+}
+
+export async function deleteDocumentApi(
+  idToken: string,
+  projectUuid: string,
+  docUuid: string,
+): Promise<{
+  deleted: boolean
+  doc_uuid: string
+  deleted_chunks?: number
+  deleted_nodes?: number
+  deleted_edges?: number
+}> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/documents/${docUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse(res, 'Failed to delete document')
+}
+
+export async function fetchDocumentChunksApi(
+  idToken: string,
+  projectUuid: string,
+  docUuid: string,
+): Promise<DocumentChunkRecord[]> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/documents/${docUuid}/chunks`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<DocumentChunkRecord[]>(res, 'Failed to load document chunks')
+}
+
+export async function checkDocumentConflictsApi(
+  idToken: string,
+  projectUuid: string,
+  docUuid: string,
+): Promise<{
+  project_uuid: string
+  doc_uuid: string
+  conflicts: Array<{
+    node_uuid: string
+    node_name: string
+    chunk_id: string
+    severity: string
+    explanation: string
+  }>
+}> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/documents/${docUuid}/conflicts`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse(res, 'Failed to check document conflicts')
+}
+
+export async function fetchJobStatusApi(
+  idToken: string,
+  jobUuid: string,
+): Promise<JobStatusRecord> {
+  const res = await fetch(`${API_BASE_URL}/jobs/${jobUuid}`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<JobStatusRecord>(res, 'Failed to load job status')
+}
+
+export async function fetchProjectJobsApi(
+  idToken: string,
+  projectUuid: string,
+  activeOnly = true,
+): Promise<JobStatusRecord[]> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/jobs?active_only=${activeOnly ? 'true' : 'false'}`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<JobStatusRecord[]>(res, 'Failed to load project jobs')
+}
+
+export async function cancelJobApi(
+  idToken: string,
+  jobUuid: string,
+): Promise<JobStatusRecord> {
+  const res = await fetch(`${API_BASE_URL}/jobs/${jobUuid}/cancel`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<JobStatusRecord>(res, 'Failed to cancel job')
+}
+
+export async function fetchConversationsApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ConversationApiRecord[]> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ConversationApiRecord[]>(res, 'Failed to load conversations')
+}
+
+export async function createConversationApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    title?: string
+    visibility?: 'shared' | 'private'
+    carry_over_from_convo_uuid?: string
+    byokKey?: string | null
+  },
+): Promise<ConversationApiRecord> {
+  const { byokKey, ...bodyPayload } = payload
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, { json: true, byokKey }),
+    body: JSON.stringify(bodyPayload),
+  })
+  return readApiResponse<ConversationApiRecord>(res, 'Failed to create conversation')
+}
+
+export async function compactConversationApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  payload?: {
+    mode?: 'managed' | 'byok'
+    model?: string
+    force?: boolean
+    byokKey?: string | null
+  },
+): Promise<ConversationCompactResponse> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/compact`,
+    {
+      method: 'POST',
+      headers: buildRuntimeHeaders(idToken, {
+        json: true,
+        byokKey: payload?.byokKey,
+      }),
+      body: JSON.stringify({
+        mode: payload?.mode ?? 'managed',
+        model: payload?.model,
+        force: payload?.force ?? true,
+      }),
+    },
+  )
+  return readApiResponse<ConversationCompactResponse>(res, 'Failed to compact conversation')
+}
+
+export async function fetchConversationDetailApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+): Promise<ConversationDetailApiRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ConversationDetailApiRecord>(res, 'Failed to load conversation detail')
+}
+
+export async function updateConversationApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  payload: { title?: string; visibility?: 'shared' | 'private' },
+): Promise<ConversationApiRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}`, {
+    method: 'PATCH',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse<ConversationApiRecord>(res, 'Failed to update conversation')
+}
+
+export async function deleteConversationApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+): Promise<{ deleted: boolean; convo_uuid: string }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean; convo_uuid: string }>(res, 'Failed to delete conversation')
+}
+
+export async function updateExcludedSourcesApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  excludedDocUuids: string[],
+): Promise<{ convo_uuid: string; excluded_doc_uuids: string[] }> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/excluded-sources`,
+    {
+      method: 'PUT',
+      headers: buildRuntimeHeaders(idToken, { json: true }),
+      body: JSON.stringify({ excluded_doc_uuids: excludedDocUuids }),
+    },
+  )
+  return readApiResponse<{ convo_uuid: string; excluded_doc_uuids: string[] }>(
+    res,
+    'Failed to update excluded sources',
+  )
+}
+
+export async function sendConversationMessageApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  payload: {
+    query: string
+    excluded_doc_uuids?: string[]
+    k_chunks?: number
+    k_nodes?: number
+    search_mode?: 'hybrid' | 'vector' | 'keyword'
+    use_graph?: boolean
+    use_tools?: boolean
+    mode: 'managed' | 'byok'
+    model?: string
+    effort?: 'low' | 'medium' | 'high'
+    research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
+    history?: Array<{ type: string; content: string }>
+    search_limits?: Record<string, number>
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+): Promise<ConversationMessageTurnResponse> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages`,
+    {
+      method: 'POST',
+      headers: buildRuntimeHeaders(idToken, {
+        json: true,
+        byokKey: payload.byokKey,
+        serpKey: payload.serpKey,
+      }),
+      body: JSON.stringify({
+        query: payload.query,
+        excluded_doc_uuids: payload.excluded_doc_uuids,
+        k_chunks: payload.k_chunks ?? 8,
+        k_nodes: payload.k_nodes ?? 5,
+        search_mode: payload.search_mode ?? 'hybrid',
+        use_graph: payload.use_graph ?? true,
+        use_tools: payload.use_tools ?? true,
+        mode: payload.mode,
+        model: payload.model,
+        effort: payload.effort ?? 'medium',
+        research_mode: payload.research_mode ?? 'quick',
+        history: payload.history,
+        search_limits: payload.search_limits,
+      }),
+    },
+  )
+  return readApiResponse<ConversationMessageTurnResponse>(res, 'Failed to send message')
+}
+
+export interface StreamMessageInitEvent {
+  message_uuid: string
+  human_message_uuid?: string | null
+  convo_uuid?: string | null
+  status?: string
+}
+
+async function consumeChatSseResponse(
+  res: Response,
+  onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
+  onInit?: (init: StreamMessageInitEvent) => void,
+): Promise<ConversationMessageTurnResponse> {
+  if (!res.ok || !res.body) {
+    return readApiResponse<ConversationMessageTurnResponse>(res, 'Failed to send message')
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let finalPayload: ConversationMessageTurnResponse | null = null
+
+  const processFrame = (rawFrame: string) => {
+    const lines = rawFrame.split('\n')
+    let eventName = 'message'
+    const dataLines: string[] = []
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim()
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart())
+      }
+    }
+    if (dataLines.length === 0) return
+    const parsed = JSON.parse(dataLines.join('\n')) as unknown
+    if (eventName === 'init') {
+      onInit?.(parsed as StreamMessageInitEvent)
+    } else if (eventName === 'trace') {
+      onTraceStep?.(parsed as ConversationTraceStepApiRecord)
+    } else if (eventName === 'done') {
+      finalPayload = parsed as ConversationMessageTurnResponse
+    } else if (eventName === 'cancelled') {
+      const cObj = (parsed || {}) as {
+        message_uuid?: string | null
+        human_message_uuid?: string | null
+        convo_uuid?: string | null
+        message?: string
+        trace_steps?: ConversationTraceStepApiRecord[]
+      }
+      finalPayload = {
+        cancelled: true,
+        answer: cObj.message || 'Response stopped by user.',
+        message_uuid: cObj.message_uuid,
+        human_message_uuid: cObj.human_message_uuid,
+        convo_uuid: cObj.convo_uuid,
+        trace_steps: cObj.trace_steps || [],
+      }
+    } else if (eventName === 'error') {
+      const errObj = (parsed || {}) as {
+        status?: number
+        detail?: unknown
+        headers?: Record<string, string>
+      }
+      const status = typeof errObj.status === 'number' ? errObj.status : 500
+      const detail = errObj.detail
+      if (status === 503) {
+        const fakeRes = new Response(JSON.stringify({ detail }), {
+          status: 503,
+          headers: errObj.headers || {},
+        })
+        const shutdownInfo = detectShutdownResponse(fakeRes, { detail })
+        if (shutdownInfo) {
+          throw new ApiError(shutdownInfo.message, 503, shutdownInfo)
+        }
+      }
+      const message =
+        typeof detail === 'string'
+          ? detail
+          : detail && typeof detail === 'object' && 'message' in detail
+            ? String((detail as { message?: string }).message || 'Failed to send message')
+            : `Failed to send message (${status})`
+      throw new ApiError(message, status, detail)
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      processFrame(frame)
+      boundary = buffer.indexOf('\n\n')
+    }
+  }
+  buffer += decoder.decode().replace(/\r\n/g, '\n')
+  if (buffer.trim()) {
+    processFrame(buffer)
+  }
+
+  if (!finalPayload) {
+    throw new ApiError('Stream ended before response completed', 502)
+  }
+  return finalPayload
+}
+
+export async function sendConversationMessageStreamApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  payload: {
+    query: string
+    excluded_doc_uuids?: string[]
+    k_chunks?: number
+    k_nodes?: number
+    search_mode?: 'hybrid' | 'vector' | 'keyword'
+    use_graph?: boolean
+    use_tools?: boolean
+    mode: 'managed' | 'byok'
+    model?: string
+    effort?: 'low' | 'medium' | 'high'
+    research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
+    history?: Array<{ type: string; content: string }>
+    search_limits?: Record<string, number>
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+  onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
+  options?: {
+    signal?: AbortSignal
+    onInit?: (init: StreamMessageInitEvent) => void
+  },
+): Promise<ConversationMessageTurnResponse> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/stream`,
+    {
+      method: 'POST',
+      signal: options?.signal,
+      headers: {
+        ...buildRuntimeHeaders(idToken, {
+          json: true,
+          byokKey: payload.byokKey,
+          serpKey: payload.serpKey,
+        }),
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        query: payload.query,
+        excluded_doc_uuids: payload.excluded_doc_uuids,
+        k_chunks: payload.k_chunks ?? 8,
+        k_nodes: payload.k_nodes ?? 5,
+        search_mode: payload.search_mode ?? 'hybrid',
+        use_graph: payload.use_graph ?? true,
+        use_tools: payload.use_tools ?? true,
+        mode: payload.mode,
+        model: payload.model,
+        effort: payload.effort ?? 'medium',
+        research_mode: payload.research_mode ?? 'quick',
+        history: payload.history,
+        search_limits: payload.search_limits,
+      }),
+    },
+  )
+
+  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
+}
+
+export async function resumeConversationMessageStreamApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  messageUuid: string,
+  onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
+  options?: {
+    signal?: AbortSignal
+    onInit?: (init: StreamMessageInitEvent) => void
+  },
+): Promise<ConversationMessageTurnResponse> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/${messageUuid}/stream`,
+    {
+      method: 'GET',
+      signal: options?.signal,
+      headers: {
+        ...buildRuntimeHeaders(idToken),
+        Accept: 'text/event-stream',
+      },
+    },
+  )
+  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
+}
+
+export async function cancelConversationMessageApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  messageUuid: string,
+): Promise<{ cancelled: boolean; message_uuid: string; was_running?: boolean }> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/${messageUuid}/cancel`,
+    {
+      method: 'POST',
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<{ cancelled: boolean; message_uuid: string; was_running?: boolean }>(
+    res,
+    'Failed to stop response',
+  )
+}
+
+export type ExportFormat = 'pdf' | 'docx'
+
+export interface ExportedFile {
+  blob: Blob
+  filename: string
+}
+
+/** Download an answered agent message as a PDF or Word file rendered by the backend. */
+export async function exportMessageApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  messageUuid: string,
+  format: ExportFormat,
+): Promise<ExportedFile> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/${messageUuid}/export?format=${format}`,
+    { headers: buildRuntimeHeaders(idToken) },
+  )
+  if (!res.ok) {
+    // Reuse the shared error parsing; it always throws for non-2xx responses.
+    await readApiResponse<never>(res, `Failed to export answer as ${format.toUpperCase()}`)
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const match = /filename="([^"]+)"/.exec(disposition)
+  return { blob: await res.blob(), filename: match?.[1] ?? `kc-answer.${format}` }
+}
+
+export async function fetchUsageSummaryApi(idToken: string): Promise<UsageSummaryRecord> {
+  const res = await fetch(`${API_BASE_URL}/me/usage`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<UsageSummaryRecord>(res, 'Failed to load usage summary')
+}
+
+export async function updateSearchLimitsApi(
+  idToken: string,
+  limits: { serp_per_hour: number; serp_per_day: number; serp_per_month: number },
+): Promise<{ serp_per_hour: number; serp_per_day: number; serp_per_month: number }> {
+  const res = await fetch(`${API_BASE_URL}/usage/search-limits`, {
+    method: 'PUT',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(limits),
+  })
+  return readApiResponse<{ serp_per_hour: number; serp_per_day: number; serp_per_month: number }>(
+    res,
+    'Failed to save search rate limits',
+  )
+}
+
+export async function fetchProjectGraphApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ProjectGraphRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/graph`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ProjectGraphRecord>(res, 'Failed to load project graph')
+}
+
+export async function fetchKnowledgeBaseStatsApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<KnowledgeBaseStatsRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/knowledge-base/stats`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<KnowledgeBaseStatsRecord>(res, 'Failed to load knowledge base stats')
+}
+
+export async function listResearchRunsApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid?: string,
+): Promise<ResearchRun[]> {
+  const qs = convoUuid ? `?convo_uuid=${encodeURIComponent(convoUuid)}` : ''
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs${qs}`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ResearchRun[]>(res, 'Failed to load research runs')
+}
+
+export async function fetchResearchRunApi(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+): Promise<ResearchRun> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ResearchRun>(res, 'Failed to load research run')
+}
+
+export async function createResearchRunApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    question: string
+    convo_uuid?: string
+    model_set: ResearchModelSet
+    mode?: 'managed' | 'byok'
+    web_enabled?: boolean
+    excluded_doc_uuids?: string[]
+    model?: string
+    base_url?: string
+  },
+  keys?: {
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+): Promise<ResearchRun> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: keys?.byokKey,
+      serpKey: keys?.serpKey,
+    }),
+    body: JSON.stringify({
+      question: payload.question,
+      convo_uuid: payload.convo_uuid,
+      model_set: payload.model_set,
+      mode: payload.mode ?? 'managed',
+      web_enabled: payload.web_enabled ?? false,
+      excluded_doc_uuids: payload.excluded_doc_uuids,
+      model: payload.model,
+      base_url: payload.base_url,
+    }),
+  })
+  return readApiResponse<ResearchRun>(res, 'Failed to start deep research run')
+}
+
+export async function respondResearchRunApi(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+  payload: ResearchRespondPayload,
+  keys?: {
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+): Promise<ResearchRun> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}/respond`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: keys?.byokKey,
+      serpKey: keys?.serpKey,
+    }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse<ResearchRun>(res, 'Failed to submit research response')
+}
+
+export async function submitResearchKeysApi(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+  keys: {
+    byokKey?: string | null
+    serpKey?: string | null
+    model?: string | null
+    base_url?: string | null
+  },
+): Promise<ResearchRun> {
+  const body: Record<string, string> = {}
+  if (keys.model?.trim()) body.model = keys.model.trim()
+  if (keys.base_url?.trim()) body.base_url = keys.base_url.trim()
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}/keys`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: keys.byokKey,
+      serpKey: keys.serpKey,
+    }),
+    body: JSON.stringify(body),
+  })
+  return readApiResponse<ResearchRun>(res, 'Failed to resume deep research run with keys')
+}
+
+export async function stopResearchRunApi(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+): Promise<ResearchRun> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}/stop`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ResearchRun>(res, 'Failed to stop deep research run')
+}
+
+const TERMINAL_RESEARCH_EVENT_KINDS = new Set(['run_finished', 'run_failed', 'run_cancelled'])
+const TERMINAL_RESEARCH_RUN_STATUSES = new Set<ResearchRunStatus>([
+  'completed',
+  'failed',
+  'cancelled',
+])
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      window.clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export async function streamResearchEvents(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+  options: {
+    after?: number
+    onEvent: (event: ResearchEvent) => void
+    onError?: (err: unknown) => void
+    signal?: AbortSignal
+  },
+): Promise<void> {
+  const { onEvent, onError, signal } = options
+  let lastEventId = Math.max(0, options.after ?? 0)
+  let reconnectDelayMs = 600
+  let sawTerminalEvent = false
+
+  while (!signal?.aborted && !sawTerminalEvent) {
+    try {
+      const headers: Record<string, string> = {
+        ...buildRuntimeHeaders(idToken),
+        Accept: 'text/event-stream',
+      }
+      if (lastEventId > 0) {
+        headers['Last-Event-ID'] = String(lastEventId)
+      }
+      const qs = lastEventId > 0 ? `?after=${lastEventId}` : ''
+      const res = await fetch(
+        `${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}/events${qs}`,
+        {
+          method: 'GET',
+          headers,
+          signal,
+        },
+      )
+
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          await readApiResponse<unknown>(res, 'Failed to stream research events')
+          return
+        }
+        throw new ApiError(`Research event stream failed (${res.status})`, res.status)
+      }
+
+      if (!res.body) {
+        throw new Error('ReadableStream not available on research event stream response')
+      }
+
+      reconnectDelayMs = 600
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      const flushBlock = (rawBlock: string): void => {
+        const lines = rawBlock.replace(/\r\n/g, '\n').split('\n')
+        let frameId: number | null = null
+        let frameEvent = ''
+        const dataLines: string[] = []
+
+        for (const line of lines) {
+          if (!line || line.startsWith(':')) continue
+          if (line.startsWith('id:')) {
+            const parsed = Number.parseInt(line.slice(3).trim(), 10)
+            if (Number.isFinite(parsed) && parsed > 0) frameId = parsed
+          } else if (line.startsWith('event:')) {
+            frameEvent = line.slice(6).trim()
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart())
+          }
+        }
+
+        if (dataLines.length === 0) return
+        const rawData = dataLines.join('\n')
+        try {
+          const parsed = JSON.parse(rawData) as Partial<ResearchEvent>
+          const eventId =
+            typeof parsed.event_id === 'number' && parsed.event_id > 0
+              ? parsed.event_id
+              : frameId ?? lastEventId + 1
+          const kind = typeof parsed.kind === 'string' && parsed.kind ? parsed.kind : frameEvent
+          if (!kind) return
+          if (eventId > lastEventId) {
+            lastEventId = eventId
+          }
+          const ev: ResearchEvent = {
+            event_id: eventId,
+            created_at: typeof parsed.created_at === 'string' ? parsed.created_at : null,
+            kind,
+            payload:
+              parsed.payload && typeof parsed.payload === 'object'
+                ? (parsed.payload as Record<string, unknown>)
+                : {},
+          }
+          onEvent(ev)
+          if (TERMINAL_RESEARCH_EVENT_KINDS.has(ev.kind)) {
+            sawTerminalEvent = true
+          }
+        } catch {
+          // Ignore malformed SSE frames and keep stream alive
+        }
+      }
+
+      while (!signal?.aborted) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let boundaryIdx = buffer.search(/\r?\n\r?\n/)
+        while (boundaryIdx !== -1) {
+          const block = buffer.slice(0, boundaryIdx)
+          const sepMatch = buffer.slice(boundaryIdx).match(/^\r?\n\r?\n/)
+          const sepLen = sepMatch ? sepMatch[0].length : 2
+          buffer = buffer.slice(boundaryIdx + sepLen)
+          flushBlock(block)
+          boundaryIdx = buffer.search(/\r?\n\r?\n/)
+        }
+      }
+      if (buffer.trim()) {
+        flushBlock(buffer)
+      }
+
+      if (sawTerminalEvent || signal?.aborted) {
+        return
+      }
+
+      // Server closed stream cleanly; verify whether run reached a terminal status before reconnecting
+      const latest = await fetchResearchRunApi(idToken, projectUuid, runUuid).catch(() => null)
+      if (latest && TERMINAL_RESEARCH_RUN_STATUSES.has(latest.status)) {
+        return
+      }
+    } catch (err) {
+      if (signal?.aborted) return
+      if (err instanceof DOMException && err.name === 'AbortError') return
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        onError?.(err)
+        return
+      }
+      onError?.(err)
+    }
+
+    await sleepWithSignal(reconnectDelayMs, signal)
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 5000)
+  }
+}
+
+export async function fetchModelCatalogApi(idToken: string): Promise<ModelCatalogResponse> {
+  const res = await fetch(`${API_BASE_URL}/models/catalog`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ModelCatalogResponse>(res, 'Failed to load model catalog')
+}
+
+export async function fetchModelSetsApi(idToken: string): Promise<ModelSetsResponse> {
+  const res = await fetch(`${API_BASE_URL}/me/model-sets`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ModelSetsResponse>(res, 'Failed to load model tier settings')
+}
+
+export async function updateModelSetApi(
+  idToken: string,
+  setName: ResearchModelSet,
+  tiers: Partial<ModelTierMap>,
+): Promise<ModelTierMap> {
+  const res = await fetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, {
+    method: 'PUT',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(tiers),
+  })
+  return readApiResponse<ModelTierMap>(res, 'Failed to save model tier settings')
+}
+
+export async function resetModelSetApi(
+  idToken: string,
+  setName: ResearchModelSet,
+): Promise<{ deleted: boolean }> {
+  const res = await fetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean }>(res, 'Failed to reset model tier settings')
+}
+
+export async function fetchProfileApi(idToken: string): Promise<UserProfile> {
+  const res = await fetch(`${API_BASE_URL}/me/profile`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<UserProfile>(res, 'Failed to load user profile')
+}
+
+export async function updateProfileApi(
+  idToken: string,
+  profile: {
+    name?: string | null
+    profession?: string | null
+    interests: string[]
+    expertise: UserProfileExpertise[]
+  },
+): Promise<UserProfile> {
+  const res = await fetch(`${API_BASE_URL}/me/profile`, {
+    method: 'PUT',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(profile),
+  })
+  return readApiResponse<UserProfile>(res, 'Failed to save user profile')
+}
+
+export async function clearProfileApi(idToken: string): Promise<{ deleted: boolean }> {
+  const res = await fetch(`${API_BASE_URL}/me/profile`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean }>(res, 'Failed to clear user profile')
+}
+
+export interface BackgroundArtifactJobResponse {
+  queued: boolean
+  job_id: string | null
+  status: string
+  title: string
+  type: string
+  preferred_format?: ArtifactExportFormat
+  format?: ArtifactExportFormat
+}
+
+export async function enqueueArtifactGenerationApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    prompt?: string
+    format?: ArtifactExportFormat
+    artifact_type?: string
+    title?: string | null
+    instructions?: string
+    convo_uuid?: string
+    artifact_uuid?: string
+    mode: 'managed' | 'byok'
+    model?: string
+    byokKey?: string | null
+  },
+): Promise<BackgroundArtifactJobResponse> {
+  const promptText = (payload.prompt ?? payload.instructions ?? '').trim()
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: payload.byokKey,
+    }),
+    body: JSON.stringify({
+      prompt: promptText,
+      format: payload.format ?? 'md',
+      artifact_type: payload.artifact_type ?? 'document',
+      title: payload.title?.trim() || undefined,
+      instructions: payload.instructions ?? promptText,
+      convo_uuid: payload.convo_uuid,
+      artifact_uuid: payload.artifact_uuid,
+      mode: payload.mode,
+      model: payload.model,
+      background: true,
+    }),
+  })
+  return readApiResponse<BackgroundArtifactJobResponse>(res, 'Failed to queue artifact generation')
+}
+
+export async function generateArtifactApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    prompt?: string
+    format?: ArtifactExportFormat
+    artifact_type?: string
+    title?: string | null
+    instructions?: string
+    convo_uuid?: string
+    artifact_uuid?: string
+    mode: 'managed' | 'byok'
+    model?: string
+    byokKey?: string | null
+  },
+): Promise<ArtifactRecord> {
+  const promptText = (payload.prompt ?? payload.instructions ?? '').trim()
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: payload.byokKey,
+    }),
+    body: JSON.stringify({
+      prompt: promptText,
+      format: payload.format ?? 'md',
+      artifact_type: payload.artifact_type ?? 'document',
+      title: payload.title?.trim() || undefined,
+      instructions: payload.instructions ?? promptText,
+      convo_uuid: payload.convo_uuid,
+      artifact_uuid: payload.artifact_uuid,
+      mode: payload.mode,
+      model: payload.model,
+    }),
+  })
+  return readApiResponse<ArtifactRecord>(res, 'Failed to generate artifact')
+}
+
+export async function fetchProjectArtifactsApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ArtifactRecord[]> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ArtifactRecord[]>(res, 'Failed to load project artifacts')
+}
+
+export async function fetchArtifactDetailApi(
+  idToken: string,
+  projectUuid: string,
+  artifactUuid: string,
+): Promise<ArtifactDetailRecord> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/artifacts/${artifactUuid}`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<ArtifactDetailRecord>(res, 'Failed to load artifact detail')
+}
+
+export async function deleteArtifactApi(
+  idToken: string,
+  projectUuid: string,
+  artifactUuid: string,
+): Promise<{ deleted: boolean; artifact_uuid: string }> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/artifacts/${artifactUuid}`,
+    {
+      method: 'DELETE',
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<{ deleted: boolean; artifact_uuid: string }>(
+    res,
+    'Failed to delete artifact',
+  )
+}
+
+export type ArtifactExportFormat = 'txt' | 'md' | 'pdf' | 'docx'
+
+export async function exportArtifactApi(
+  idToken: string,
+  projectUuid: string,
+  artifactUuid: string,
+  format: ArtifactExportFormat,
+): Promise<ExportedFile> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/artifacts/${artifactUuid}/export?format=${format}`,
+    { headers: buildRuntimeHeaders(idToken) },
+  )
+  if (!res.ok) {
+    await readApiResponse<never>(res, `Failed to export artifact as ${format.toUpperCase()}`)
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const match = /filename="([^"]+)"/.exec(disposition)
+  return { blob: await res.blob(), filename: match?.[1] ?? `kc-artifact.${format}` }
+}
+
+export async function addArtifactToKbApi(
+  idToken: string,
+  projectUuid: string,
+  artifactUuid: string,
+): Promise<ProjectDocumentRecord & { chunks_indexed?: number }> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/artifacts/${artifactUuid}/add-to-kb`,
+    {
+      method: 'POST',
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<ProjectDocumentRecord & { chunks_indexed?: number }>(
+    res,
+    'Failed to add artifact to Knowledge Base',
+  )
+}
+
+
+

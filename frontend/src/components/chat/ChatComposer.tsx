@@ -10,7 +10,6 @@ import {
   KeyRoundIcon,
   LayersIcon,
   MessageSquareIcon,
-  PlayIcon,
   PlusIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
@@ -54,7 +53,7 @@ import {
   getResearchSuiteById,
   type ModelSuiteId,
 } from '../../lib/modelCatalog'
-import type { ResearchRunRecord } from '../../lib/api'
+import type { ModelSetsResponse } from '../../lib/api'
 import type {
   AgentQueryMode,
   EffortLevel,
@@ -91,12 +90,13 @@ export interface ChatComposerProps {
   onChangeResearchMode: (mode: AgentQueryMode) => void
   selectedResearchSuite: ModelSuiteId | null
   onSelectResearchSuite: (suite: ModelSuiteId) => void
+  modelSetOverrides?: ModelSetsResponse | null
+  deepResearchWebEnabled: boolean
+  onToggleDeepResearchWeb: (enabled: boolean) => void
   executionMode: ExecutionMode
   onChangeExecutionMode: (mode: ExecutionMode) => void
   webSearchConfigured: boolean
   onOpenKeysSettings: () => void
-  pausedResearchRun: ResearchRunRecord | null
-  onResumePausedResearch: () => void
   isConvoWindowFull: boolean
   convoMessageCount: number
   maxConvoMessages: number
@@ -136,12 +136,13 @@ export function ChatComposer({
   onChangeResearchMode,
   selectedResearchSuite,
   onSelectResearchSuite,
+  modelSetOverrides,
+  deepResearchWebEnabled,
+  onToggleDeepResearchWeb,
   executionMode,
   onChangeExecutionMode,
   webSearchConfigured,
   onOpenKeysSettings,
-  pausedResearchRun,
-  onResumePausedResearch,
   isConvoWindowFull,
   convoMessageCount,
   maxConvoMessages,
@@ -177,6 +178,24 @@ export function ChatComposer({
         ? `Ask across ${includedDocsCount} ticked document${includedDocsCount === 1 ? '' : 's'}...`
         : 'Ask Rustin AI anything across this workspace...'
 
+  const formatTierLabel = (modelId: string, fallback: string): string => {
+    if (!modelId) return fallback
+    return MODELS.find((m) => m.id === modelId)?.label ?? modelId
+  }
+
+  const resolvedSuites = RESEARCH_MODEL_SUITES.map((suite) => {
+    const override = modelSetOverrides?.[suite.id]
+    if (!override) return suite
+    return {
+      ...suite,
+      tiers: {
+        light: formatTierLabel(override.light, suite.tiers.light),
+        medium: formatTierLabel(override.medium, suite.tiers.medium),
+        reasoning: formatTierLabel(override.reasoning, suite.tiers.reasoning),
+      },
+    }
+  })
+
   const submitDisabled =
     !promptInput.trim() ||
     isConvoWindowFull ||
@@ -206,33 +225,6 @@ export function ChatComposer({
             e.target.value = ''
           }}
         />
-
-        {pausedResearchRun && !sendingMessage && (
-          <div
-            role="status"
-            data-testid="kc-paused-research-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-2 text-xs text-foreground"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <SparklesIcon aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
-              <span className="truncate">
-                Deep Research paused after {pausedResearchRun.steps_used} step
-                {pausedResearchRun.steps_used === 1 ? '' : 's'}.
-              </span>
-            </div>
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              data-testid="kc-resume-research-btn"
-              onClick={onResumePausedResearch}
-              className="h-7 shrink-0 text-[11px]"
-            >
-              <PlayIcon data-icon="inline-start" aria-hidden="true" />
-              Resume Research
-            </Button>
-          </div>
-        )}
 
         {isConvoWindowFull && (
           <div
@@ -277,7 +269,7 @@ export function ChatComposer({
               aria-label="Available Deep Research model suites"
               className="grid grid-cols-1 gap-2 sm:grid-cols-2"
             >
-              {RESEARCH_MODEL_SUITES.map((suite) => (
+              {resolvedSuites.map((suite) => (
                 <button
                   key={suite.id}
                   type="button"
@@ -306,14 +298,13 @@ export function ChatComposer({
           </section>
         )}
 
-        {(isWebMode || isDeepResearch) && !webSearchConfigured && (
+        {(isWebMode || (isDeepResearch && deepResearchWebEnabled)) && !webSearchConfigured && (
           <div
             role="status"
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
           >
             <span>
-              No SerpApi key saved on this device ({window.location.host}). Web
-              search will not run until you configure one.
+              No SerpApi key entered for this session. Web search will not run until you add one in memory.
             </span>
             <Button
               type="button"
@@ -621,21 +612,45 @@ export function ChatComposer({
               )}
 
               {isDeepResearch && (
-                <div
-                  data-testid="kc-active-mode-chip-deep_research"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 pl-2.5 pr-1 text-xs font-medium text-primary"
-                >
-                  <SparklesIcon aria-hidden="true" className="size-3 shrink-0" />
-                  <span className="hidden @[26rem]/composer:inline">Deep Research</span>
+                <>
+                  <div
+                    data-testid="kc-active-mode-chip-deep_research"
+                    className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 pl-2.5 pr-1 text-xs font-medium text-primary"
+                  >
+                    <SparklesIcon aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="hidden @[26rem]/composer:inline">Deep Research</span>
+                    <button
+                      type="button"
+                      aria-label="Turn off Deep Research"
+                      onClick={() => onChangeResearchMode('normal')}
+                      className="inline-flex size-5 items-center justify-center rounded-full transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <XIcon aria-hidden="true" className="size-3" />
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    aria-label="Turn off Deep Research"
-                    onClick={() => onChangeResearchMode('normal')}
-                    className="inline-flex size-5 items-center justify-center rounded-full transition-colors hover:bg-primary/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-testid="kc-deep-research-web-toggle"
+                    aria-pressed={deepResearchWebEnabled}
+                    onClick={() => onToggleDeepResearchWeb(!deepResearchWebEnabled)}
+                    title={
+                      deepResearchWebEnabled
+                        ? 'Web search enabled for Deep Research (click to disable)'
+                        : 'Enable web search tools for Deep Research'
+                    }
+                    className={cn(
+                      'inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      deepResearchWebEnabled
+                        ? 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:border-sky-400/35 dark:bg-sky-400/10 dark:text-sky-300'
+                        : 'border-border bg-background/60 text-muted-foreground hover:bg-accent hover:text-foreground',
+                    )}
                   >
-                    <XIcon aria-hidden="true" className="size-3" />
+                    <GlobeIcon aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="hidden @[34rem]/composer:inline">
+                      {deepResearchWebEnabled ? 'Web on' : 'Web off'}
+                    </span>
                   </button>
-                </div>
+                </>
               )}
 
               {executionMode === 'byok' && (
@@ -717,7 +732,7 @@ export function ChatComposer({
                           value={selectedResearchSuite ?? ''}
                           onValueChange={(v) => onSelectResearchSuite(v as ModelSuiteId)}
                         >
-                          {RESEARCH_MODEL_SUITES.map((suite) => (
+                          {resolvedSuites.map((suite) => (
                             <DropdownMenuRadioItem
                               key={suite.id}
                               value={suite.id}

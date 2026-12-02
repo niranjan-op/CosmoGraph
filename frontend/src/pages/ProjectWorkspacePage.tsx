@@ -56,7 +56,10 @@ import {
   ChatComposer,
   type StagedAttachment,
 } from '../components/chat/ChatComposer'
+import { DeepResearchPanel } from '../components/chat/DeepResearchPanel'
 import { MessageActions } from '../components/chat/MessageActions'
+import { ModelTiersSettings } from '../components/settings/ModelTiersSettings'
+import { UserProfileSettings } from '../components/settings/UserProfileSettings'
 import { Orb } from '../components/ui/orb'
 import { Badge } from '../components/ui/badge'
 import { Bubble, BubbleContent } from '../components/ui/bubble'
@@ -160,6 +163,7 @@ import {
 } from '../components/ui/trace'
 import { useAuth } from '../lib/auth'
 import {
+  ApiError,
   SUPPORTED_EXTENSIONS,
   addArtifactToKbApi,
   cancelConversationMessageApi,
@@ -167,6 +171,7 @@ import {
   compactConversationApi,
   createConversationApi,
   createProjectInviteApi,
+  createResearchRunApi,
   deleteArtifactApi,
   deleteConversationApi,
   deleteDocumentApi,
@@ -178,43 +183,51 @@ import {
   fetchConversationDetailApi,
   fetchConversationsApi,
   fetchDocumentChunksApi,
+  fetchModelSetsApi,
   fetchProjectArtifactsApi,
   fetchProjectDocumentsApi,
   fetchProjectJobsApi,
-  fetchProjectResearchRunsApi,
+  fetchResearchRunApi,
   fetchUsageSummaryApi,
   getEffectiveIdToken,
-  pauseResearchRunApi,
+  listResearchRunsApi,
+  respondResearchRunApi,
   resumeConversationMessageStreamApi,
-  resumeResearchRunApi,
+  stopResearchRunApi,
+  submitResearchKeysApi,
   updateConversationApi,
   updateExcludedSourcesApi,
   updateProjectApi,
+  updateProjectDescriptionApi,
   updateSearchLimitsApi,
   type ArtifactDetailRecord,
   type ArtifactExportFormat,
   type ArtifactRecord,
   type DocumentChunkRecord,
   type JobStatusRecord,
-  type ResearchRunRecord,
+  type ModelSetsResponse,
+  type ResearchModelSet,
+  type ResearchRespondPayload,
+  type ResearchRun,
   type UsageSummaryRecord,
 } from '../lib/api'
 import {
-  buildDeepResearchTraceSteps,
+  createInitialResearchRunState,
   enqueueWorkspaceDocuments,
-  formatDeepResearchResult,
+  formatResearchReportCitations,
   getLlmByokKey,
   getSerpApiKey,
-  getTabRunnerId,
+  isResearchRunTerminal,
   setAgentOrbStyle,
   subscribeAgentOrbStyle,
+  subscribeResearchRun,
+  syncResearchRunSnapshot,
   loadSearchLimits,
   loadWorkspaceState,
   MANAGED_SEARCHES_PER_USER_PER_DAY,
   mapApiConversationToWorkspace,
   mapApiDocumentToWorkspace,
   mapApiMessageToWorkspace,
-  pollResearchRunToCompletion,
   queryWorkspaceAgent,
   removeProjectFromState,
   runThemeViewTransition,
@@ -236,7 +249,9 @@ import {
   type EffortLevel,
   type ExecutionMode,
   type InviteRole,
+  type MessageCitation,
   type MessageTraceStep,
+  type ResearchRunLiveState,
   type SearchLimits,
   type WorkspaceConversation,
   type WorkspaceMessage,
@@ -788,6 +803,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
   // D029 §5: Deep Research has no pre-selected default model suite.
   const [selectedResearchSuite, setSelectedResearchSuite] =
     useState<ModelSuiteId | null>(null)
+  const [deepResearchWebEnabled, setDeepResearchWebEnabled] = useState(false)
+  const [modelSetOverrides, setModelSetOverrides] =
+    useState<ModelSetsResponse | null>(null)
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([])
   const [sendingMessage, setSendingMessage] = useState(false)
   const [stoppingMessage, setStoppingMessage] = useState(false)
@@ -799,7 +817,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
     messageUuid: string | null
     researchRunUuid: string | null
   } | null>(null)
-  const [pausedResearchRun, setPausedResearchRun] = useState<ResearchRunRecord | null>(null)
+  const [researchRunsByUuid, setResearchRunsByUuid] = useState<
+    Record<string, ResearchRunLiveState>
+  >({})
+  const researchStreamsRef = useRef<Map<string, AbortController>>(new Map())
   const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
   const prevArtifactJobCountRef = useRef(0)
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
@@ -880,10 +901,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [workspaceTitleDraft, setWorkspaceTitleDraft] = useState('')
 
-  // Workspace Settings dialog state (General, Quotas, Search & Keys)
+  // Workspace Settings dialog state (General, Profile, Model Tiers, Quotas, Search & Keys)
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<
-    'general' | 'quotas' | 'keys'
+    'general' | 'profile' | 'models' | 'quotas' | 'keys'
   >('general')
   const [settingsNameDraft, setSettingsNameDraft] = useState('')
   const [settingsDescDraft, setSettingsDescDraft] = useState('')
@@ -918,7 +939,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const webSearchConfigured = savedSerpKeyPresent || vertexSearchEnabled
 
   const openSettingsDialog = (
-    tab: 'general' | 'quotas' | 'keys' = 'general',
+    tab: 'general' | 'profile' | 'models' | 'quotas' | 'keys' = 'general',
   ): void => {
     setSettingsTab(tab)
     handleOpenSettingsDialog(true)
@@ -966,6 +987,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
     const cleanName = settingsNameDraft.trim()
     if (!cleanName) return
     const cleanDesc = settingsDescDraft.trim()
+    if (cleanDesc.length > 2000) {
+      setWorkspaceError('Project description must be at most 2,000 characters.')
+      return
+    }
     const cleanMemory = settingsMemoryDraft.trim()
 
     setWorkspaceError(null)
@@ -976,6 +1001,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }
       if (cleanName !== project.name) {
         await updateProjectApi(token, project.project_uuid, cleanName)
+      }
+      if (cleanDesc !== (project.description || '').trim()) {
+        await updateProjectDescriptionApi(
+          token,
+          project.project_uuid,
+          cleanDesc || null,
+        )
       }
       saveProjectLocalMeta(project.project_uuid, {
         description: cleanDesc,
@@ -997,7 +1029,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
             : p,
         ),
       }))
-      setGeneralSavedNote('Project details and memory saved.')
+      setGeneralSavedNote('Project details and description saved.')
     } catch (err) {
       setGeneralSavedNote(null)
       setWorkspaceError(
@@ -1037,8 +1069,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
       setSearchSettingsMessage({
         kind: 'ok',
         text: serpKeyDraft.trim()
-          ? 'SerpApi key saved for this browser origin and rate limits synced to backend.'
-          : 'Search rate limits synced to backend; no personal SerpApi key saved in this browser.',
+          ? 'SerpApi key kept in memory for this session only and rate limits synced to backend.'
+          : 'Search rate limits synced to backend; no personal SerpApi key held in memory.',
       })
     } catch (err) {
       setSearchSettingsMessage({
@@ -1126,25 +1158,21 @@ export function ProjectWorkspacePage(): React.ReactElement {
           usage,
           artifacts,
           jobs,
+          modelSets,
         ] = await Promise.all([
           syncProjectWorkspaceData(token, projectId),
           fetchUsageSummaryApi(token).catch(() => null),
           fetchProjectArtifactsApi(token, projectId).catch(() => []),
           fetchProjectJobsApi(token, projectId, true).catch(() => []),
-          fetchProjectArtifactsApi(token, projectId).catch(() => null),
-          fetchProjectJobsApi(token, projectId, true).catch(() => null),
+          fetchModelSetsApi(token).catch(() => null),
         ])
         if (cancelled) return
 
         setProjectArtifacts(artifacts)
         setActiveJobs(jobs)
         prevArtifactJobCountRef.current = jobs.filter((j) => j.type === 'artifact').length
-        if (artifacts !== null) {
-          setProjectArtifacts(artifacts)
-        }
-        if (jobs !== null) {
-          setActiveJobs(jobs)
-          prevArtifactJobCountRef.current = jobs.filter((j) => j.type === 'artifact').length
+        if (modelSets) {
+          setModelSetOverrides(modelSets)
         }
 
         updateStore((prev) => ({
@@ -1217,11 +1245,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
     if (!token) return
 
     let cancelled = false
-    setPausedResearchRun(null)
 
     void Promise.all([
       fetchConversationDetailApi(token, projectId, activeConvoUuid),
-      fetchProjectResearchRunsApi(token, projectId, activeConvoUuid).catch(() => []),
+      listResearchRunsApi(token, projectId, activeConvoUuid).catch(() => []),
     ])
       .then(([detail, researchRuns]) => {
         if (cancelled || sendingMessageRef.current) return
@@ -1239,6 +1266,84 @@ export function ProjectWorkspacePage(): React.ReactElement {
         const displayableMessages = inFlightAi
           ? mappedMessages.filter((m) => m.message_uuid !== inFlightAi.message_uuid)
           : mappedMessages
+
+        // Merge persisted Deep Research v2 runs into conversation turns so reloads
+        // immediately restore both active and completed research runs.
+        const sortedRuns = [...researchRuns].sort((a, b) =>
+          (a.created_at || '').localeCompare(b.created_at || ''),
+        )
+        const runTurnMessages: WorkspaceMessage[] = []
+        const hydratedRunStates: Record<string, ResearchRunLiveState> = {}
+        for (const run of sortedRuns) {
+          hydratedRunStates[run.run_uuid] = createInitialResearchRunState(run)
+          const humanId = `dr-human-${run.run_uuid}`
+          const aiId = `dr-ai-${run.run_uuid}`
+          const createdIso = run.created_at || new Date().toISOString()
+          const hasHuman = displayableMessages.some((m) => m.message_uuid === humanId)
+          if (!hasHuman) {
+            runTurnMessages.push({
+              message_uuid: humanId,
+              local_only: true,
+              convo_uuid: activeConvoUuid,
+              user_uuid: run.user_uuid || user?.uid || 'dev_user_1',
+              content: run.question,
+              type: 'human',
+              status: 'answered',
+              mode: run.mode,
+              model: run.model_set || selectedModel,
+              effort: selectedEffort,
+              research_mode: 'deep_research',
+              input_tokens: Math.max(12, Math.ceil(run.question.length / 4)),
+              output_tokens: 0,
+              source_scope: run.source_scope || [],
+              citations: [],
+              trace_steps: [],
+              created_at: createdIso,
+            })
+          }
+          const hasAi = displayableMessages.some(
+            (m) => m.message_uuid === aiId || m.research_run_uuid === run.run_uuid,
+          )
+          if (!hasAi) {
+            const reportText = run.report?.markdown || ''
+            runTurnMessages.push({
+              message_uuid: aiId,
+              local_only: true,
+              research_run_uuid: run.run_uuid,
+              convo_uuid: activeConvoUuid,
+              user_uuid: null,
+              content: reportText,
+              type: 'ai',
+              status:
+                run.status === 'completed'
+                  ? 'answered'
+                  : run.status === 'cancelled'
+                    ? 'cancelled'
+                    : run.status === 'failed'
+                      ? 'failed'
+                      : 'streaming',
+              mode: run.mode,
+              model: run.model_set || selectedModel,
+              effort: selectedEffort,
+              research_mode: 'deep_research',
+              input_tokens: 0,
+              output_tokens: Math.ceil(reportText.length / 4),
+              source_scope: run.source_scope || [],
+              citations: formatResearchReportCitations(run.report, projectDocuments),
+              trace_steps: [],
+              created_at: run.updated_at || createdIso,
+            })
+          }
+        }
+
+        const combinedMessages = [...displayableMessages, ...runTurnMessages].sort((a, b) =>
+          (a.created_at || '').localeCompare(b.created_at || ''),
+        )
+
+        setResearchRunsByUuid((prev) => ({
+          ...prev,
+          ...hydratedRunStates,
+        }))
 
         updateStore((prev) => ({
           ...prev,
@@ -1262,25 +1367,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
           ),
           messages: [
             ...prev.messages.filter((m) => m.convo_uuid !== activeConvoUuid),
-            ...displayableMessages,
+            ...combinedMessages,
           ],
         }))
+
+        // Resume SSE streams for actively running Deep Research runs (runs already parked
+        // on a pending_interrupt render immediately and resume streaming upon user reply,
+        // avoiding HTTP/1.1 per-origin connection exhaustion when multiple runs exist).
+        for (const run of sortedRuns) {
+          if (!isResearchRunTerminal(run.status) && !run.pending_interrupt) {
+            startOrResumeResearchStream(token, projectId, run)
+          }
+        }
 
         if (inFlightAi) {
           void reattachInFlightChatTurn(token, projectId, activeConvoUuid, inFlightAi)
           return
         }
-
-        const runningResearch = researchRuns.find(
-          (r) => r.status === 'running' || r.status === 'planned',
-        )
-        if (runningResearch) {
-          void reattachInFlightResearchRun(token, projectId, activeConvoUuid, runningResearch)
-          return
-        }
-
-        const pausedRun = researchRuns.find((r) => r.status === 'paused') ?? null
-        setPausedResearchRun(pausedRun)
       })
       .catch((err) => {
         if (!cancelled) {
@@ -1954,8 +2057,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
     try {
       if (turn.researchRunUuid) {
-        const paused = await pauseResearchRunApi(token, project.project_uuid, turn.researchRunUuid)
-        setPausedResearchRun(paused)
+        await stopResearchRunApi(token, project.project_uuid, turn.researchRunUuid)
       } else if (turn.messageUuid && turn.convoUuid && turn.convoUuid !== 'draft') {
         await cancelConversationMessageApi(
           token,
@@ -2201,134 +2303,256 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  const reattachInFlightResearchRun = async (
+  // Abort any active Deep Research SSE streams when leaving the workspace
+  useEffect(() => {
+    const streams = researchStreamsRef.current
+    return () => {
+      for (const ctrl of streams.values()) {
+        ctrl.abort()
+      }
+      streams.clear()
+    }
+  }, [projectId])
+
+  const startOrResumeResearchStream = (
     token: string,
     targetProjectUuid: string,
-    targetConvoUuid: string,
-    initialRun: ResearchRunRecord,
-  ): Promise<void> => {
-    if (sendingMessageRef.current) return
-    sendingMessageRef.current = true
-    setSendingMessage(true)
-    setStoppingMessage(false)
-    setPausedResearchRun(null)
-    const placeholderId = `dr-pending-${initialRun.run_uuid}`
-    setPendingAiMessageId(placeholderId)
-    setPendingTraceSteps(buildDeepResearchTraceSteps(initialRun))
-
+    initialRun: ResearchRun,
+  ): void => {
+    const runUuid = initialRun.run_uuid
+    const existing = researchStreamsRef.current.get(runUuid)
+    if (existing) {
+      existing.abort()
+    }
     const controller = new AbortController()
-    activeAbortControllerRef.current = controller
-    activeTurnRef.current = {
-      convoUuid: targetConvoUuid,
-      messageUuid: null,
-      researchRunUuid: initialRun.run_uuid,
+    researchStreamsRef.current.set(runUuid, controller)
+
+    setResearchRunsByUuid((prev) => ({
+      ...prev,
+      [runUuid]: prev[runUuid]
+        ? syncResearchRunSnapshot(prev[runUuid], initialRun)
+        : createInitialResearchRunState(initialRun),
+    }))
+
+    if (isResearchRunTerminal(initialRun.status)) {
+      researchStreamsRef.current.delete(runUuid)
+      return
     }
 
-    try {
-      const finalRun = await pollResearchRunToCompletion({
-        idToken: token,
-        projectUuid: targetProjectUuid,
-        runUuid: initialRun.run_uuid,
-        initialRun,
-        signal: controller.signal,
-        onTraceUpdate: (steps) => setPendingTraceSteps(steps),
-      })
-      if (finalRun.status === 'paused') {
-        setPausedResearchRun(finalRun)
-      }
-      const formatted = formatDeepResearchResult(finalRun)
-      if (finalRun.status === 'completed') {
-        const detail = await fetchConversationDetailApi(token, targetProjectUuid, targetConvoUuid)
-        const mapped = (detail.messages || []).map(mapApiMessageToWorkspace)
-        updateStore((prev) => ({
+    void subscribeResearchRun({
+      idToken: token,
+      projectUuid: targetProjectUuid,
+      runUuid,
+      initialRun,
+      signal: controller.signal,
+      onStateChange: (nextState) => {
+        setResearchRunsByUuid((prev) => ({
           ...prev,
-          messages: [
-            ...prev.messages.filter((m) => m.convo_uuid !== targetConvoUuid),
-            ...mapped,
-          ],
+          [runUuid]: nextState,
         }))
-      } else {
+        const latest = nextState.run
+        const reportText = latest.report?.markdown || ''
         updateStore((prev) => ({
           ...prev,
-          messages: [
-            ...prev.messages,
-            {
-              message_uuid: formatted.aiMessageUuid || crypto.randomUUID(),
-              local_only: !formatted.aiMessageUuid,
-              convo_uuid: targetConvoUuid,
-              user_uuid: null,
-              content: formatted.content,
-              type: 'ai',
-              status: formatted.cancelled ? 'cancelled' : 'answered',
-              mode: finalRun.mode,
-              model: selectedModel,
-              effort: selectedEffort,
-              research_mode: 'deep_research',
-              input_tokens: formatted.inputTokens,
-              output_tokens: formatted.outputTokens,
-              source_scope: includedDocuments.map((d) => d.doc_uuid),
-              citations: formatted.citations,
-              trace_steps: formatted.traceSteps,
-              created_at: new Date().toISOString(),
-            },
-          ],
-        }))
-      }
-    } catch (err) {
-      if (!(err instanceof DOMException && err.name === 'AbortError')) {
-        setWorkspaceError(
-          err instanceof Error ? err.message : 'Unable to track deep research progress.',
-        )
-      }
-    } finally {
-      const finishedConvoUuid = activeTurnRef.current?.convoUuid
-      if (finishedConvoUuid) {
-        updateStore((prev) => ({
-          ...prev,
-          conversations: prev.conversations.map((c) =>
-            c.convo_uuid === finishedConvoUuid ? { ...c, has_active_turn: false } : c,
+          messages: prev.messages.map((m) =>
+            m.research_run_uuid === runUuid
+              ? {
+                  ...m,
+                  content: reportText || m.content,
+                  status:
+                    latest.status === 'completed'
+                      ? 'answered'
+                      : latest.status === 'cancelled'
+                        ? 'cancelled'
+                        : latest.status === 'failed'
+                          ? 'failed'
+                          : 'streaming',
+                  citations: latest.report
+                    ? formatResearchReportCitations(latest.report, prev.documents)
+                    : m.citations,
+                  trace_steps: nextState.traceSteps,
+                }
+              : m,
           ),
         }))
+        if (isResearchRunTerminal(latest.status)) {
+          void fetchUsageSummaryApi(token)
+            .then((summary) => setUsageSummary(summary))
+            .catch(() => {
+              // Non-fatal usage refresh
+            })
+        }
+      },
+    })
+      .catch((err) => {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setWorkspaceError(
+            err instanceof Error ? err.message : 'Unable to stream deep research events.',
+          )
+        }
+      })
+      .finally(() => {
+        if (researchStreamsRef.current.get(runUuid) === controller) {
+          researchStreamsRef.current.delete(runUuid)
+        }
+      })
+  }
+
+  const handleSelectResearchSuite = (suite: ModelSuiteId): void => {
+    setSelectedResearchSuite(suite)
+    if (suite === 'nvidia') {
+      const ackKey = 'kc_training_notice_ack:suite-nvidia'
+      let acked = false
+      try {
+        acked = window.sessionStorage.getItem(ackKey) === '1'
+      } catch {
+        acked = false
       }
-      activeAbortControllerRef.current = null
-      activeTurnRef.current = null
-      sendingMessageRef.current = false
-      setSendingMessage(false)
-      setStoppingMessage(false)
-      setPendingAiMessageId(null)
-      setPendingTraceSteps([])
+      if (!acked) {
+        setTrainingWarningModel({
+          id: 'suite-nvidia',
+          label: 'NVIDIA Suite (Free OpenRouter models)',
+        })
+      }
     }
   }
 
-  const handleResumePausedResearch = async (): Promise<void> => {
-    if (!project || !pausedResearchRun || sendingMessageRef.current) return
+  const handleRespondResearchRun = async (
+    runUuid: string,
+    payload: ResearchRespondPayload,
+  ): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      throw new Error('Authentication required to respond to Deep Research.')
+    }
+    const existingState = researchRunsByUuid[runUuid]
+    const isByok = existingState?.run.mode === 'byok'
+    const byokKey = isByok ? getLlmByokKey() : null
+    const serpKey = getSerpApiKey()
+    const payloadWithModel: ResearchRespondPayload =
+      isByok && !payload.model
+        ? { ...payload, model: selectedModel }
+        : payload
+
+    const updated = await respondResearchRunApi(
+      token,
+      project.project_uuid,
+      runUuid,
+      payloadWithModel,
+      { byokKey, serpKey },
+    )
+    setResearchRunsByUuid((prev) => ({
+      ...prev,
+      [runUuid]: prev[runUuid]
+        ? syncResearchRunSnapshot(prev[runUuid], updated)
+        : createInitialResearchRunState(updated),
+    }))
+    if (!isResearchRunTerminal(updated.status) && !researchStreamsRef.current.has(runUuid)) {
+      startOrResumeResearchStream(token, project.project_uuid, updated)
+    }
+    if ('action' in payload && payload.action === 'approve') {
+      void fetchUsageSummaryApi(token)
+        .then((summary) => setUsageSummary(summary))
+        .catch(() => {
+          // Non-fatal usage refresh
+        })
+    }
+  }
+
+  const handleSubmitResearchKeys = async (
+    runUuid: string,
+    keys: {
+      byokKey?: string | null
+      serpKey?: string | null
+      model?: string | null
+      base_url?: string | null
+    },
+  ): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      throw new Error('Authentication required to resume Deep Research.')
+    }
+    // Keep re-entered keys in memory ONLY (never persisted to localStorage/sessionStorage)
+    if (keys.byokKey?.trim()) {
+      setLlmByokKey(keys.byokKey.trim())
+    }
+    if (keys.serpKey?.trim()) {
+      setSerpApiKey(keys.serpKey.trim())
+      setSavedSerpKeyPresent(true)
+    }
+    const updated = await submitResearchKeysApi(
+      token,
+      project.project_uuid,
+      runUuid,
+      keys,
+    )
+    setResearchRunsByUuid((prev) => ({
+      ...prev,
+      [runUuid]: prev[runUuid]
+        ? syncResearchRunSnapshot(prev[runUuid], updated)
+        : createInitialResearchRunState(updated),
+    }))
+    if (!isResearchRunTerminal(updated.status)) {
+      startOrResumeResearchStream(token, project.project_uuid, updated)
+    }
+  }
+
+  const handleStopResearchRun = async (runUuid: string): Promise<void> => {
+    if (!project) return
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) return
-    setWorkspaceError(null)
-    try {
-      const resumed = await resumeResearchRunApi(
-        token,
-        project.project_uuid,
-        pausedResearchRun.run_uuid,
-        getTabRunnerId(),
-        {
-          auto_run: true,
-          byokKey: executionMode === 'byok' ? getLlmByokKey() : null,
-          serpKey: getSerpApiKey(),
-          search_limits: loadSearchLimits() as unknown as Record<string, number>,
-        },
-      )
-      setPausedResearchRun(null)
-      void reattachInFlightResearchRun(
-        token,
-        project.project_uuid,
-        resumed.convo_uuid || activeConvoUuid,
-        resumed,
-      )
-    } catch (err) {
-      setWorkspaceError(
-        err instanceof Error ? err.message : 'Unable to resume deep research run.',
-      )
+    const ctrl = researchStreamsRef.current.get(runUuid)
+    if (ctrl) {
+      ctrl.abort()
+      researchStreamsRef.current.delete(runUuid)
+    }
+    const stopped = await stopResearchRunApi(token, project.project_uuid, runUuid)
+    setResearchRunsByUuid((prev) => ({
+      ...prev,
+      [runUuid]: {
+        ...(prev[runUuid]
+          ? syncResearchRunSnapshot(prev[runUuid], stopped)
+          : createInitialResearchRunState(stopped)),
+        streamConnected: false,
+      },
+    }))
+    updateStore((prev) => ({
+      ...prev,
+      messages: prev.messages.map((m) =>
+        m.research_run_uuid === runUuid
+          ? { ...m, status: stopped.status === 'completed' ? 'answered' : 'cancelled' }
+          : m,
+      ),
+    }))
+  }
+
+  const handleRefreshResearchRun = async (runUuid: string): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) return
+    const fresh = await fetchResearchRunApi(token, project.project_uuid, runUuid)
+    setResearchRunsByUuid((prev) => ({
+      ...prev,
+      [runUuid]: prev[runUuid]
+        ? syncResearchRunSnapshot(prev[runUuid], fresh)
+        : createInitialResearchRunState(fresh),
+    }))
+  }
+
+  const handleInspectResearchCitation = (cit: MessageCitation): void => {
+    if (cit.doc_uuid) {
+      void handleOpenPassageInspector({
+        docUuid: cit.doc_uuid,
+        filename: cit.filename,
+        targetPage: cit.page_start,
+        targetPara: cit.para_start,
+        targetChunkId: cit.source_id,
+        highlightExcerpt: cit.excerpt,
+      })
+    } else if (cit.source_kind === 'url' && cit.source_id.startsWith('http')) {
+      window.open(cit.source_id, '_blank', 'noopener,noreferrer')
     }
   }
 
@@ -2358,6 +2582,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
       )
       return
     }
+    if (
+      researchMode === 'deep_research' &&
+      executionMode === 'byok' &&
+      !getLlmByokKey()
+    ) {
+      setWorkspaceError(
+        'Enter your personal LLM API key in Settings → Search & Keys (held in memory only) before starting BYOK Deep Research.',
+      )
+      return
+    }
 
     const effectiveModel =
       researchMode === 'deep_research' && executionMode === 'managed'
@@ -2371,7 +2605,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
 
     setWorkspaceError(null)
-    setPausedResearchRun(null)
     let activeConvoId = activeConvoUuid
     let targetConvoTitle = activeConversation?.title || 'New research conversation'
     const nowIso = new Date().toISOString()
@@ -2503,6 +2736,65 @@ export function ProjectWorkspacePage(): React.ReactElement {
         }
       })
 
+      if (researchMode === 'deep_research') {
+        const modelSet: ResearchModelSet =
+          executionMode === 'byok'
+            ? (selectedModel.startsWith('gemini') ? 'gemini' : 'nvidia')
+            : selectedResearchSuite!
+        const createdRun = await createResearchRunApi(
+          token,
+          project.project_uuid,
+          {
+            question: text,
+            convo_uuid: activeConvoId,
+            model_set: modelSet,
+            mode: executionMode,
+            web_enabled: deepResearchWebEnabled,
+            excluded_doc_uuids: excludedDocUuids,
+            model: executionMode === 'byok' ? selectedModel : undefined,
+          },
+          {
+            byokKey: executionMode === 'byok' ? getLlmByokKey() : null,
+            serpKey: getSerpApiKey(),
+          },
+        )
+        const drHumanId = `dr-human-${createdRun.run_uuid}`
+        const drAiId = `dr-ai-${createdRun.run_uuid}`
+        const drAiMessage: WorkspaceMessage = {
+          message_uuid: drAiId,
+          local_only: true,
+          research_run_uuid: createdRun.run_uuid,
+          convo_uuid: activeConvoId,
+          user_uuid: null,
+          content: '',
+          type: 'ai',
+          status: 'streaming',
+          mode: createdRun.mode,
+          model: createdRun.model_set || effectiveModel,
+          effort: selectedEffort,
+          research_mode: 'deep_research',
+          input_tokens: 0,
+          output_tokens: 0,
+          source_scope: createdRun.source_scope || currentAllowedDocUuids,
+          citations: [],
+          trace_steps: [],
+          created_at: createdRun.created_at || new Date().toISOString(),
+        }
+        updateStore((prev) => ({
+          ...prev,
+          messages: [
+            ...prev.messages.map((m) =>
+              m.message_uuid === optimisticHumanUuid
+                ? { ...m, message_uuid: drHumanId, local_only: true }
+                : m,
+            ),
+            drAiMessage,
+          ],
+        }))
+        startOrResumeResearchStream(token, project.project_uuid, createdRun)
+        return
+      }
+
       const response = await queryWorkspaceAgent({
         idToken: token,
         projectUuid: project.project_uuid,
@@ -2528,10 +2820,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
         },
         onTraceUpdate: (steps) => setPendingTraceSteps(steps),
       })
-
-      if (response.researchRun?.status === 'paused') {
-        setPausedResearchRun(response.researchRun)
-      }
 
       const aiMessage: WorkspaceMessage = {
         message_uuid: response.aiMessageUuid || nextAiMessageUuid,
@@ -2638,7 +2926,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
           // Non-fatal quota refresh
         })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to send message.'
+      let msg = err instanceof Error ? err.message : 'Unable to send message.'
+      if (err instanceof ApiError && err.status === 402 && err.resetsAt) {
+        const resetDate = new Date(err.resetsAt)
+        const formattedReset = Number.isNaN(resetDate.getTime())
+          ? err.resetsAt
+          : resetDate.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+        msg = `${msg} Resets at ${formattedReset}.`
+      }
       setWorkspaceError(msg)
       if (!isCurrentDraft || draftConvoToSave) {
         updateStore((prev) => ({
@@ -3414,26 +3709,45 @@ export function ProjectWorkspacePage(): React.ReactElement {
               <Tabs
                 value={settingsTab}
                 onValueChange={(val) =>
-                  setSettingsTab(val as 'general' | 'quotas' | 'keys')
+                  setSettingsTab(
+                    val as 'general' | 'profile' | 'models' | 'quotas' | 'keys',
+                  )
                 }
                 className="w-full"
               >
-                <TabsList className="grid w-full grid-cols-3 bg-muted/60 p-1">
+                <TabsList className="flex h-auto w-full flex-wrap gap-1 bg-muted/60 p-1 sm:grid sm:grid-cols-5">
                   <TabsTrigger
                     value="general"
-                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                    data-testid="kc-settings-tab-general"
+                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
                   >
                     General
                   </TabsTrigger>
                   <TabsTrigger
+                    value="profile"
+                    data-testid="kc-settings-tab-profile"
+                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
+                  >
+                    Profile
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="models"
+                    data-testid="kc-settings-tab-models"
+                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
+                  >
+                    Model Tiers
+                  </TabsTrigger>
+                  <TabsTrigger
                     value="quotas"
-                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                    data-testid="kc-settings-tab-quotas"
+                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
                   >
                     Quotas
                   </TabsTrigger>
                   <TabsTrigger
                     value="keys"
-                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                    data-testid="kc-settings-tab-keys"
+                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
                   >
                     Search &amp; Keys
                   </TabsTrigger>
@@ -3467,15 +3781,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       </Field>
 
                       <Field className="gap-1.5">
-                        <FieldLabel
-                          htmlFor="settings-project-desc"
-                          className="text-sm font-medium text-foreground"
-                        >
-                          Description
-                        </FieldLabel>
+                        <div className="flex items-center justify-between gap-2">
+                          <FieldLabel
+                            htmlFor="settings-project-desc"
+                            className="text-sm font-medium text-foreground"
+                          >
+                            Project Description
+                          </FieldLabel>
+                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                            {settingsDescDraft.length.toLocaleString()}/2,000
+                          </span>
+                        </div>
                         <Textarea
                           id="settings-project-desc"
-                          rows={2}
+                          data-testid="kc-settings-project-desc"
+                          rows={3}
+                          maxLength={2000}
+                          placeholder="Describe this project's domain, goals, or scope (injected into agent context)..."
                           value={settingsDescDraft}
                           onChange={(e) => {
                             setSettingsDescDraft(e.target.value)
@@ -3792,7 +4114,26 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   </div>
                 </TabsContent>
 
-                {/* TAB 2: Live Usage & Quotas */}
+                {/* TAB 2: User Profile */}
+                <TabsContent value="profile" className="mt-5">
+                  <UserProfileSettings
+                    theme={store.theme}
+                    idToken={getEffectiveIdToken(user?.idToken) || null}
+                    active={settingsDialogOpen && settingsTab === 'profile'}
+                  />
+                </TabsContent>
+
+                {/* TAB 3: Deep Research Model Tiers */}
+                <TabsContent value="models" className="mt-5">
+                  <ModelTiersSettings
+                    theme={store.theme}
+                    idToken={getEffectiveIdToken(user?.idToken) || null}
+                    active={settingsDialogOpen && settingsTab === 'models'}
+                    onModelSetsUpdated={setModelSetOverrides}
+                  />
+                </TabsContent>
+
+                {/* TAB 4: Live Usage & Quotas */}
                 <TabsContent value="quotas" className="mt-5 flex flex-col gap-5">
                   {/* Top Summary Header */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3869,17 +4210,40 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       </span>
                     </div>
 
-                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
-                      <span className="text-xs font-medium text-foreground/75">
-                        Deep Research
-                      </span>
-                      <span className="text-lg font-semibold tabular-nums text-foreground">
-                        {(usageSummary?.totals?.deep_research_runs ?? usageSummary?.daily_used.deep_research_runs ?? 0).toLocaleString()}
-                      </span>
-                      <span className="text-xs text-foreground/65 tabular-nums">
-                        Active: {usageSummary?.totals?.active_research_runs ?? 0} / {usageSummary?.daily_limits.active_research_runs ?? 2}
-                      </span>
-                    </div>
+                    {(() => {
+                      const drRes = usageSummary?.resources?.find(
+                        (r) => r.key === 'deep_research',
+                      )
+                      const monthlyUsed = drRes?.used ?? 0
+                      const monthlyLimit = drRes?.limit ?? 1
+                      const drWindowLabel = formatUsageWindowLabel(
+                        drRes?.window ?? 'monthly',
+                      )
+                      return (
+                        <div
+                          data-testid="kc-usage-deep-research-card"
+                          className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-medium text-foreground/75">
+                              Deep Research
+                            </span>
+                            <span className="rounded border border-border bg-card px-1 py-0.5 text-[10px] font-medium text-foreground/70">
+                              {drWindowLabel}
+                            </span>
+                          </div>
+                          <span className="text-lg font-semibold tabular-nums text-foreground">
+                            {monthlyUsed.toLocaleString()}
+                            <span className="text-xs font-normal text-foreground/65">
+                              {' '}/ {monthlyLimit.toLocaleString()}
+                            </span>
+                          </span>
+                          <span className="text-xs text-foreground/65 tabular-nums">
+                            Active: {drRes?.active_used ?? usageSummary?.totals?.active_research_runs ?? 0} · Total: {drRes?.total_used ?? usageSummary?.totals?.deep_research_runs ?? 0}
+                          </span>
+                        </div>
+                      )
+                    })()}
                   </div>
 
                   {/* Detailed Per-Resource Tracked Usage & Limits */}
@@ -3932,6 +4296,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             secondaryBits.push(
                               `In ${formatCompactNumber(res.total_input_used)} · Out ${formatCompactNumber(res.total_output_used)}`,
                             )
+                          }
+                          if (res.active_used !== undefined && res.active_used > 0) {
+                            secondaryBits.push(`Active now: ${res.active_used.toLocaleString()}`)
                           }
                           if (res.today_used !== undefined && res.window === 'total') {
                             secondaryBits.push(`Today: ${res.today_used.toLocaleString()}`)
@@ -4006,6 +4373,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             used: usageSummary?.daily_used.serp_search ?? 0,
                             limit: usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day,
                             unit: 'searches',
+                          },
+                          {
+                            label: 'Deep Research Runs (Monthly)',
+                            used: 0,
+                            limit: 1,
+                            unit: 'runs',
                           },
                         ].map((row) => (
                           <div key={row.label} className="flex flex-col gap-1.5">
@@ -4097,13 +4470,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       </li>
                       <li>
                         {savedSerpKeyPresent
-                          ? 'Your personal SerpApi key stored on this device powers Web Search and Deep Research.'
+                          ? 'Your personal SerpApi key held in memory for this session powers Web Search and Deep Research.'
                           : vertexSearchEnabled
-                            ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded searches per user per day. Add a personal SerpApi key in Search & Keys to use your own quota.`
-                            : 'Add a personal SerpApi key in Search & Keys (stored locally on this device only) to enable live Web Search and Deep Research.'}
+                            ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded searches per user per day. Add a personal SerpApi key in Search & Keys (memory only) to use your own quota.`
+                            : 'Add a personal SerpApi key in Search & Keys (held in memory only, cleared on reload) to enable live Web Search.'}
                       </li>
                       <li>
-                        Switch to <strong className="font-semibold text-foreground">BYOK</strong> with your own API key for unlimited interactive chat turns when managed quota is spent.
+                        Deep Research managed quota is <strong className="font-semibold text-foreground">1 run per month</strong>, consumed when you approve a plan and refunded automatically if a run fails before producing a report.
+                      </li>
+                      <li>
+                        Switch to <strong className="font-semibold text-foreground">BYOK</strong> with your own API key (memory only) for unlimited interactive chat and BYOK Deep Research runs.
                       </li>
                     </ul>
                   </div>
@@ -4137,8 +4513,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             {serpKeyDraft.trim() !== (getSerpApiKey() || '')
                               ? 'Unsaved — Click Save'
                               : savedSerpKeyPresent
-                                ? 'Saved On Device'
-                                : 'Not Saved'}
+                                ? 'In Memory (Session)'
+                                : 'Not Set'}
                           </Badge>
                         </div>
                         <PasswordInput
@@ -4154,7 +4530,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                           }}
                         />
                         <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Stored locally in this browser only when you click Save.
+                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Held in memory only for this tab session — never saved to localStorage, sessionStorage, or the database.
                         </FieldDescription>
                       </Field>
 
@@ -4267,7 +4643,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             variant="outline"
                             className="px-2 py-0.5 text-xs font-medium text-foreground/80"
                           >
-                            Stored Locally
+                            Memory Only
                           </Badge>
                         </div>
                         <PasswordInput
@@ -4275,7 +4651,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                           autoComplete="off"
                           showLabel="Show API key"
                           hideLabel="Hide API key"
-                          placeholder="Paste your Gemini API key for unlimited chat..."
+                          placeholder="Paste your LLM API key (memory only)..."
                           value={llmByokKeyDraft}
                           onChange={(e) => {
                             setLlmByokKeyDraft(e.target.value)
@@ -4283,7 +4659,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                           }}
                         />
                         <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Used for interactive chat when your managed daily quota is spent or whenever BYOK mode is active.
+                          Held in memory only for this tab session (never written to localStorage, sessionStorage, or the database). Used whenever BYOK mode is active.
                         </FieldDescription>
                       </Field>
                     </FieldGroup>
@@ -4962,7 +5338,15 @@ export function ProjectWorkspacePage(): React.ReactElement {
                         )
                       }
 
-                      const isThinkingMsg = msg.status === 'streaming'
+                      const linkedResearchState = msg.research_run_uuid
+                        ? researchRunsByUuid[msg.research_run_uuid]
+                        : undefined
+                      const isThinkingMsg = !linkedResearchState && msg.status === 'streaming'
+                      const isResearchActivelyRunning = Boolean(
+                        linkedResearchState &&
+                          !isResearchRunTerminal(linkedResearchState.run.status) &&
+                          !linkedResearchState.run.pending_interrupt,
+                      )
                       const isTokenStreaming = msg.message_uuid === streamingMessageUuid
 
                       return (
@@ -4973,7 +5357,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 color={auraPalette.color}
                                 midColor={auraPalette.midColor}
                                 deepColor={auraPalette.deepColor}
-                                thinking={isThinkingMsg || isTokenStreaming}
+                                thinking={
+                                  isThinkingMsg ||
+                                  isResearchActivelyRunning ||
+                                  isTokenStreaming
+                                }
                                 orbStyle={currentOrbStyle}
                                 originRectRef={orbOriginRectRef}
                               />
@@ -4985,7 +5373,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                   <AgentOrb
                                     styleType={currentOrbStyle}
                                     variant="avatar"
-                                    thinking={isThinkingMsg || isTokenStreaming}
+                                    thinking={
+                                      isThinkingMsg ||
+                                      isResearchActivelyRunning ||
+                                      isTokenStreaming
+                                    }
                                     color={auraPalette.color}
                                     midColor={auraPalette.midColor}
                                     deepColor={auraPalette.deepColor}
@@ -5077,6 +5469,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                     </TraceLine>
                                   </Trace>
                                 )
+                              ) : msg.research_run_uuid &&
+                                researchRunsByUuid[msg.research_run_uuid] ? (
+                                <DeepResearchPanel
+                                  theme={store.theme}
+                                  liveState={researchRunsByUuid[msg.research_run_uuid]}
+                                  documents={projectDocuments}
+                                  excludedDocUuids={excludedDocUuids}
+                                  defaultByokModel={selectedModel}
+                                  onRespond={handleRespondResearchRun}
+                                  onSubmitKeys={handleSubmitResearchKeys}
+                                  onStop={handleStopResearchRun}
+                                  onRefreshRun={handleRefreshResearchRun}
+                                  onInspectCitation={handleInspectResearchCitation}
+                                />
                               ) : (
                                 <>
                                   {/* 1. Agent Activity Trace (`@shadcn/trace` + `@shadcn/code-block`) */}
@@ -5416,15 +5822,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
             researchMode={researchMode}
             onChangeResearchMode={setResearchMode}
             selectedResearchSuite={selectedResearchSuite}
-            onSelectResearchSuite={setSelectedResearchSuite}
+            onSelectResearchSuite={handleSelectResearchSuite}
+            modelSetOverrides={modelSetOverrides}
+            deepResearchWebEnabled={deepResearchWebEnabled}
+            onToggleDeepResearchWeb={setDeepResearchWebEnabled}
             executionMode={executionMode}
             onChangeExecutionMode={setExecutionMode}
             webSearchConfigured={webSearchConfigured}
             onOpenKeysSettings={() => openSettingsDialog('keys')}
-            pausedResearchRun={pausedResearchRun}
-            onResumePausedResearch={() => {
-              void handleResumePausedResearch()
-            }}
             isConvoWindowFull={isConvoWindowFull}
             convoMessageCount={convoMessageCount}
             maxConvoMessages={maxConvoMessages}
@@ -6565,11 +6970,17 @@ export function ProjectWorkspacePage(): React.ReactElement {
               variant="outline"
               size="sm"
               onClick={() => {
-                setSelectedModel('gemini-3.1-flash-lite')
+                if (trainingWarningModel?.id === 'suite-nvidia') {
+                  setSelectedResearchSuite('gemini')
+                } else {
+                  setSelectedModel('gemini-3.1-flash-lite')
+                }
                 setTrainingWarningModel(null)
               }}
             >
-              Switch to Gemini 3.1 Flash-Lite
+              {trainingWarningModel?.id === 'suite-nvidia'
+                ? 'Switch to Gemini Suite'
+                : 'Switch to Gemini 3.1 Flash-Lite'}
             </Button>
             <Button
               type="button"
