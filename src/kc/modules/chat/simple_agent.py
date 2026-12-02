@@ -237,7 +237,7 @@ async def _tools_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
         rt.tool_step_counter += 1
         return rt.tool_step_counter
 
-    tool_messages, terminal_args = await execute_tool_calls(
+    tool_messages, terminal_calls = await execute_tool_calls(
         all_calls,
         tools_by_name=rt.tools_by_name,
         emit_trace=rt.emit_trace,
@@ -250,9 +250,7 @@ async def _tools_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
     )
 
     submitted: GroundedAgentAnswer | None = None
-    submit_args = terminal_args.get(SUBMIT_ANSWER_TOOL)
-    if submit_args is not None:
-        call_id = next(c["id"] for c in all_calls if c["name"] == SUBMIT_ANSWER_TOOL)
+    for call_id, _t_name, submit_args in terminal_calls:
         try:
             validated = _SubmitAnswerArgs.model_validate(submit_args)
             submitted = GroundedAgentAnswer(

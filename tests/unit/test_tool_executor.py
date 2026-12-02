@@ -36,11 +36,31 @@ async def test_executor_returns_terminal_args_and_skips_execution() -> None:
     )
 
     assert ran == [{"text": "hi"}]
-    assert terminal == {"submit_findings": {"summary": "done"}}
+    assert terminal == [("c2", "submit_findings", {"summary": "done"})]
     assert [(m.tool_call_id, m.status) for m in msgs] == [("c1", "success"), ("c3", "error")]
     assert msgs[0].content == "echo:hi"
     assert msgs[1].content.startswith("TOOL_ERROR: invalid JSON tool arguments")
     assert [t["id"] for t in traces] == ["tr-tool-1", "tr-tool-1"]
+
+
+@pytest.mark.asyncio
+async def test_executor_preserves_duplicate_terminal_call_ids() -> None:
+    msgs, terminal = await execute_tool_calls(
+        [
+            {"id": "t1", "name": "submit_answer", "args": {"answer": "first"}},
+            {"id": "t2", "name": "submit_answer", "args": {"answer": "second"}},
+        ],
+        tools_by_name={},
+        emit_trace=None,
+        step_counter=lambda: 1,
+        terminal_tools={"submit_answer"},
+    )
+
+    assert msgs == []
+    assert terminal == [
+        ("t1", "submit_answer", {"answer": "first"}),
+        ("t2", "submit_answer", {"answer": "second"}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -53,6 +73,6 @@ async def test_executor_unknown_tool_error_message() -> None:
         terminal_tools=set(),
     )
 
-    assert terminal == {}
+    assert terminal == []
     assert msgs[0].status == "error"
     assert msgs[0].content == "TOOL_ERROR: unknown tool 'nope'"

@@ -571,3 +571,61 @@ async def test_provider_rejecting_tool_choice_falls_back_to_auto():
     )
     assert res.answer.answer == "Hi!"
     assert model.tool_choice is None
+
+
+async def test_duplicate_submit_answer_calls_produce_two_tool_messages():
+    dual_submit = AIMessage(
+        content="",
+        tool_calls=[
+            {
+                "name": "submit_answer",
+                "args": {
+                    "answer": "First draft.",
+                    "cited_chunk_ids": [],
+                    "cited_node_uuids": [],
+                    "cited_urls": [],
+                    "uses_project_facts": True,
+                },
+                "id": "sub-1",
+            },
+            {
+                "name": "submit_answer",
+                "args": {
+                    "answer": "Second draft.",
+                    "cited_chunk_ids": [],
+                    "cited_node_uuids": [],
+                    "cited_urls": [],
+                    "uses_project_facts": True,
+                },
+                "id": "sub-2",
+            },
+        ],
+    )
+    model = ScriptedChatModel(
+        responses=[
+            dual_submit,
+            # Gate asks for citations; model responds with two valid general-knowledge submits.
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {"answer": "Draft A", "uses_project_facts": False},
+                        "id": "sub-3",
+                    },
+                    {
+                        "name": "submit_answer",
+                        "args": {"answer": "Draft B", "uses_project_facts": False},
+                        "id": "sub-4",
+                    },
+                ],
+            ),
+        ]
+    )
+    res = await run_simple_agent(
+        model=model, ctx=_make_ctx(), system_prompt="sys", history=[], query="hi", on_trace=None, session=None
+    )
+    tool_msgs = [m for m in model.calls[1] if isinstance(m, ToolMessage)]
+    assert [m.tool_call_id for m in tool_msgs] == ["sub-1", "sub-2"]
+    assert all(m.content == "ANSWER_RECORDED" for m in tool_msgs)
+    assert res.answer.answer == "Draft B"

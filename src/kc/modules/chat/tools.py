@@ -857,11 +857,12 @@ async def execute_tool_calls(
     emit_trace: Callable[[dict], Awaitable[None]] | None,
     step_counter: Callable[[], int],
     terminal_tools: set[str],
-) -> tuple[list[ToolMessage], dict[str, dict[str, Any]]]:
-    """Run tool calls, returning ToolMessages (errors as `TOOL_ERROR`) plus coerced args of terminal calls.
+) -> tuple[list[ToolMessage], list[tuple[str, str, dict[str, Any]]]]:
+    """Run tool calls, returning ToolMessages (errors as `TOOL_ERROR`) plus `(call_id, name, coerced_args)` for terminal calls.
 
     Terminal tools are never executed and get no ToolMessage on success: the caller validates their
-    args and answers them. Calls with uncoercible args get a `TOOL_ERROR` message and no dict entry.
+    args and answers every terminal call id. Calls with uncoercible args get a `TOOL_ERROR` message
+    and no entry in the returned terminal list.
     """
 
     async def trace(step: dict[str, Any]) -> None:
@@ -869,7 +870,7 @@ async def execute_tool_calls(
             await emit_trace(step)
 
     tool_messages: list[ToolMessage] = []
-    terminal_args: dict[str, dict[str, Any]] = {}
+    terminal_calls: list[tuple[str, str, dict[str, Any]]] = []
 
     for call in calls:
         call_id = call["id"]
@@ -888,7 +889,7 @@ async def execute_tool_calls(
             continue
 
         if t_name in terminal_tools:
-            terminal_args[t_name] = coerced_args
+            terminal_calls.append((call_id, t_name, coerced_args))
             continue
 
         tool_obj = tools_by_name.get(t_name)
@@ -960,4 +961,4 @@ async def execute_tool_calls(
             )
         )
 
-    return tool_messages, terminal_args
+    return tool_messages, terminal_calls
