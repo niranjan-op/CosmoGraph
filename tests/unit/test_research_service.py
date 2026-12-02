@@ -62,6 +62,7 @@ class _FakeResearchDB:
     def __init__(self) -> None:
         self.runs: dict[str, dict[str, Any]] = {}
         self.jobs: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
         self.locked_users: list[str] = []
         self.committed: int = 0
 
@@ -230,6 +231,16 @@ class _FakeResearchDB:
             )
             return _FakeResult(scalar=jid)
 
+        if "INSERT INTO research_events" in sql:
+            self.events.append(
+                {
+                    "run_uuid": str(p["run"]),
+                    "kind": str(p["kind"]),
+                    "payload": json.loads(p["payload"]) if p.get("payload") else None,
+                }
+            )
+            return _FakeResult()
+
         return _FakeResult()
 
 
@@ -250,7 +261,13 @@ def _patch_common(monkeypatch: pytest.MonkeyPatch, db: _FakeResearchDB) -> list[
     async def fake_scope(session, *, project_uuid, convo_uuid=None, request_excluded_docs=None):
         return ["doc-1"], [], {"doc-1": {"doc_uuid": "doc-1", "filename": "arch.pdf"}}
 
-    async def fake_emit(run_uuid: str, kind: str, payload: dict[str, Any]) -> None:
+    async def fake_emit(
+        run_uuid: str,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        session: Any = None,
+    ) -> None:
         pass
 
     async def fake_trigger() -> None:
@@ -754,3 +771,60 @@ async def test_advance_run_reaped_job_after_mid_wave_crash_resumes_with_none(
 
     assert received_inputs == [None]
     assert db.runs[rid]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_cap_hit_wait_emits_event_on_caller_session_without_nested_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """respond(action='wait') must emit run_paused_for_reset on the caller's session to avoid Postgres FK deadlock."""
+    db = _FakeResearchDB()
+    real_emit = events_mod.emit
+    _patch_common(monkeypatch, db)
+    # Restore real emit and forbid opening any nested SessionLocal inside events.emit.
+    monkeypatch.setattr(events_mod, "emit", real_emit)
+
+    def _forbid_nested_session() -> Any:
+        raise AssertionError("events.emit must not open a second SessionLocal while holding research_runs lock")
+
+    monkeypatch.setattr(events_mod, "SessionLocal", _forbid_nested_session)
+
+    run = await create_run(
+        db,  # type: ignore[arg-type]
+        project_uuid="p1",
+        user_uuid="u1",
+        convo_uuid="c1",
+        question="Cap wait deadlock guard",
+        model_set="nvidia",
+        mode="managed",
+        web_enabled=False,
+        excluded_docs=[],
+        dispatch=False,
+    )
+    rid = run["run_uuid"]
+    reset_at = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0).isoformat()
+    db.runs[rid]["status"] = "awaiting_input"
+    db.runs[rid]["pending_interrupt"] = {
+        "type": "cap_hit",
+        "reason": "global",
+        "resets_at": reset_at,
+        "options": ["report_now", "wait"],
+    }
+    commits_before = db.committed
+
+    paused = await respond(
+        db,  # type: ignore[arg-type]
+        run_uuid=rid,
+        user_uuid="u1",
+        payload={"action": "wait"},
+    )
+    assert paused["status"] == "paused"
+    assert paused["resume_after"] == reset_at
+    assert db.committed == commits_before  # caller controls transaction commit
+    assert db.events == [
+        {
+            "run_uuid": rid,
+            "kind": "run_paused_for_reset",
+            "payload": {"resets_at": reset_at},
+        }
+    ]

@@ -538,6 +538,7 @@ async def respond(
             str(run_uuid),
             "run_paused_for_reset",
             {"resets_at": resume_after_dt.isoformat()},
+            session=session,
         )
         return _serialize_run(updated)
 
