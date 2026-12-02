@@ -100,3 +100,13 @@ def test_openrouter_fallback_models_excludes_self_and_lower_tiers(monkeypatch):
     assert m.extra_body == {"models": ["R"]}
     assert model_for_step("verify", tier_map=NV, **kw).extra_body == {"models": ["M", "R"]}
     assert model_for_step("plan", tier_map=NV, **kw).extra_body is None
+
+
+def test_model_for_step_reasoning_false_passthrough(monkeypatch):
+    monkeypatch.setattr(main.settings, "openrouter_api_key", "sk-or-x")
+    kw = {"set_name": "nvidia", "mode": "managed", "byok_model": None, "byok_api_key": None, "base_url": None}
+    m = model_for_step("plan_qa", tier_map=NV, reasoning=False, **kw)
+    assert isinstance(m, ChatOpenAI)
+    assert m.extra_body is not None
+    assert m.extra_body.get("reasoning") == {"enabled": False}
+    assert m.extra_body.get("models") == ["M", "R"]

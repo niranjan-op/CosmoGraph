@@ -74,13 +74,19 @@ def model_for_step(
     byok_model: str | None,
     byok_api_key: str | None,
     base_url: str | None,
+    reasoning: bool = True,
 ) -> BaseChatModel:
     tier = STEP_TIERS[step]
     if mode == "byok":
         return chat_model_for_request(
-            mode="byok", model=byok_model, byok_api_key=byok_api_key, base_url=base_url, tier=tier
+            mode="byok",
+            model=byok_model,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            tier=tier,
+            reasoning=reasoning,
         )[0]
     provider = resolve_model(tier=tier, set_name=set_name).provider
     spec = ModelSpec(provider=provider, model=tier_map[tier])
     fallback = _fallback_ids(tier, tier_map, spec.model) if provider == "openrouter" else None
-    return build_chat_model(spec, fallback_models=fallback)
+    return build_chat_model(spec, fallback_models=fallback, reasoning=reasoning)
