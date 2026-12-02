@@ -603,7 +603,12 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
                 SELECT
                     count(*) AS total_runs,
                     count(*) FILTER (WHERE (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) AS today_runs,
-                    count(*) FILTER (WHERE status IN ('planned', 'running')) AS active_runs
+                    count(*) FILTER (WHERE status IN ('drafting', 'awaiting_input', 'running')) AS active_runs,
+                    count(*) FILTER (
+                        WHERE quota_consumed_at IS NOT NULL
+                          AND quota_refunded_at IS NULL
+                          AND date_trunc('month', quota_consumed_at AT TIME ZONE 'UTC') = date_trunc('month', now() AT TIME ZONE 'UTC')
+                    ) AS monthly_runs
                 FROM research_runs
                 WHERE user_uuid = :u
                 """
@@ -767,14 +772,13 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
             "key": "deep_research",
             "label": "Deep Research Runs",
             "category": "research",
-            "used": active_research_runs,
-            "limit": 1,
-            "window": "concurrent",
-            "unit": "active runs",
+            "used": int(research_stats.get("monthly_runs") or 0),
+            "limit": settings.research_monthly_runs,
+            "window": "monthly",
+            "unit": "runs",
+            "active_used": active_research_runs,
             "today_used": today_research_runs,
             "total_used": total_research_runs,
-            "max_steps_per_run": settings.research_max_steps_per_run,
-            "max_searches_per_run": settings.research_max_searches_per_run,
         },
         {
             "key": "artifacts",

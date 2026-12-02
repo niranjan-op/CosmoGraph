@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from src.kc.core import llm, openrouter
+from src.kc.core import llm
 from src.kc.core.config import settings
 from src.kc.modules.artifacts import service as artifacts_svc
 from src.kc.modules.chat import agent
@@ -308,10 +308,6 @@ async def test_llm_layers_refuse_all_calls_when_shutdown_tripped(monkeypatch):
 
     with pytest.raises(budget.AppShutdownError):
         await llm.call_with_retries(never_called)
-
-    or_client = openrouter.OpenRouterClient(api_key="sk-or-test", default_model="test/model")
-    with pytest.raises(budget.AppShutdownError):
-        await or_client.aio.interactions.create(model="test/model", input="hi")
 
     monkeypatch.setattr(images, "_build_vision_model", never_called)
     with pytest.raises(budget.AppShutdownError):

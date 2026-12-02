@@ -13,7 +13,6 @@ import main
 from src.kc.core.auth import get_current_user
 from src.kc.core.config import settings
 from src.kc.core.db import get_session
-from src.kc.core.openrouter import OpenRouterClient
 from src.kc.modules.artifacts import service as artifacts_svc
 from src.kc.modules.chat import agent, byok, prompts, titles
 from src.kc.modules.exports import MEDIA_TYPES

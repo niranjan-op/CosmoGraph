@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, NoReturn
 
 import firebase_admin
+import openai
 from fastapi import (
     Depends,
     FastAPI,
@@ -29,7 +30,6 @@ from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal, engine, get_session
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import allowed_models_for_set
-from src.kc.core.openrouter import OpenRouterError
 from src.kc.core.rate_limit import query_rate_limiter
 from src.kc.core.storage import upload_file
 from src.kc.core.trigger import trigger_worker
@@ -50,7 +50,7 @@ from src.kc.modules.chat.agent import (
     _insert_turn_messages,
     run_agentic_turn,
 )
-from src.kc.modules.chat.byok import BYOKConfigurationError, resolve_model_name
+from src.kc.modules.chat.byok import BYOKConfigurationError
 from src.kc.modules.chat.citations import format_page_paragraph_label
 from src.kc.modules.chat.compaction import (
     ConversationWindowFullError,
@@ -97,12 +97,18 @@ from src.kc.modules.ingestion.parsers.parse import (
 )
 from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
 from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
+from src.kc.modules.research.events import read_events as read_research_events
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.service import (
+    InvalidInterruptPayloadError,
     ResearchConflictError,
     ResearchQuotaError,
+    create_run,
     detached_research_runner,
-    stop_run,
+    get_run as get_research_run,
+    list_runs as list_research_runs,
+    respond as respond_research_run,
+    stop_run as stop_research_run,
 )
 from src.kc.modules.usage.budget import (
     AppShutdownError,
@@ -145,6 +151,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(ResearchQuotaError)
+async def _research_quota_error_handler(_request: Request, exc: ResearchQuotaError) -> JSONResponse:
+    return JSONResponse(
+        status_code=402,
+        content={"detail": str(exc), "resets_at": exc.resets_at, "code": exc.code},
+    )
 
 
 def _shutdown_json_response(exc: AppShutdownError) -> JSONResponse:
@@ -255,14 +269,27 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
         return HTTPException(status_code=429, detail=exc.to_dict())
     if isinstance(exc, BYOKConfigurationError):
         return HTTPException(status_code=400, detail=str(exc))
-    if isinstance(exc, OpenRouterError):
+    if isinstance(exc, openai.RateLimitError):
+        return HTTPException(
+            status_code=429,
+            detail={
+                "code": "UPSTREAM_RATE_LIMITED",
+                "message": (
+                    "The selected model is temporarily rate-limited upstream. "
+                    "Please try another model or retry shortly."
+                ),
+            },
+        )
+    if isinstance(exc, openai.APIStatusError):
         if exc.status_code == 429:
             return HTTPException(
                 status_code=429,
                 detail={
                     "code": "UPSTREAM_RATE_LIMITED",
-                    "message": exc.user_message
-                    or "The selected model is temporarily rate-limited upstream. Please try another model or retry shortly.",
+                    "message": (
+                        "The selected model is temporarily rate-limited upstream. "
+                        "Please try another model or retry shortly."
+                    ),
                 },
             )
         if exc.status_code == 504:
@@ -270,15 +297,16 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
                 status_code=504,
                 detail={
                     "code": "UPSTREAM_TIMEOUT",
-                    "message": exc.user_message
-                    or "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low.",
+                    "message": (
+                        "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low."
+                    ),
                 },
             )
         return HTTPException(
             status_code=502,
             detail={
                 "code": "UPSTREAM_LLM_ERROR",
-                "message": exc.user_message or str(exc),
+                "message": scrub_secrets(str(exc)),
             },
         )
     if isinstance(exc, TimeoutError):
@@ -297,6 +325,8 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
         return HTTPException(status_code=409, detail=exc.to_dict())
     if isinstance(exc, ResearchConflictError):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, InvalidInterruptPayloadError):
+        return HTTPException(status_code=422, detail=str(exc))
     if isinstance(exc, ResearchQuotaError):
         return HTTPException(status_code=402, detail=exc.to_dict())
     if isinstance(exc, PermissionError):
@@ -1163,7 +1193,7 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
     if row["type"] == "research" and payload.get("run_uuid"):
         run_id = str(payload["run_uuid"])
         try:
-            await stop_run(session, run_uuid=run_id, user_uuid=str(user["user_uuid"]))
+            await stop_research_run(session, run_uuid=run_id, user_uuid=str(user["user_uuid"]))
         except (LookupError, PermissionError):
             pass
     elif row["type"] == "artifact":
@@ -1178,6 +1208,7 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
 
 
 @app.get("/usage")
+@app.get("/me/usage")
 async def read_usage(user: CurrentUser, session: DBSession):
     return await get_user_usage_summary(session, str(user["user_uuid"]))
 
@@ -1495,7 +1526,7 @@ async def stream_conversation_message(
                 user_uuid=str(user["user_uuid"]),
                 user_query=body.query.strip(),
                 mode=body.mode,
-                model=resolve_model_name(body.model),
+                model=(body.model or "").strip() or settings.chat_model,
                 source_scope=source_scope,
                 ai_status="streaming",
             )
@@ -1891,6 +1922,326 @@ async def export_conversation_message(
 
 def _has_background_worker() -> bool:
     return bool(settings.run_local_workers or settings.queue_dispatcher == "cloudrun")
+
+
+# ---------------------------------------------------------------------------
+# Deep Research v2 Routes (Plan 2 Task 10)
+# ---------------------------------------------------------------------------
+
+_RESEARCH_SSE_POLL_SECONDS = 1.0
+_TERMINAL_RESEARCH_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+class CreateResearchRunV2Request(BaseModel):
+    question: str = Field(min_length=1, max_length=settings.chat_max_query_chars)
+    convo_uuid: uuid.UUID | None = None
+    model_set: Literal["nvidia", "gemini"]
+    mode: Literal["managed", "byok"] = "managed"
+    web_enabled: bool = False
+    excluded_doc_uuids: list[uuid.UUID] | None = None
+    model: str | None = None
+    base_url: str | None = None
+
+
+class ResumeResearchKeysRequest(BaseModel):
+    model: str | None = None
+    base_url: str | None = None
+
+
+async def _poll_research_events_and_status(
+    run_uuid: str,
+    *,
+    after_id: int,
+) -> tuple[list[dict[str, Any]], str]:
+    async with SessionLocal() as poll_session:
+        ev_rows = await read_research_events(poll_session, run_uuid=run_uuid, after_id=after_id)
+        status = (
+            await poll_session.execute(
+                text("SELECT status FROM research_runs WHERE run_uuid = CAST(:r AS uuid)"),
+                {"r": run_uuid},
+            )
+        ).scalar_one_or_none()
+        return ev_rows, str(status or "cancelled")
+
+
+def _raise_research_route_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, ResearchQuotaError):
+        raise exc
+    if isinstance(exc, (LookupError, PermissionError)):
+        raise HTTPException(status_code=404, detail="Research run not found") from exc
+    _raise_domain_http_error(exc)
+
+
+def _uses_ephemeral_keys(
+    mode: str,
+    *,
+    byok_api_key: str | None,
+    serp_api_key: str | None,
+) -> bool:
+    return mode == "byok" or bool((byok_api_key or "").strip() or (serp_api_key or "").strip())
+
+
+@app.get("/projects/{project_uuid}/research/runs")
+async def get_project_research_runs(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    convo_uuid: uuid.UUID | None = Query(default=None),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await list_research_runs(
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        convo_uuid=str(convo_uuid) if convo_uuid else None,
+    )
+
+
+@app.post("/projects/{project_uuid}/research/runs", status_code=201)
+async def create_project_research_run(
+    project_uuid: uuid.UUID,
+    body: CreateResearchRunV2Request,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    ephemeral = _uses_ephemeral_keys(
+        body.mode, byok_api_key=x_llm_api_key, serp_api_key=x_serp_api_key
+    )
+    try:
+        run = await create_run(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+            question=body.question,
+            model_set=body.model_set,
+            mode=body.mode,
+            web_enabled=body.web_enabled,
+            excluded_docs=[str(d) for d in (body.excluded_doc_uuids or [])] or None,
+            byok_model=body.model,
+            byok_api_key=x_llm_api_key,
+            base_url=body.base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=not ephemeral,
+        )
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    if ephemeral:
+        detached_research_runner.launch(
+            str(run["run_uuid"]),
+            resume=None,
+            keys={
+                "byok_model": body.model,
+                "byok_api_key": x_llm_api_key,
+                "base_url": body.base_url,
+                "serp_api_key": x_serp_api_key,
+            },
+        )
+    return run
+
+
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}")
+async def read_project_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        return run
+    except Exception as exc:  # noqa: BLE001
+        _raise_research_route_error(exc)
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/respond", status_code=202)
+async def respond_to_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    payload: dict[str, Any],
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    byok_model = payload.get("model") if isinstance(payload.get("model"), str) else None
+    base_url = payload.get("base_url") if isinstance(payload.get("base_url"), str) else None
+    has_header_keys = bool((x_llm_api_key or "").strip() or (x_serp_api_key or "").strip())
+    try:
+        run = await respond_research_run(
+            session,
+            run_uuid=str(run_uuid),
+            user_uuid=str(user["user_uuid"]),
+            payload=payload,
+            byok_model=byok_model,
+            byok_api_key=x_llm_api_key,
+            base_url=base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=not has_header_keys,
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    if has_header_keys and run.get("status") != "paused":
+        detached_research_runner.launch(
+            str(run_uuid),
+            resume=payload,
+            keys={
+                "byok_model": byok_model,
+                "byok_api_key": x_llm_api_key,
+                "base_url": base_url,
+                "serp_api_key": x_serp_api_key,
+            },
+        )
+    return run
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/keys", status_code=202)
+async def resume_research_run_keys(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    body: ResumeResearchKeysRequest | None = None,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    byok_model = body.model if body is not None else None
+    base_url = body.base_url if body is not None else None
+    try:
+        run = await respond_research_run(
+            session,
+            run_uuid=str(run_uuid),
+            user_uuid=str(user["user_uuid"]),
+            payload={},
+            byok_model=byok_model,
+            byok_api_key=x_llm_api_key,
+            base_url=base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=False,
+            expected_interrupt="keys_required",
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    detached_research_runner.launch(
+        str(run_uuid),
+        resume=None,
+        keys={
+            "byok_model": byok_model,
+            "byok_api_key": x_llm_api_key,
+            "base_url": base_url,
+            "serp_api_key": x_serp_api_key,
+        },
+    )
+    return run
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/stop", status_code=202)
+async def stop_project_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await stop_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+        return run
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}/events")
+async def stream_research_run_events(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    request: Request,
+    user: CurrentUser,
+    session: DBSession,
+    after: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+    except Exception as exc:  # noqa: BLE001
+        _raise_research_route_error(exc)
+    finally:
+        if hasattr(session, "close"):
+            await session.close()
+
+    cursor = int(after)
+    if last_event_id is not None:
+        try:
+            cursor = max(cursor, int(last_event_id.strip()))
+        except ValueError:
+            pass
+
+    async def _event_stream():
+        nonlocal cursor
+        while True:
+            if await request.is_disconnected():
+                break
+            ev_rows, run_status = await _poll_research_events_and_status(
+                str(run_uuid), after_id=cursor
+            )
+            for ev in ev_rows:
+                eid = int(ev["event_id"])
+                cursor = max(cursor, eid)
+                created = ev.get("created_at")
+                created_iso = created.isoformat() if hasattr(created, "isoformat") else created
+                kind = str(ev["kind"])
+                data = json.dumps(
+                    {
+                        "event_id": eid,
+                        "created_at": created_iso,
+                        "kind": kind,
+                        "payload": ev.get("payload") or {},
+                    },
+                    default=str,
+                )
+                yield f"id: {eid}\nevent: {kind}\ndata: {data}\n\n"
+            if run_status in _TERMINAL_RESEARCH_STATUSES:
+                break
+            await asyncio.sleep(_RESEARCH_SSE_POLL_SECONDS)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # ---------------------------------------------------------------------------

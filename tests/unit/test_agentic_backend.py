@@ -247,18 +247,20 @@ async def test_search_limits_enforce_serpapi_hard_ceilings():
 
 
 def test_byok_isolation_allowlist_and_secret_redaction(caplog):
+    from src.kc.core.models import chat_model_for_request
+
     clear_redacted_secrets_for_tests()
     with pytest.raises(byok.BYOKConfigurationError):
-        byok.get_turn_llm_client(mode="byok", byok_api_key="")
+        chat_model_for_request(mode="byok", byok_api_key="")
 
     with pytest.raises(byok.BYOKConfigurationError):
-        byok.get_turn_llm_client(
+        chat_model_for_request(
             mode="byok",
             byok_api_key="AIzaSySecretKey123456789",
             base_url="https://attacker.example.com/v1",
         )
 
-    client = byok.get_turn_llm_client(
+    client, _ = chat_model_for_request(
         mode="byok",
         byok_api_key="AIzaSySecretKey123456789",
         base_url="https://generativelanguage.googleapis.com",
@@ -269,22 +271,6 @@ def test_byok_isolation_allowlist_and_secret_redaction(caplog):
         logging.warning("Request failed with key %s", "AIzaSySecretKey123456789")
     assert "AIzaSySecretKey123456789" not in caplog.text
     assert "[REDACTED_KEY]" in caplog.text
-
-    # Model deprecation guard and free OpenRouter model passthrough
-    assert byok.resolve_model_name("gemini-2.5-flash") == "gemini-3.1-flash-lite"
-    assert byok.resolve_model_name("gemini-3.1-pro") == "gemini-3.1-pro"
-    assert (
-        byok.resolve_model_name("nvidia/nemotron-3.5-super-vl:free")
-        == "nvidia/nemotron-3.5-super-vl:free"
-    )
-    assert (
-        byok.resolve_model_name("nvidia/nemotron-3.5-lightning:free")
-        == "nvidia/nemotron-3.5-lightning:free"
-    )
-    assert (
-        byok.resolve_model_name("baidu/ernie-5.5-flash-preview:free")
-        == "baidu/ernie-5.5-flash-preview:free"
-    )
     clear_redacted_secrets_for_tests()
 
 

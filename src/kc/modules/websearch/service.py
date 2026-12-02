@@ -12,7 +12,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
-from src.kc.core.llm import call_with_retries, client as _managed_client, register_secret_for_redaction, scrub_secrets
+from src.kc.core.llm import (
+    call_with_retries,
+    register_secret_for_redaction,
+    scrub_secrets,
+)
+from src.kc.core.llm import client as _gemini_client
 from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
 from src.kc.modules.usage.service import (
     QuotaExceededError,
@@ -33,7 +38,7 @@ def normalize_query_hash(source: str, query: str) -> tuple[str, str]:
     normalized = " ".join(query.lower().strip().split())
     if not normalized:
         raise ValueError("Search query must not be empty")
-    digest = hashlib.sha256(f"{source}:{normalized}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{source}:{normalized}".encode()).hexdigest()
     return digest, normalized
 
 
@@ -162,7 +167,7 @@ async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, An
     """Run Gemini Interactions/GenerateContent grounded Google Search (managed mode only)."""
     async def _call() -> Any:
         return await asyncio.wait_for(
-            _managed_client().aio.interactions.create(
+            _gemini_client().aio.interactions.create(
                 model=settings.chat_model,
                 input=[{"type": "text", "text": f"Search the web for: {query}"}],
                 tools=[{"type": "google_search"}],  # pyright: ignore[reportArgumentType]

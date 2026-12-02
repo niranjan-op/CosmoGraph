@@ -39,6 +39,10 @@ class ResearchConflictError(RuntimeError):
     """Raised (HTTP 409) when a research run cannot accept the requested state transition (e.g. double approval)."""
 
 
+class InvalidInterruptPayloadError(ValueError):
+    """Raised (HTTP 422) when a respond/keys payload does not match the run's pending_interrupt.type."""
+
+
 class ResearchQuotaError(RuntimeError):
     """Raised (HTTP 402) when monthly deep-research quota or daily plan-draft limit is exhausted."""
 
@@ -355,16 +359,22 @@ async def _load_owned_run(
 def _validate_interrupt_payload(
     pending: dict[str, Any],
     payload: dict[str, Any],
+    *,
+    expected_interrupt: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Validate user response against pending_interrupt.type; return `(kind, normalized_resume_payload)`."""
     intr_type = str(pending.get("type") or "")
+    if expected_interrupt is not None and intr_type != expected_interrupt:
+        raise InvalidInterruptPayloadError(
+            f"Run is awaiting {intr_type!r}, not {expected_interrupt!r}"
+        )
     if intr_type == "clarify":
         if payload.get("action") == "skip" or payload.get("answers") == "skip":
             return "clarify", {"action": "skip"}
         answers = payload.get("answers")
         if isinstance(answers, list):
             return "clarify", {"answers": list(answers)}
-        raise ValueError("Invalid payload for clarify interrupt: expected 'answers' list or 'skip'")
+        raise InvalidInterruptPayloadError("Invalid payload for clarify interrupt: expected 'answers' list or 'skip'")
 
     if intr_type == "approve_plan":
         action = payload.get("action")
@@ -373,21 +383,23 @@ def _validate_interrupt_payload(
         if action == "edit":
             reqs = payload.get("requirements")
             if reqs is not None and not isinstance(reqs, list):
-                raise ValueError("Invalid payload for approve_plan edit: 'requirements' must be a list")
+                raise InvalidInterruptPayloadError("Invalid payload for approve_plan edit: 'requirements' must be a list")
             out: dict[str, Any] = {"action": "edit"}
             if reqs is not None:
                 out["requirements"] = reqs
             if payload.get("note") is not None:
                 out["note"] = str(payload["note"])
             return "approve_plan_edit", out
-        raise ValueError("Invalid payload for approve_plan interrupt: expected action 'approve' or 'edit'")
+        raise InvalidInterruptPayloadError("Invalid payload for approve_plan interrupt: expected action 'approve' or 'edit'")
 
     if intr_type == "cap_hit":
         allowed = {str(o).strip().lower() for o in (pending.get("options") or [])}
         raw_choice = payload.get("action") or payload.get("choice") or ""
         choice = str(raw_choice).strip().lower()
         if not choice or choice not in allowed:
-            raise ValueError(f"Invalid payload for cap_hit interrupt: choice {choice!r} not in {sorted(allowed)}")
+            raise InvalidInterruptPayloadError(
+                f"Invalid payload for cap_hit interrupt: choice {choice!r} not in {sorted(allowed)}"
+            )
         return f"cap_hit_{choice}", {"action": choice}
 
     if intr_type == "keys_required":
@@ -414,6 +426,7 @@ async def respond(
     base_url: str | None = None,
     serp_api_key: str | None = None,
     dispatch: bool = True,
+    expected_interrupt: str | None = None,
 ) -> dict[str, Any]:
     """Validate an interrupt reply, consume monthly quota on managed approval, and dispatch next advance."""
     row = await _load_owned_run(session, run_uuid=run_uuid, user_uuid=user_uuid, for_update=True)
@@ -424,7 +437,9 @@ async def respond(
             raise ResearchConflictError("Research run is already approved")
         raise ResearchConflictError("Research run is not awaiting input")
 
-    kind, resume_payload = _validate_interrupt_payload(pending, payload)
+    kind, resume_payload = _validate_interrupt_payload(
+        pending, payload, expected_interrupt=expected_interrupt
+    )
     mode = str(row.get("mode") or "managed")
     now = _utc_now()
 
@@ -527,7 +542,7 @@ async def respond(
 
     elif kind == "keys_required":
         if mode == "byok" and not (byok_api_key or "").strip():
-            raise ValueError("BYOK run requires X-LLM-Api-Key header to resume")
+            raise InvalidInterruptPayloadError("BYOK run requires X-LLM-Api-Key header to resume")
         updated = (
             await session.execute(
                 text(

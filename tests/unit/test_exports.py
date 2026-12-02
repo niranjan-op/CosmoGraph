@@ -132,158 +132,16 @@ def test_tool_budget_raised_to_eight():
     assert agent.MAX_TOOL_CALLS_PER_TURN == 8
 
 
-async def test_openrouter_forwards_max_output_tokens(monkeypatch):
-    from src.kc.core import openrouter
-
-    captured: dict = {}
-
-    class FakeResp:
-        status_code = 200
-
-        def json(self):
-            return {"choices": [{"message": {"content": "ok"}}], "usage": {}}
-
-    class FakeHttp:
-        def __init__(self, **_kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            return False
-
-        async def post(self, _url, headers=None, json=None):
-            captured.update(json or {})
-            return FakeResp()
-
-    monkeypatch.setattr(openrouter.httpx, "AsyncClient", FakeHttp)
-    client = openrouter.OpenRouterClient(api_key="sk-or-test", default_model="a/b")
-    await client.aio.interactions.create(
-        model="a/b", input="hi", generation_config={"max_output_tokens": 40000}
-    )
-    assert captured["max_tokens"] == 40000
-
-
-async def test_openrouter_enforces_wall_clock_timeout(monkeypatch):
-    import asyncio
-
-    from src.kc.core import openrouter
-
-    closed = False
-
-    class StallingHttp:
-        def __init__(self, **_kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            nonlocal closed
-            closed = True
-            return False
-
-        async def post(self, _url, headers=None, json=None):
-            await asyncio.sleep(5)
-
-    monkeypatch.setattr(openrouter.httpx, "AsyncClient", StallingHttp)
-    client = openrouter.OpenRouterClient(
-        api_key="sk-or-test", default_model="a/b", timeout_seconds=0.02
-    )
-    with pytest.raises(TimeoutError):
-        await client.aio.interactions.create(model="a/b", input="hi")
-    assert closed
-
-
-async def test_openrouter_free_model_falls_back_on_429(monkeypatch):
-    from src.kc.core import openrouter
-
-    models_tried: list[str] = []
-
-    class Resp429:
-        status_code = 429
-        text = '{"error":{"code":429,"message":"rate-limited upstream"}}'
-
-        def json(self):
-            return {"error": {"code": 429, "message": "rate-limited upstream"}}
-
-    class RespOk:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return {"choices": [{"message": {"content": "fallback ok"}}], "usage": {}}
-
-    class FallbackHttp:
-        def __init__(self, **_kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            return False
-
-        async def post(self, _url, headers=None, json=None):
-            requested = str((json or {}).get("model") or "")
-            models_tried.append(requested)
-            if requested == "baidu/ernie-5.5-flash-preview:free":
-                return Resp429()
-            return RespOk()
-
-    monkeypatch.setattr(openrouter.httpx, "AsyncClient", FallbackHttp)
-    client = openrouter.OpenRouterClient(
-        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-super-vl:free"
-    )
-    res = await client.aio.interactions.create(
-        model="baidu/ernie-5.5-flash-preview:free", input="hi"
-    )
-    assert models_tried == [
-        "baidu/ernie-5.5-flash-preview:free",
-        "nvidia/nemotron-3.5-lightning:free",
-    ]
-    assert res.output_text == "fallback ok"
-    assert res.model == "nvidia/nemotron-3.5-lightning:free"
-
-
-async def test_openrouter_429_exhausted_maps_to_http_429(monkeypatch):
+async def test_openai_rate_limit_error_maps_to_http_429():
+    import httpx
+    import openai
     from fastapi import HTTPException
 
     import main
-    from src.kc.core import openrouter
 
-    class Always429Resp:
-        status_code = 429
-        text = '{"error":{"code":429,"message":"rate-limited upstream"}}'
-
-        def json(self):
-            return {"error": {"code": 429, "message": "rate-limited upstream"}}
-
-    class Always429Http:
-        def __init__(self, **_kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            return False
-
-        async def post(self, _url, headers=None, json=None):
-            return Always429Resp()
-
-    monkeypatch.setattr(openrouter.httpx, "AsyncClient", Always429Http)
-    client = openrouter.OpenRouterClient(
-        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-super-vl:free"
-    )
-    with pytest.raises(openrouter.OpenRouterError) as exc_info:
-        await client.aio.interactions.create(
-            model="baidu/ernie-5.5-flash-preview:free", input="hi"
-        )
-    exc = exc_info.value
-    assert exc.status_code == 429
-    assert exc.user_message and "rate-limited upstream" in exc.user_message
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    resp = httpx.Response(429, request=req)
+    exc = openai.RateLimitError("rate-limited upstream", response=resp, body=None)
 
     with pytest.raises(HTTPException) as http_exc:
         main._raise_domain_http_error(exc)
@@ -291,58 +149,7 @@ async def test_openrouter_429_exhausted_maps_to_http_429(monkeypatch):
     detail: Any = http_exc.value.detail
     assert isinstance(detail, dict)
     assert detail["code"] == "UPSTREAM_RATE_LIMITED"
-
-
-async def test_openrouter_free_model_falls_back_on_timeout(monkeypatch):
-    from src.kc.core import openrouter
-
-    models_tried: list[str] = []
-    payloads_sent: list[dict] = []
-
-    class RespOk:
-        status_code = 200
-        text = ""
-
-        def json(self):
-            return {"choices": [{"message": {"content": "lightning ok"}}], "usage": {}}
-
-    class TimeoutFallbackHttp:
-        def __init__(self, **_kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_a):
-            return False
-
-        async def post(self, _url, headers=None, json=None):
-            payload = dict(json or {})
-            payloads_sent.append(payload)
-            requested = str(payload.get("model") or "")
-            models_tried.append(requested)
-            if requested == "nvidia/nemotron-3-ultra-550b-a55b:free":
-                raise TimeoutError("simulated upstream stall")
-            return RespOk()
-
-    monkeypatch.setattr(openrouter.httpx, "AsyncClient", TimeoutFallbackHttp)
-    client = openrouter.OpenRouterClient(
-        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-lightning:free"
-    )
-    res = await client.aio.interactions.create(
-        model="nvidia/nemotron-3-ultra-550b-a55b:free",
-        input="hi",
-        generation_config={"max_output_tokens": 40000, "reasoning_effort": "high"},
-    )
-    assert models_tried == [
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "nvidia/nemotron-3.5-lightning:free",
-    ]
-    assert payloads_sent[0]["reasoning"] == {"effort": "medium", "exclude": True}
-    assert payloads_sent[1]["reasoning"] == {"enabled": False}
-    assert payloads_sent[1]["max_tokens"] <= 8192
-    assert res.output_text == "lightning ok"
-    assert res.model == "nvidia/nemotron-3.5-lightning:free"
+    assert "rate-limited upstream" in detail["message"]
 
 
 async def test_timeout_not_retried_and_maps_to_504():
@@ -636,11 +443,11 @@ async def test_messages_stream_endpoint_emits_trace_and_done_events(monkeypatch)
     import json
 
     import httpx
+    import openai
 
     import main
     from src.kc.core.auth import get_current_user
     from src.kc.core.db import get_session
-    from src.kc.core.openrouter import OpenRouterError
 
     proj_id = str(uuid.uuid4())
     convo_id = str(uuid.uuid4())
@@ -673,7 +480,8 @@ async def test_messages_stream_endpoint_emits_trace_and_done_events(monkeypatch)
             await cb({"id": "tr-hybrid", "kind": "rag_hybrid", "status": "running", "title": "Searching sources"})
             await cb({"id": "tr-tool-1", "kind": "reasoning", "title": "Ran multi-hop impact analysis (neo4j)"})
         if mode_flag["fail"]:
-            raise OpenRouterError("upstream 429", status_code=429, user_message="Model rate-limited")
+            req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+            raise openai.RateLimitError("upstream 429", response=httpx.Response(429, request=req), body=None)
         return {
             "answer": "Streamed answer.",
             "trace_steps": [{"id": "tr-tool-1", "kind": "reasoning", "title": "Ran multi-hop impact analysis (neo4j)"}],
