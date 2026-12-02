@@ -110,3 +110,47 @@ def test_model_for_step_reasoning_false_passthrough(monkeypatch):
     assert m.extra_body is not None
     assert m.extra_body.get("reasoning") == {"enabled": False}
     assert m.extra_body.get("models") == ["M", "R"]
+
+
+def test_models_catalog_requires_auth():
+    session = _Session()
+
+    async def _sess():
+        yield session
+
+    app.dependency_overrides.clear()
+    app.dependency_overrides[get_session] = _sess
+    try:
+        c = TestClient(app)
+        resp = c.get("/models/catalog")
+        assert resp.status_code in (401, 403)
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_models_catalog_returns_allowed_models_and_extras(monkeypatch):
+    app.dependency_overrides[get_current_user] = lambda: {"user_uuid": "u1"}
+    monkeypatch.setattr(
+        main.settings,
+        "model_catalog_extra",
+        {"nvidia": ["nvidia/extra-beta:free"], "gemini": ["gemini-2.5-flash-extra"]},
+    )
+    try:
+        c = TestClient(app)
+        resp = c.get("/models/catalog")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert set(body.keys()) == {"nvidia", "gemini"}
+        for set_name in ("nvidia", "gemini"):
+            expected = sorted(allowed_models_for_set(set_name))
+            assert body[set_name] == {
+                "light": expected,
+                "medium": expected,
+                "reasoning": expected,
+            }
+        assert "nvidia/extra-beta:free" in body["nvidia"]["light"]
+        assert "nvidia/extra-beta:free" not in body["gemini"]["light"]
+        assert "gemini-2.5-flash-extra" in body["gemini"]["reasoning"]
+        assert "gemini-2.5-flash-extra" not in body["nvidia"]["reasoning"]
+    finally:
+        app.dependency_overrides.clear()

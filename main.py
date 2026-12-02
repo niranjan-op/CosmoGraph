@@ -489,6 +489,16 @@ MODEL_SET_NAMES = ("nvidia", "gemini")
 MODEL_TIER_NAMES = ("light", "medium", "reasoning")
 
 
+@app.get("/models/catalog")
+async def get_models_catalog(user: CurrentUser) -> dict[str, dict[str, list[str]]]:
+    _ = user
+    out: dict[str, dict[str, list[str]]] = {}
+    for set_name in MODEL_SET_NAMES:
+        allowed = sorted(allowed_models_for_set(set_name))
+        out[set_name] = {tier: list(allowed) for tier in MODEL_TIER_NAMES}
+    return out
+
+
 @app.get("/me/model-sets")
 async def get_my_model_sets(user: CurrentUser, session: DBSession):
     return {
