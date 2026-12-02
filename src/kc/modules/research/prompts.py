@@ -1,7 +1,13 @@
 """Prompts and message templates for the LangGraph deep-research orchestrator and sub-agents."""
 from __future__ import annotations
 
-from src.kc.modules.research.schema import PlanViolation, Requirement, ResearchTask
+from src.kc.modules.research.schema import (
+    EvidenceItem,
+    Finding,
+    PlanViolation,
+    Requirement,
+    ResearchTask,
+)
 
 ANALYSE_SYSTEM_PROMPT = (
     "You are the lead analyst for a deep-research orchestrator.\n"
@@ -187,3 +193,127 @@ def build_plan_qa_prompt(
         "Requirements:\n" + "\n".join(req_lines) + "\n\n"
         "Proposed tasks:\n" + "\n".join(task_lines)
     )
+
+
+FOLLOWUP_PLAN_SYSTEM_PROMPT = (
+    "You are the deep-research orchestrator spawning targeted follow-up tasks for the next wave.\n"
+    "Rules:\n"
+    "1. Create follow-up tasks ONLY for the listed unmet requirements and open conflicts. "
+    "Never re-research already satisfied requirements.\n"
+    "2. Each unmet requirement ID must be owned (`owns`) by exactly one follow-up task.\n"
+    "3. If open conflicts are listed, spawn at most ONE reconciliation task (which may have `owns=[]` "
+    "if all requirements are already covered) focused on resolving those conflicts.\n"
+    "4. Use fresh task IDs that do NOT collide with existing task IDs. Choose tools strictly from "
+    "the allowed tools list and keep budgets within caps. Do not include `model_tier`."
+)
+
+REPORT_WRITER_SYSTEM_PROMPT = (
+    "You are the lead research writer compiling the final report.\n"
+    "Rules:\n"
+    "1. Structure the report by requirement using ONLY the verified findings provided.\n"
+    "2. Every sentence in `sections` MUST cite one or more exact evidence IDs from the verified "
+    "findings that directly support that sentence. Never invent facts or citations.\n"
+    "3. List every unmet requirement transparently under `evidence_gaps`.\n"
+    "4. If unresolved `conflicts` exist, document them clearly under `conflicts`."
+)
+
+REPORT_VERIFIER_SYSTEM_PROMPT = (
+    "You are a strict, fast citation verifier.\n"
+    "For each `(section_index, sentence_index)` sentence and its cited evidence excerpts, decide "
+    "whether the cited source text actually supports the sentence.\n"
+    "Return a `SentenceVerdict` with `supported=False` and a brief `reason` for every sentence "
+    "that overclaims, contradicts, or lacks support in its cited excerpts."
+)
+
+
+def build_followup_plan_prompt(
+    *,
+    question: str,
+    unmet_requirements: list[Requirement],
+    open_conflicts: list[str],
+    existing_task_ids: list[str],
+    allowed_tools: list[str],
+    max_new_tasks: int,
+    max_tool_calls_per_task: int,
+    gaps_summary: list[str],
+) -> str:
+    sections = [f"Research question:\n{question}"]
+    if unmet_requirements:
+        sections.append(
+            "Unmet requirements (each must be owned by exactly one new task):\n"
+            + "\n".join(f"- {r.id}: {r.text}" for r in unmet_requirements)
+        )
+    else:
+        sections.append("Unmet requirements: none.")
+    if open_conflicts:
+        sections.append(
+            "Open conflicts (spawn at most ONE reconciliation task to investigate these):\n"
+            + "\n".join(f"- {c}" for c in open_conflicts)
+        )
+    if gaps_summary:
+        sections.append("Gaps reported by previous wave:\n" + "\n".join(f"- {g}" for g in gaps_summary[:15]))
+    sections.append(
+        "Constraints:\n"
+        f"- Existing task IDs (do NOT reuse): {', '.join(existing_task_ids)}\n"
+        f"- Allowed tools: {', '.join(allowed_tools)}\n"
+        f"- Max new tasks: {max_new_tasks}\n"
+        f"- Max tool calls per task: {max_tool_calls_per_task}"
+    )
+    return "\n\n".join(sections)
+
+
+def build_report_writer_prompt(
+    *,
+    question: str,
+    requirements: list[Requirement],
+    verified_findings: list[Finding],
+    unmet_requirements: list[Requirement],
+    open_conflicts: list[str],
+    stop_reason: str,
+) -> str:
+    req_lines = [f"- {r.id}: {r.text}" for r in requirements]
+    finding_lines = [
+        f"- [{f.requirement}] ({f.confidence}) {f.claim} | evidence="
+        + ", ".join(f"{e.id} ({e.quote!r})" for e in f.evidence)
+        for f in verified_findings
+    ]
+    sections = [
+        f"Research question:\n{question}\nStop reason: {stop_reason}",
+        "Requirements:\n" + "\n".join(req_lines),
+        "Verified findings (ONLY source of claims):\n"
+        + ("\n".join(finding_lines) if finding_lines else "- (none)"),
+    ]
+    if unmet_requirements:
+        sections.append(
+            "Unmet requirements (MUST be reported in evidence_gaps):\n"
+            + "\n".join(f"- {r.id}: {r.text}" for r in unmet_requirements)
+        )
+    if open_conflicts:
+        sections.append(
+            "Unresolved conflicts (MUST be reported in conflicts):\n"
+            + "\n".join(f"- {c}" for c in open_conflicts)
+        )
+    return "\n\n".join(sections)
+
+
+def build_report_verifier_prompt(
+    *,
+    candidates: list[dict[str, object]],
+    ledger: dict[str, EvidenceItem],
+) -> str:
+    lines: list[str] = []
+    for item in candidates:
+        sec_idx = item["section_index"]
+        sent_idx = item["sentence_index"]
+        text = item["text"]
+        eids = item["evidence_ids"]
+        excerpts = []
+        for eid in eids:  # type: ignore[union-attr]
+            ev = ledger.get(str(eid))
+            if ev is not None:
+                excerpts.append(f"[{ev.id}] {ev.text[:600]}")
+        lines.append(
+            f"- section={sec_idx}, sentence={sent_idx}: {text!r}\n"
+            f"  cited excerpts: {'; '.join(excerpts)}"
+        )
+    return "Verify every sentence against its cited excerpts:\n\n" + "\n".join(lines)

@@ -37,6 +37,11 @@ def replace_map(mapping: dict[str, Any]) -> dict[str, Any]:
     return {_REPLACE_SENTINEL: True, **mapping}
 
 
+def _keep_latest(_left: Any, right: Any) -> Any:
+    """Last-write-wins reducer for optional flags that parallel sub-agents may set in one superstep."""
+    return right
+
+
 class ResearchState(TypedDict, total=False):
     """Checkpointed orchestrator state: plain data only, never secrets or model objects."""
 
@@ -51,8 +56,13 @@ class ResearchState(TypedDict, total=False):
     violations: list[PlanViolation]
     repair_round: int
     wave: int
+    wave_baseline_verified: int
+    open_conflicts: list[str]
+    reconciled_conflict_keys: list[str]
+    cap_hit: Annotated[dict[str, Any] | None, _keep_latest]
     llm_calls: Annotated[int, operator.add]
     stop_reason: str | None
+    draft_report: dict[str, Any] | None
     report: dict[str, Any] | None
     user_note: str | None
 

@@ -14,16 +14,26 @@ from src.kc.modules.research.graph import (
     AnalyseOutput,
     PlanOutput,
     PlanQAOutput,
+    ReportDraftOutput,
+    ReportSection,
+    ReportSentence,
+    ReportVerificationOutput,
     RequirementsOutput,
     build_research_graph,
 )
 from src.kc.modules.research.schema import (
+    CriterionResult,
+    EvidenceItem,
+    EvidenceRef,
+    Finding,
+    FindingsV1,
     PlanViolation,
     Requirement,
     ResearchTask,
     TaskBudget,
 )
 from src.kc.modules.research.state import ResearchContext, merge_by_key
+from src.kc.modules.research.subagent import SubagentOutcome
 from tests.unit.fakes import ScriptedChatModel
 
 
@@ -96,6 +106,34 @@ def test_merge_by_key_merges_dicts() -> None:
     assert merge_by_key({"T1": "a"}, {"T1": "updated"}) == {"T1": "updated"}
 
 
+def _fake_subagent_factory():
+    async def _fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
+        rid = task.owns[0] if task.owns else "R1"
+        ev_id = f"ev-{task.task_id}"
+        return SubagentOutcome(
+            task_id=task.task_id,
+            result=FindingsV1(
+                task_id=task.task_id,
+                status="complete",
+                findings=[
+                    Finding(
+                        claim=f"Verified claim for {rid}",
+                        requirement=rid,
+                        evidence=[EvidenceRef(id=ev_id, quote="Verified source quote.")],
+                        confidence="high",
+                        verified=True,
+                    )
+                ],
+                criteria=[CriterionResult(criterion=f"Verify {task.task_id}", met=True)],
+            ),
+            evidence=[EvidenceItem(id=ev_id, type="chunk", doc_uuid="doc-1", page=1, title="arch.pdf", text="Verified source quote.")],
+            llm_calls=1,
+            escalated=False,
+        )
+
+    return _fake_subagent
+
+
 @pytest.mark.asyncio
 async def test_no_questions_skips_clarify_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
     models = {
@@ -103,8 +141,25 @@ async def test_no_questions_skips_clarify_interrupt(monkeypatch: pytest.MonkeyPa
         "requirements": ScriptedChatModel(responses=[RequirementsOutput(requirements=[_req("R1")])]),
         "plan": ScriptedChatModel(responses=[PlanOutput(tasks=[_task("T1", owns=["R1"])])]),
         "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
+        "report": ScriptedChatModel(
+            responses=[
+                ReportDraftOutput(
+                    title="Report",
+                    executive_summary="Summary.",
+                    sections=[
+                        ReportSection(
+                            requirement_id="R1",
+                            heading="DB",
+                            sentences=[ReportSentence(text="Uses Postgres.", evidence_ids=["ev-T1"])],
+                        )
+                    ],
+                )
+            ]
+        ),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
     }
     emitted, step_calls = _patch_graph_deps(monkeypatch, models)
+    monkeypatch.setattr(graph_mod, "run_subagent", _fake_subagent_factory())
 
     graph = build_research_graph(InMemorySaver())
     cfg = {"configurable": {"thread_id": "run-skip-clarify"}}
@@ -122,10 +177,11 @@ async def test_no_questions_skips_clarify_interrupt(monkeypatch: pytest.MonkeyPa
     assert any(kind == "analyse_completed" for _, kind, _ in emitted)
     assert not any(kind == "clarify_completed" for _, kind, _ in emitted)
 
-    # Approve finishes planning cleanly.
+    # Approve advances through execution + verified report cleanly.
     final = await graph.ainvoke(Command(resume={"action": "approve"}), config=cfg, context=ctx)
     assert "__interrupt__" not in final
-    assert final["llm_calls"] == 4
+    assert final["stop_reason"] == "satisfied"
+    assert final["llm_calls"] == 7  # 4 planning + 1 subagent + 1 report + 1 verify
 
 
 @pytest.mark.asyncio
@@ -333,8 +389,25 @@ async def test_state_and_checkpoint_contain_no_secrets(monkeypatch: pytest.Monke
         "requirements": ScriptedChatModel(responses=[RequirementsOutput(requirements=[_req("R1")])]),
         "plan": ScriptedChatModel(responses=[PlanOutput(tasks=[_task("T1", owns=["R1"])])]),
         "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
+        "report": ScriptedChatModel(
+            responses=[
+                ReportDraftOutput(
+                    title="Security Report",
+                    executive_summary="Summary.",
+                    sections=[
+                        ReportSection(
+                            requirement_id="R1",
+                            heading="Security",
+                            sentences=[ReportSentence(text="No leaks.", evidence_ids=["ev-T1"])],
+                        )
+                    ],
+                )
+            ]
+        ),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
     }
     emitted, _ = _patch_graph_deps(monkeypatch, models)
+    monkeypatch.setattr(graph_mod, "run_subagent", _fake_subagent_factory())
 
     checkpointer = InMemorySaver()
     graph = build_research_graph(checkpointer)

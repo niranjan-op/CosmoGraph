@@ -1,6 +1,7 @@
-"""LangGraph deep-research orchestrator graph (planning half: clarify -> requirements -> plan -> validate -> approve)."""
+"""LangGraph deep-research orchestrator graph: planning, parallel waves, stopping, caps, and verified report."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal, cast
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -8,28 +9,60 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Send, interrupt
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.models import ainvoke_metered
+from src.kc.modules.chat.citations import humanize_answer_references
 from src.kc.modules.chat.manifest import build_workspace_manifest
+from src.kc.modules.chat.tools import TurnToolContext
 from src.kc.modules.research import events
 from src.kc.modules.research.policy import Step, model_for_step
 from src.kc.modules.research.prompts import (
     ANALYSE_SYSTEM_PROMPT,
+    FOLLOWUP_PLAN_SYSTEM_PROMPT,
     PLAN_QA_SYSTEM_PROMPT,
     PLAN_SYSTEM_PROMPT,
+    REPORT_VERIFIER_SYSTEM_PROMPT,
+    REPORT_WRITER_SYSTEM_PROMPT,
     REQUIREMENTS_SYSTEM_PROMPT,
     build_analyse_prompt,
+    build_followup_plan_prompt,
     build_plan_prompt,
     build_plan_qa_prompt,
+    build_report_verifier_prompt,
+    build_report_writer_prompt,
     build_requirements_prompt,
 )
-from src.kc.modules.research.schema import PlanViolation, Requirement, ResearchTask
+from src.kc.modules.research.schema import (
+    EvidenceItem,
+    FindingsV1,
+    PlanViolation,
+    Requirement,
+    ResearchTask,
+)
 from src.kc.modules.research.state import ResearchContext, ResearchState, replace_map
-from src.kc.modules.research.validation import validate_plan
+from src.kc.modules.research.stopping import assess as assess_stopping
+from src.kc.modules.research.subagent import run_subagent
+from src.kc.modules.research.validation import ready_tasks, validate_plan
+from src.kc.modules.usage.budget import AppShutdownError, next_utc_midnight_info
+
+_RUN_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
+
+
+def _get_run_semaphore(run_uuid: str) -> asyncio.Semaphore:
+    sem = _RUN_SEMAPHORES.get(run_uuid)
+    if sem is None:
+        limit = settings.research_max_parallel_subagents or settings.llm_max_concurrency
+        sem = asyncio.Semaphore(max(1, int(limit)))
+        _RUN_SEMAPHORES[run_uuid] = sem
+    return sem
+
+
+def _drop_run_semaphore(run_uuid: str) -> None:
+    _RUN_SEMAPHORES.pop(run_uuid, None)
 
 
 class AnalyseOutput(BaseModel):
@@ -47,6 +80,40 @@ class PlanOutput(BaseModel):
 
 class PlanQAOutput(BaseModel):
     violations: list[PlanViolation] = Field(default_factory=list)
+
+
+class FollowupPlanOutput(BaseModel):
+    tasks: list[ResearchTask] = Field(default_factory=list)
+
+
+class ReportSentence(BaseModel):
+    text: str
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class ReportSection(BaseModel):
+    requirement_id: str
+    heading: str
+    sentences: list[ReportSentence] = Field(default_factory=list)
+
+
+class ReportDraftOutput(BaseModel):
+    title: str
+    executive_summary: str
+    sections: list[ReportSection] = Field(default_factory=list)
+    evidence_gaps: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+
+
+class SentenceVerdict(BaseModel):
+    section_index: int
+    sentence_index: int
+    supported: bool
+    reason: str = ""
+
+
+class ReportVerificationOutput(BaseModel):
+    verdicts: list[SentenceVerdict] = Field(default_factory=list)
 
 
 def allowed_tools_for_context(ctx: ResearchContext) -> set[str]:
@@ -94,6 +161,29 @@ async def _workspace_manifest(ctx: ResearchContext) -> str:
         user_uuid=ctx.user_uuid,
         docs_meta=ctx.docs_meta,
         source_scope=ctx.source_scope,
+    )
+
+
+async def _global_cap_command(
+    ctx: ResearchContext,
+    exc: AppShutdownError,
+    *,
+    return_node: str,
+) -> Command[Any]:
+    await events.emit(
+        ctx.run_uuid,
+        "cap_hit",
+        {"reason": "global", "resets_at": exc.resets_at, "node": return_node},
+    )
+    return Command(
+        goto="cap_hit",
+        update={
+            "cap_hit": {
+                "reason": "global",
+                "resets_at": exc.resets_at,
+                "return_node": return_node,
+            }
+        },
     )
 
 
@@ -154,19 +244,146 @@ def _apply_requirement_edits(
     return updated or list(existing)
 
 
-async def _analyse_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+def _build_read_context(task: ResearchTask, results: dict[str, FindingsV1]) -> str:
+    """Compact summary of prior tasks listed in `task.reads` (never the whole orchestrator state)."""
+    if not task.reads:
+        return ""
+    blocks: list[str] = []
+    for tid in task.reads:
+        res = results.get(tid)
+        if res is None:
+            continue
+        lines = [f"### Task {tid} ({res.status})"]
+        for f in res.findings:
+            if f.verified:
+                eids = ", ".join(e.id for e in f.evidence)
+                lines.append(f"- [{f.requirement}] {f.claim} (evidence: {eids})")
+        if res.gaps:
+            lines.append("Gaps: " + "; ".join(res.gaps))
+        if res.conflicts:
+            lines.append("Conflicts: " + "; ".join(res.conflicts))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def _collect_open_conflicts(results: dict[str, FindingsV1]) -> list[str]:
+    conflicts: list[str] = []
+    for res in results.values():
+        for c in res.conflicts:
+            clean = str(c).strip()
+            if clean and clean not in conflicts:
+                conflicts.append(clean)
+    return conflicts
+
+
+def _validate_followup_tasks(
+    followup_tasks: list[ResearchTask],
+    *,
+    unmet_requirements: list[Requirement],
+    existing_tasks: dict[str, ResearchTask],
+    allowed_tools: set[str],
+    has_unreconciled_conflicts: bool,
+) -> list[ResearchTask]:
+    """Validate follow-up tasks against unmet requirements, existing tasks, and conflict caps."""
+    if not followup_tasks:
+        return []
+    existing_ids = set(existing_tasks)
+    unmet_ids = {r.id for r in unmet_requirements}
+    new_ids = {t.task_id for t in followup_tasks}
+    if len(new_ids) != len(followup_tasks) or (new_ids & existing_ids):
+        return []
+
+    # Cap reconciliation tasks (tasks with owns=[]) to at most ONE.
+    recon_seen = 0
+    filtered: list[ResearchTask] = []
+    for t in followup_tasks:
+        if not t.owns:
+            if not has_unreconciled_conflicts or recon_seen >= 1:
+                continue
+            recon_seen += 1
+        elif not set(t.owns).issubset(unmet_ids):
+            return []
+        filtered.append(t)
+
+    if not filtered:
+        return []
+
+    # Check refs against existing + new task ids, and strip existing-task refs before validate_plan.
+    all_valid_refs = existing_ids | {t.task_id for t in filtered}
+    val_copies: list[ResearchTask] = []
+    for t in filtered:
+        if not set(t.depends_on).issubset(all_valid_refs) or not set(t.reads).issubset(all_valid_refs):
+            return []
+        val_copies.append(
+            t.model_copy(
+                update={
+                    "depends_on": [d for d in t.depends_on if d not in existing_ids],
+                    "reads": [r for r in t.reads if r not in existing_ids],
+                }
+            )
+        )
+
+    violations = validate_plan(unmet_requirements, val_copies, allowed_tools=allowed_tools)
+    if violations:
+        return []
+    return filtered
+
+
+def _render_report_markdown(
+    *,
+    title: str,
+    executive_summary: str,
+    sections: list[dict[str, Any]],
+    evidence_gaps: list[str],
+    conflicts: list[str],
+    citations: list[dict[str, Any]],
+) -> str:
+    parts = [f"# {title}", executive_summary]
+    for sec in sections:
+        body = " ".join(s["text"] for s in sec["sentences"] if s.get("text"))
+        if body:
+            parts.append(f"## {sec['heading']}\n\n{body}")
+    if evidence_gaps:
+        parts.append("## Evidence Gaps\n\n" + "\n".join(f"- {g}" for g in evidence_gaps))
+    if conflicts:
+        parts.append("## Conflicts\n\n" + "\n".join(f"- {c}" for c in conflicts))
+    if citations:
+        src_lines: list[str] = []
+        for c in citations:
+            label = c.get("title") or c.get("url") or c.get("id")
+            if c.get("page") is not None:
+                src_lines.append(f"- {label} (p. {c['page']})")
+            elif c.get("url"):
+                src_lines.append(f"- {label}: {c['url']}")
+            else:
+                src_lines.append(f"- {label}")
+        parts.append("## Sources\n\n" + "\n".join(src_lines))
+    return "\n\n".join(p for p in parts if p)
+
+
+# ---- Planning nodes ----
+
+
+async def _analyse_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
     manifest = await _workspace_manifest(ctx)
     model = _build_model("analyse", ctx)
-    out = await invoke_structured(
-        model,
-        AnalyseOutput,
-        [
-            SystemMessage(content=ANALYSE_SYSTEM_PROMPT),
-            HumanMessage(content=build_analyse_prompt(state["question"], manifest)),
-        ],
-        session=ctx.session,
-    )
+    try:
+        out = await invoke_structured(
+            model,
+            AnalyseOutput,
+            [
+                SystemMessage(content=ANALYSE_SYSTEM_PROMPT),
+                HumanMessage(content=build_analyse_prompt(state["question"], manifest)),
+            ],
+            session=ctx.session,
+        )
+    except AppShutdownError as exc:
+        return await _global_cap_command(ctx, exc, return_node="analyse")
+
     questions = [q.strip() for q in out.questions if q and q.strip()][:5]
     await events.emit(
         ctx.run_uuid,
@@ -196,25 +413,32 @@ async def _clarify_node(state: ResearchState, runtime: Runtime[ResearchContext])
     return {"clarifications": clarifications}
 
 
-async def _extract_requirements_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+async def _extract_requirements_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
     manifest = await _workspace_manifest(ctx)
     model = _build_model("requirements", ctx)
-    out = await invoke_structured(
-        model,
-        RequirementsOutput,
-        [
-            SystemMessage(content=REQUIREMENTS_SYSTEM_PROMPT),
-            HumanMessage(
-                content=build_requirements_prompt(
-                    state["question"],
-                    list(state.get("clarifications") or []),
-                    manifest,
-                )
-            ),
-        ],
-        session=ctx.session,
-    )
+    try:
+        out = await invoke_structured(
+            model,
+            RequirementsOutput,
+            [
+                SystemMessage(content=REQUIREMENTS_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=build_requirements_prompt(
+                        state["question"],
+                        list(state.get("clarifications") or []),
+                        manifest,
+                    )
+                ),
+            ],
+            session=ctx.session,
+        )
+    except AppShutdownError as exc:
+        return await _global_cap_command(ctx, exc, return_node="extract_requirements")
+
     reqs = list(out.requirements)
     await events.emit(
         ctx.run_uuid,
@@ -224,7 +448,10 @@ async def _extract_requirements_node(state: ResearchState, runtime: Runtime[Rese
     return {"requirements": reqs, "repair_round": 0, "violations": [], "llm_calls": 1}
 
 
-async def _plan_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+async def _plan_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
     manifest = await _workspace_manifest(ctx)
     requirements = list(state.get("requirements") or [])
@@ -233,27 +460,31 @@ async def _plan_node(state: ResearchState, runtime: Runtime[ResearchContext]) ->
     allowed_tools = sorted(allowed_tools_for_context(ctx))
 
     model = _build_model("plan", ctx)
-    out = await invoke_structured(
-        model,
-        PlanOutput,
-        [
-            SystemMessage(content=PLAN_SYSTEM_PROMPT),
-            HumanMessage(
-                content=build_plan_prompt(
-                    question=state["question"],
-                    requirements=requirements,
-                    manifest=manifest,
-                    allowed_tools=allowed_tools,
-                    max_tasks=settings.research_max_tasks,
-                    max_tool_calls_per_task=settings.research_max_tool_calls_per_task,
-                    max_dependency_depth=settings.research_max_dependency_depth,
-                    violations=violations,
-                    user_note=state.get("user_note"),
-                )
-            ),
-        ],
-        session=ctx.session,
-    )
+    try:
+        out = await invoke_structured(
+            model,
+            PlanOutput,
+            [
+                SystemMessage(content=PLAN_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=build_plan_prompt(
+                        question=state["question"],
+                        requirements=requirements,
+                        manifest=manifest,
+                        allowed_tools=allowed_tools,
+                        max_tasks=settings.research_max_tasks,
+                        max_tool_calls_per_task=settings.research_max_tool_calls_per_task,
+                        max_dependency_depth=settings.research_max_dependency_depth,
+                        violations=violations,
+                        user_note=state.get("user_note"),
+                    )
+                ),
+            ],
+            session=ctx.session,
+        )
+    except AppShutdownError as exc:
+        return await _global_cap_command(ctx, exc, return_node="plan")
+
     task_map = {t.task_id: t for t in out.tasks}
     await events.emit(
         ctx.run_uuid,
@@ -270,7 +501,7 @@ async def _plan_node(state: ResearchState, runtime: Runtime[ResearchContext]) ->
 async def _validate_node(
     state: ResearchState,
     runtime: Runtime[ResearchContext],
-) -> Command[Literal["plan", "approve"]]:
+) -> Command[Literal["plan", "approve", "cap_hit"]]:
     ctx = runtime.context
     requirements = list(state.get("requirements") or [])
     tasks = list((state.get("tasks") or {}).values())
@@ -287,21 +518,24 @@ async def _validate_node(
     if not det_violations:
         # Light-tier QA check disables hidden reasoning (Ruling 3).
         qa_model = _build_model("plan_qa", ctx, reasoning=False)
-        qa_out = await invoke_structured(
-            qa_model,
-            PlanQAOutput,
-            [
-                SystemMessage(content=PLAN_QA_SYSTEM_PROMPT),
-                HumanMessage(
-                    content=build_plan_qa_prompt(
-                        question=state["question"],
-                        requirements=requirements,
-                        tasks=tasks,
-                    )
-                ),
-            ],
-            session=ctx.session,
-        )
+        try:
+            qa_out = await invoke_structured(
+                qa_model,
+                PlanQAOutput,
+                [
+                    SystemMessage(content=PLAN_QA_SYSTEM_PROMPT),
+                    HumanMessage(
+                        content=build_plan_qa_prompt(
+                            question=state["question"],
+                            requirements=requirements,
+                            tasks=tasks,
+                        )
+                    ),
+                ],
+                session=ctx.session,
+            )
+        except AppShutdownError as exc:
+            return await _global_cap_command(ctx, exc, return_node="validate")
         qa_violations = list(qa_out.violations)
         qa_calls = 1
 
@@ -333,7 +567,7 @@ async def _validate_node(
 async def _approve_node(
     state: ResearchState,
     runtime: Runtime[ResearchContext],
-) -> Command[Literal["plan", "__end__"]]:
+) -> Command[Literal["plan", "dispatch"]]:
     ctx = runtime.context
     requirements = list(state.get("requirements") or [])
     tasks = list((state.get("tasks") or {}).values())
@@ -377,11 +611,574 @@ async def _approve_node(
         )
 
     await events.emit(ctx.run_uuid, "plan_approved", {"task_count": len(tasks)})
-    return Command(goto=END, update={"violations": violations})
+    return Command(
+        goto="dispatch",
+        update={
+            "violations": violations,
+            "wave": 0,
+            "wave_baseline_verified": 0,
+            "open_conflicts": [],
+            "reconciled_conflict_keys": [],
+            "cap_hit": None,
+        },
+    )
+
+
+# ---- Execution, assessment, cap handling, and report nodes ----
+
+
+async def _dispatch_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+    ctx = runtime.context
+    tasks = list((state.get("tasks") or {}).values())
+    ready = ready_tasks(tasks)
+    llm_calls = int(state.get("llm_calls") or 0)
+    if ready and llm_calls >= settings.research_max_llm_calls_per_run:
+        await events.emit(ctx.run_uuid, "cap_hit", {"reason": "run_budget", "llm_calls": llm_calls})
+        return {"cap_hit": {"reason": "run_budget", "return_node": "dispatch"}}
+
+    verified_count = sum(1 for f in (state.get("findings") or []) if f.verified)
+    if ready:
+        await events.emit(
+            ctx.run_uuid,
+            "wave_dispatched",
+            {"wave": int(state.get("wave") or 0) + 1, "task_ids": [t.task_id for t in ready]},
+        )
+    return {"wave_baseline_verified": verified_count, "cap_hit": None}
+
+
+def _route_after_dispatch(state: ResearchState) -> list[Send] | Literal["assess", "cap_hit"]:
+    if state.get("cap_hit"):
+        return "cap_hit"
+    tasks = list((state.get("tasks") or {}).values())
+    ready = ready_tasks(tasks)
+    if not ready:
+        return "assess"
+    requirements = list(state.get("requirements") or [])
+    results = dict(state.get("results") or {})
+    return [
+        Send(
+            "subagent",
+            {
+                "task_id": t.task_id,
+                "task": t,
+                "requirements": [r for r in requirements if r.id in t.owns],
+                "read_context": _build_read_context(t, results),
+            },
+        )
+        for t in ready
+    ]
+
+
+async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+    ctx = runtime.context
+    task: ResearchTask = payload["task"]
+    reqs: list[Requirement] = list(payload.get("requirements") or [])
+    read_context: str = str(payload.get("read_context") or "")
+
+    tool_ctx = TurnToolContext(
+        project_uuid=ctx.project_uuid,
+        user_uuid=ctx.user_uuid,
+        convo_uuid=ctx.convo_uuid,
+        session=ctx.session,
+        source_scope=list(ctx.source_scope),
+        excluded_docs=list(ctx.excluded_docs),
+        search_mode="hybrid",
+        allow_web=ctx.web_enabled,
+        serp_api_key=ctx.serp_api_key,
+        search_limits_override=None,
+        mode=ctx.mode,
+        byok_api_key=ctx.byok_api_key,
+        base_url=ctx.base_url,
+        model=ctx.byok_model if ctx.mode == "byok" else ctx.tier_map.get("medium"),
+        use_graph=True,
+        docs_meta=dict(ctx.docs_meta),
+        max_tool_calls=task.budget.max_tool_calls,
+    )
+
+    async def _emit_sub(kind: str, data: dict[str, Any]) -> None:
+        await events.emit(ctx.run_uuid, kind, data)
+
+    def _factory(step: Literal["subagent", "subagent_escalated"]) -> BaseChatModel:
+        return _build_model(step, ctx)
+
+    sem = _get_run_semaphore(ctx.run_uuid)
+    try:
+        async with sem:
+            outcome = await run_subagent(
+                task,
+                requirements=reqs,
+                read_context=read_context,
+                ctx=tool_ctx,
+                model_factory=_factory,
+                session=ctx.session,
+                emit=_emit_sub,
+            )
+    except AppShutdownError as exc:
+        await events.emit(
+            ctx.run_uuid,
+            "cap_hit",
+            {"reason": "global", "resets_at": exc.resets_at, "task_id": task.task_id},
+        )
+        return {
+            "cap_hit": {
+                "reason": "global",
+                "resets_at": exc.resets_at,
+                "return_node": "dispatch",
+            }
+        }
+
+    updated_task = task.model_copy(update={"status": outcome.result.status})
+    verified_only = [f for f in outcome.result.findings if f.verified]
+    return {
+        "tasks": {task.task_id: updated_task},
+        "results": {task.task_id: outcome.result},
+        "findings": verified_only,
+        "ledger": outcome.evidence,
+        "llm_calls": outcome.llm_calls,
+    }
+
+
+async def _assess_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> Command[Literal["dispatch", "write_report", "cap_hit"]]:
+    ctx = runtime.context
+    # If any sub-agent hit the global cap during the wave, pause immediately without advancing wave count.
+    if state.get("cap_hit"):
+        return Command(goto="cap_hit")
+
+    requirements = list(state.get("requirements") or [])
+    tasks_map: dict[str, ResearchTask] = dict(state.get("tasks") or {})
+    results_map: dict[str, FindingsV1] = dict(state.get("results") or {})
+    all_findings = [f for f in (state.get("findings") or []) if f.verified]
+
+    wave = int(state.get("wave") or 0) + 1
+    baseline = int(state.get("wave_baseline_verified") or 0)
+    new_verified = max(0, len(all_findings) - baseline)
+    llm_calls = int(state.get("llm_calls") or 0)
+
+    all_conflicts = _collect_open_conflicts(results_map)
+    reconciled_keys = list(state.get("reconciled_conflict_keys") or [])
+    reconciled_set = set(reconciled_keys)
+    unreconciled_conflicts = [c for c in all_conflicts if c not in reconciled_set]
+
+    # If planned dependent tasks just became ready and we are within wave & budget limits, run them next.
+    pending_ready = ready_tasks(list(tasks_map.values()))
+    if pending_ready:
+        if llm_calls >= settings.research_max_llm_calls_per_run:
+            await events.emit(ctx.run_uuid, "cap_hit", {"reason": "run_budget", "llm_calls": llm_calls})
+            return Command(
+                goto="cap_hit",
+                update={
+                    "wave": wave,
+                    "open_conflicts": all_conflicts,
+                    "cap_hit": {"reason": "run_budget", "return_node": "dispatch"},
+                },
+            )
+        if wave < settings.research_max_waves:
+            await events.emit(
+                ctx.run_uuid,
+                "wave_assessed",
+                {
+                    "wave": wave,
+                    "done": False,
+                    "reason": "pending_dependencies_ready",
+                    "ready_tasks": [t.task_id for t in pending_ready],
+                },
+            )
+            return Command(
+                goto="dispatch",
+                update={"wave": wave, "open_conflicts": all_conflicts},
+            )
+
+    decision = assess_stopping(
+        requirements,
+        list(tasks_map.values()),
+        all_findings,
+        wave=wave,
+        new_verified_this_wave=new_verified,
+        llm_calls_used=llm_calls,
+        open_conflicts=unreconciled_conflicts,
+        results=results_map,
+    )
+    await events.emit(
+        ctx.run_uuid,
+        "wave_assessed",
+        {
+            "wave": wave,
+            "done": decision.done,
+            "reason": decision.reason,
+            "unmet": decision.unmet,
+            "conflicts": all_conflicts,
+            "new_verified": new_verified,
+        },
+    )
+
+    if decision.done:
+        if decision.reason == "budget":
+            await events.emit(ctx.run_uuid, "cap_hit", {"reason": "run_budget", "llm_calls": llm_calls})
+            return Command(
+                goto="cap_hit",
+                update={
+                    "wave": wave,
+                    "open_conflicts": all_conflicts,
+                    "cap_hit": {"reason": "run_budget", "return_node": "assess"},
+                },
+            )
+        return Command(
+            goto="write_report",
+            update={
+                "wave": wave,
+                "open_conflicts": all_conflicts,
+                "stop_reason": decision.reason,
+            },
+        )
+
+    # decision.reason == "continue": spawn targeted follow-up tasks for unmet requirements & unreconciled conflicts.
+    unmet_reqs = [r for r in requirements if r.id in set(decision.unmet)]
+    gaps_summary = [g for res in results_map.values() for g in res.gaps]
+    allowed_tools = allowed_tools_for_context(ctx)
+    remaining_slots = max(1, settings.research_max_tasks - len(tasks_map))
+
+    model = _build_model("assess", ctx)
+    try:
+        followup_out = await invoke_structured(
+            model,
+            FollowupPlanOutput,
+            [
+                SystemMessage(content=FOLLOWUP_PLAN_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=build_followup_plan_prompt(
+                        question=state["question"],
+                        unmet_requirements=unmet_reqs,
+                        open_conflicts=unreconciled_conflicts,
+                        existing_task_ids=sorted(tasks_map),
+                        allowed_tools=sorted(allowed_tools),
+                        max_new_tasks=remaining_slots,
+                        max_tool_calls_per_task=settings.research_max_tool_calls_per_task,
+                        gaps_summary=gaps_summary,
+                    )
+                ),
+            ],
+            session=ctx.session,
+        )
+    except AppShutdownError as exc:
+        return await _global_cap_command(ctx, exc, return_node="assess")
+
+    valid_followups = _validate_followup_tasks(
+        list(followup_out.tasks),
+        unmet_requirements=unmet_reqs,
+        existing_tasks=tasks_map,
+        allowed_tools=allowed_tools,
+        has_unreconciled_conflicts=bool(unreconciled_conflicts),
+    )
+    if not valid_followups:
+        return Command(
+            goto="write_report",
+            update={
+                "wave": wave,
+                "open_conflicts": all_conflicts,
+                "stop_reason": "no_progress",
+                "llm_calls": 1,
+            },
+        )
+
+    next_reconciled = list(dict.fromkeys([*reconciled_keys, *unreconciled_conflicts]))
+    await events.emit(
+        ctx.run_uuid,
+        "followup_tasks_created",
+        {"wave": wave, "task_ids": [t.task_id for t in valid_followups]},
+    )
+    return Command(
+        goto="dispatch",
+        update={
+            "wave": wave,
+            "tasks": {t.task_id: t for t in valid_followups},
+            "open_conflicts": all_conflicts,
+            "reconciled_conflict_keys": next_reconciled,
+            "llm_calls": 1,
+        },
+    )
+
+
+async def _cap_hit_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> Command[
+    Literal[
+        "analyse",
+        "extract_requirements",
+        "plan",
+        "validate",
+        "dispatch",
+        "assess",
+        "write_report",
+        "verify_report",
+    ]
+]:
+    ctx = runtime.context
+    info = dict(state.get("cap_hit") or {})
+    reason = str(info.get("reason") or "run_budget")
+    return_node = str(info.get("return_node") or "dispatch")
+
+    if reason == "global":
+        resets_at = str(info.get("resets_at") or next_utc_midnight_info()[0])
+        payload: dict[str, Any] = {
+            "type": "cap_hit",
+            "reason": "global",
+            "resets_at": resets_at,
+            "options": ["report_now", "wait"],
+        }
+    else:
+        payload = {
+            "type": "cap_hit",
+            "reason": "run_budget",
+            "options": ["report_now"],
+        }
+
+    resume_val = interrupt(payload)
+    if isinstance(resume_val, dict):
+        raw_choice = resume_val.get("action") or resume_val.get("choice") or "report_now"
+    else:
+        raw_choice = resume_val or "report_now"
+    choice = str(raw_choice).strip().lower()
+
+    await events.emit(
+        ctx.run_uuid,
+        "cap_hit_resolved",
+        {"reason": reason, "choice": choice},
+    )
+
+    if reason == "global" and choice == "wait":
+        return Command(goto=cast(Any, return_node), update={"cap_hit": None})
+
+    stop_reason = "budget" if reason == "run_budget" else "global_cap"
+    return Command(
+        goto="write_report",
+        update={"cap_hit": None, "stop_reason": stop_reason},
+    )
+
+
+async def _write_report_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
+    ctx = runtime.context
+    requirements = list(state.get("requirements") or [])
+    verified_findings = [f for f in (state.get("findings") or []) if f.verified]
+    covered_reqs = {f.requirement for f in verified_findings}
+    unmet_reqs = [r for r in requirements if r.id not in covered_reqs]
+    open_conflicts = list(state.get("open_conflicts") or [])
+    stop_reason = str(state.get("stop_reason") or "satisfied")
+
+    model = _build_model("report", ctx)
+    try:
+        draft = await invoke_structured(
+            model,
+            ReportDraftOutput,
+            [
+                SystemMessage(content=REPORT_WRITER_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=build_report_writer_prompt(
+                        question=state["question"],
+                        requirements=requirements,
+                        verified_findings=verified_findings,
+                        unmet_requirements=unmet_reqs,
+                        open_conflicts=open_conflicts,
+                        stop_reason=stop_reason,
+                    )
+                ),
+            ],
+            session=ctx.session,
+        )
+    except AppShutdownError as exc:
+        return await _global_cap_command(ctx, exc, return_node="write_report")
+
+    # Guarantee unmet requirements and open conflicts are never silently omitted from the report.
+    gaps = list(draft.evidence_gaps)
+    existing_gaps_blob = "\n".join(gaps)
+    for req in unmet_reqs:
+        if req.id not in existing_gaps_blob:
+            gaps.append(f"{req.id}: {req.text} (insufficient verified evidence)")
+    conflicts = list(dict.fromkeys([*draft.conflicts, *open_conflicts]))
+
+    normalized = draft.model_copy(update={"evidence_gaps": gaps, "conflicts": conflicts})
+    await events.emit(
+        ctx.run_uuid,
+        "report_drafted",
+        {
+            "section_count": len(normalized.sections),
+            "gap_count": len(normalized.evidence_gaps),
+            "conflict_count": len(normalized.conflicts),
+        },
+    )
+    return {"draft_report": normalized.model_dump(), "llm_calls": 1}
+
+
+async def _verify_report_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
+    ctx = runtime.context
+    draft = ReportDraftOutput.model_validate(state["draft_report"])
+    ledger: dict[str, EvidenceItem] = dict(state.get("ledger") or {})
+    verified_findings = [f for f in (state.get("findings") or []) if f.verified]
+    allowed_verified_ids = {
+        ref.id for f in verified_findings for ref in f.evidence if ref.id in ledger
+    }
+
+    # Step 1: Deterministic ledger gate strips any sentence citing unretrieved/unverified evidence IDs.
+    pre_sections: list[dict[str, Any]] = []
+    candidates: list[dict[str, object]] = []
+    removed_count = 0
+
+    for sec_idx, sec in enumerate(draft.sections):
+        surviving: list[dict[str, Any]] = []
+        for sent in sec.sentences:
+            valid_ids = [eid for eid in sent.evidence_ids if eid in allowed_verified_ids]
+            if not valid_ids:
+                removed_count += 1
+                continue
+            cand_idx = len(surviving)
+            surviving.append({"text": sent.text, "evidence_ids": valid_ids})
+            candidates.append(
+                {
+                    "section_index": sec_idx,
+                    "sentence_index": cand_idx,
+                    "text": sent.text,
+                    "evidence_ids": valid_ids,
+                }
+            )
+        pre_sections.append(
+            {
+                "requirement_id": sec.requirement_id,
+                "heading": sec.heading,
+                "sentences": surviving,
+            }
+        )
+
+    # Step 2: Light-tier LLM verification with reasoning=False (Ruling 2).
+    llm_calls = 0
+    rejected_pairs: set[tuple[int, int]] = set()
+    if candidates:
+        verify_model = _build_model("verify", ctx, reasoning=False)
+        try:
+            ver_out = await invoke_structured(
+                verify_model,
+                ReportVerificationOutput,
+                [
+                    SystemMessage(content=REPORT_VERIFIER_SYSTEM_PROMPT),
+                    HumanMessage(content=build_report_verifier_prompt(candidates=candidates, ledger=ledger)),
+                ],
+                session=ctx.session,
+            )
+        except AppShutdownError as exc:
+            return await _global_cap_command(ctx, exc, return_node="verify_report")
+        llm_calls = 1
+        for verdict in ver_out.verdicts:
+            if not verdict.supported:
+                rejected_pairs.add((verdict.section_index, verdict.sentence_index))
+
+    verified_sections: list[dict[str, Any]] = []
+    used_evidence_ids: set[str] = set()
+    kept_count = 0
+
+    shown_chunks: dict[str, dict[str, Any]] = {}
+    shown_nodes: dict[str, dict[str, Any]] = {}
+    for eid, item in ledger.items():
+        if item.type == "chunk":
+            shown_chunks[eid] = {
+                "chunk_id": eid,
+                "doc_uuid": item.doc_uuid,
+                "page_start": item.page,
+                "filename": item.title,
+            }
+        elif item.type == "node":
+            shown_nodes[eid] = {
+                "node_uuid": eid,
+                "name": item.title,
+                "filename": item.title,
+            }
+
+    for sec_idx, sec in enumerate(pre_sections):
+        final_sentences: list[dict[str, Any]] = []
+        for sent_idx, sent in enumerate(sec["sentences"]):
+            if (sec_idx, sent_idx) in rejected_pairs:
+                removed_count += 1
+                continue
+            human_text = humanize_answer_references(
+                str(sent["text"]),
+                shown_chunks=shown_chunks,
+                shown_nodes=shown_nodes,
+                docs_meta=ctx.docs_meta,
+            )
+            final_sentences.append({"text": human_text, "evidence_ids": list(sent["evidence_ids"])})
+            used_evidence_ids.update(sent["evidence_ids"])
+            kept_count += 1
+        verified_sections.append(
+            {
+                "requirement_id": sec["requirement_id"],
+                "heading": sec["heading"],
+                "sentences": final_sentences,
+            }
+        )
+
+    human_summary = humanize_answer_references(
+        draft.executive_summary,
+        shown_chunks=shown_chunks,
+        shown_nodes=shown_nodes,
+        docs_meta=ctx.docs_meta,
+    )
+    citations = [ledger[eid].model_dump() for eid in sorted(used_evidence_ids) if eid in ledger]
+    markdown = _render_report_markdown(
+        title=draft.title,
+        executive_summary=human_summary,
+        sections=verified_sections,
+        evidence_gaps=list(draft.evidence_gaps),
+        conflicts=list(draft.conflicts),
+        citations=citations,
+    )
+
+    verified_report = {
+        "title": draft.title,
+        "executive_summary": human_summary,
+        "sections": verified_sections,
+        "evidence_gaps": list(draft.evidence_gaps),
+        "conflicts": list(draft.conflicts),
+        "citations": citations,
+        "markdown": markdown,
+    }
+    await events.emit(
+        ctx.run_uuid,
+        "report_verified",
+        {
+            "kept_sentences": kept_count,
+            "removed_sentences": removed_count,
+            "citation_count": len(citations),
+        },
+    )
+    return {"draft_report": verified_report, "llm_calls": llm_calls}
+
+
+async def _finish_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
+    ctx = runtime.context
+    report = dict(state.get("draft_report") or {})
+    stop_reason = str(state.get("stop_reason") or "satisfied")
+    _drop_run_semaphore(ctx.run_uuid)
+    await events.emit(
+        ctx.run_uuid,
+        "run_finished",
+        {
+            "stop_reason": stop_reason,
+            "citation_count": len(report.get("citations") or []),
+            "gap_count": len(report.get("evidence_gaps") or []),
+        },
+    )
+    return {"report": report, "stop_reason": stop_reason}
 
 
 def build_research_graph(checkpointer: Any) -> CompiledStateGraph:
-    """Compile the deep-research StateGraph with `ResearchContext` as runtime context."""
+    """Compile the full deep-research StateGraph with `ResearchContext` as runtime context."""
     builder: StateGraph[Any, Any, Any, Any] = StateGraph(ResearchState, context_schema=ResearchContext)
     builder.add_node("analyse", _analyse_node)
     builder.add_node("clarify", _clarify_node)
@@ -389,6 +1186,13 @@ def build_research_graph(checkpointer: Any) -> CompiledStateGraph:
     builder.add_node("plan", _plan_node)
     builder.add_node("validate", _validate_node)
     builder.add_node("approve", _approve_node)
+    builder.add_node("dispatch", _dispatch_node)
+    builder.add_node("subagent", _subagent_node)
+    builder.add_node("assess", _assess_node)
+    builder.add_node("cap_hit", _cap_hit_node)
+    builder.add_node("write_report", _write_report_node)
+    builder.add_node("verify_report", _verify_report_node)
+    builder.add_node("finish", _finish_node)
 
     builder.add_edge(START, "analyse")
     builder.add_conditional_edges(
@@ -399,5 +1203,14 @@ def build_research_graph(checkpointer: Any) -> CompiledStateGraph:
     builder.add_edge("clarify", "extract_requirements")
     builder.add_edge("extract_requirements", "plan")
     builder.add_edge("plan", "validate")
+    builder.add_conditional_edges(
+        "dispatch",
+        _route_after_dispatch,
+        ["subagent", "assess", "cap_hit"],
+    )
+    builder.add_edge("subagent", "assess")
+    builder.add_edge("write_report", "verify_report")
+    builder.add_edge("verify_report", "finish")
+    builder.add_edge("finish", END)
 
     return builder.compile(checkpointer=checkpointer)
