@@ -56,6 +56,18 @@ class Settings(DbSettings):
 
     research_max_searches_per_run: int = 8
     research_max_steps_per_run: int = 6
+    # Deep-research v2 caps (Plan 2)
+    research_max_tasks: int = 8
+    research_max_waves: int = 3
+    research_max_repair_rounds: int = 2
+    research_max_dependency_depth: int = 3
+    research_max_tool_calls_per_task: int = 8
+    research_max_llm_calls_per_run: int = 80
+    # None -> callers fall back to llm_max_concurrency
+    research_max_parallel_subagents: int | None = None
+    research_min_new_findings_per_wave: int = 1
+    research_plan_drafts_per_day: int = 3
+    research_monthly_runs: int = 1
     research_heartbeat_timeout_seconds: int = 60
     research_lease_seconds: int = 90
     # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
