@@ -33,14 +33,14 @@ export function LastUpdatedBadge({
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1.5 font-mono text-xs text-muted-foreground',
+        'inline-flex items-center gap-1.5 text-xs text-foreground/75',
         className,
       )}
     >
-      <ClockIcon className="size-3.5 shrink-0" aria-hidden="true" />
+      <ClockIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <span>
         {label}{' '}
-        <time dateTime={iso} className="text-foreground/90">
+        <time dateTime={iso} className="font-medium text-foreground">
           {formatted}
         </time>
       </span>

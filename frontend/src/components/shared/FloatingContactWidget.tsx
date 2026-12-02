@@ -38,7 +38,6 @@ import {
   validateEmail,
   validateRequired,
 } from '@/lib/formValidation'
-import { attachUtmToPayload, trackEvent } from '@/lib/utm'
 
 const CONTACT_REPO_URL = 'https://github.com/niranjan-op/The-Brain'
 const CONTACT_ISSUES_URL = 'https://github.com/niranjan-op/The-Brain/issues'
@@ -107,14 +106,14 @@ export function FloatingContactWidget(): React.ReactElement {
 
     setSubmitting(true)
     window.setTimeout(() => {
-      const payload = attachUtmToPayload({
+      const payload = {
         id: `msg-${Date.now().toString(36)}`,
         name: name.trim(),
         email: email.trim(),
         topic,
         message: message.trim(),
         submittedAt: new Date().toISOString(),
-      })
+      }
 
       try {
         const raw = window.localStorage.getItem(CONTACT_SUBMISSIONS_KEY)
@@ -126,11 +125,6 @@ export function FloatingContactWidget(): React.ReactElement {
       } catch {
         // ignore storage errors
       }
-
-      trackEvent('contact_form_submitted', {
-        topic: payload.topic,
-        receipt_id: payload.id,
-      })
 
       setSubmitting(false)
       setReceipt({
@@ -160,7 +154,7 @@ export function FloatingContactWidget(): React.ReactElement {
               Contact &amp; Feedback
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              Share feedback, report an issue, or ask about Knowledge Cartographer.
+              Share feedback, report an issue, or ask about CosmoGraph.
             </DialogDescription>
           </DialogHeader>
 

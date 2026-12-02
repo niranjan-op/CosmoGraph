@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from src.kc.core.dbconfig import DbSettings
@@ -9,47 +9,111 @@ from src.kc.core.dbconfig import DbSettings
 class Settings(DbSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    db_pool_size: int = 5
-    db_max_overflow: int = 2
+    db_pool_size: int = 12
+    db_max_overflow: int = 12
 
     firebase_project_id: str
     firebase_auth_emulator_host: str | None = None
 
-    # S3 API: MinIO locally, GCS (HMAC keys) now, Supabase/Oracle later.
+    # S3 API: MinIO locally, Supabase/Oracle later. On GCS with no keys set, storage.py uses the
+    # native client with the runtime service account (orgs often block HMAC/SA key creation).
     s3_endpoint: str
-    s3_access_key: str
-    s3_secret_key: str
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
     s3_bucket: str
     s3_region: str = "us-east-1"
 
     keyword_engine: Literal["bm25", "tsvector"] = "bm25"
-    graph_read_backend: Literal["postgres", "aura"] = "postgres"
     query_rate_limit_per_minute: int = 10
 
     # Quotas & Deep Research defaults (D018, D020, D021)
     user_daily_llm_calls: int = 50
     project_default_daily_llm_calls: int = 150
-    global_daily_llm_calls: int = 1000
+    global_daily_llm_calls: int = 500
     user_daily_uploads: int = 10
     project_default_daily_uploads: int = 25
+    global_daily_uploads: int = 50
+    global_daily_upload_mb: int = 200
     user_daily_web_searches: int = 15
     global_daily_web_searches: int = 150
+    global_daily_worker_runs: int = 100
+    global_daily_worker_seconds: int = 3600
+    global_daily_api_requests: int = 5000
+    global_daily_exports: int = 100
+
+    # App-wide daily USD spend cap & conservative per-service unit cost estimates
+    enforce_global_daily_limits: bool = True
+    global_daily_budget_usd: float = 6.00
+    global_daily_fixed_infra_usd: float = 2.50
+    llm_input_usd_per_1m_tokens: float = 0.25
+    llm_output_usd_per_1m_tokens: float = 1.50
+    llm_min_cost_per_call_usd: float = 0.004
+    cost_per_upload_usd: float = 0.015
+    cost_per_web_search_usd: float = 0.005
+    cost_per_worker_second_usd: float = 0.000088
+    cost_per_api_request_usd: float = 0.0001
+    cost_per_export_usd: float = 0.002
+
     research_max_searches_per_run: int = 8
     research_max_steps_per_run: int = 6
     research_heartbeat_timeout_seconds: int = 60
     research_lease_seconds: int = 90
+    # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
+    # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
     llm_max_concurrency: int = 8
 
-    # LLM & Local Embeddings (google-genai reads its auth from env itself; see .env.example)
+    # Model sets & tiers (D029): verified against OpenRouter catalog & Vertex AI docs (2026-12-02)
+    model_sets: dict[str, dict[str, str]] = Field(
+        default_factory=lambda: {
+            "nvidia": {
+                "light": "nvidia/nemotron-3.5-lightning:free",
+                "medium": "nvidia/nemotron-3.5-super-vl:free",
+                "reasoning": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "vision": "nvidia/nemotron-3.5-super-vl:free",
+            },
+            "gemini": {
+                "light": "gemini-3.1-flash-lite",
+                "medium": "gemini-3.8-flash",
+                "reasoning": "gemini-3.1-pro-preview",
+                "vision": "gemini-3.1-flash-lite",
+            },
+        }
+    )
+
+    # LLM & Local Embeddings
+    gemini_api_key: str | None = None
+    google_api_key: str | None = None
+    google_genai_use_vertexai: bool = False
+    google_cloud_project: str | None = None
+    google_cloud_location: str | None = None
     image_model: str = "gemini-3.1-flash-lite"
     embed_model: str = "BAAI/bge-base-en-v1.5"
     chat_model: str = "gemini-3.1-flash-lite"
     # Output cap for the chat agent's final answer (thinking + answer on Gemini; completion on OpenRouter).
     chat_max_output_tokens: int = 40000
+    # Chat Window Limits & Rolling Compaction
+    chat_max_query_chars: int = 8000
+    chat_max_messages_per_conversation: int = 200
+    chat_recent_history_messages: int = 6
+    chat_compact_trigger_messages: int = 12
+    chat_compact_trigger_chars: int = 12000
+    chat_summary_max_chars: int = 3500
+    # Per-turn agent tool caps (D029 §6.2)
+    agent_tool_limits: dict[str, int] = Field(
+        default_factory=lambda: {
+            "search": 4,
+            "graph": 4,
+            "web_search": 3,
+            "web_fetch": 3,
+            "create_document": 1,
+            "tree_of_thoughts": 2,
+        }
+    )
+    agent_max_tool_calls_per_turn: int = 8
     # Optional directory holding DejaVuSans*.ttf + DejaVuSansMono.ttf for Unicode PDF exports.
     export_pdf_font_dir: str | None = None
     openrouter_api_key: str | None = None
-    openrouter_model: str = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     # Neo4j AuraDB (Graph projection from Postgres source-of-truth)
@@ -57,6 +121,7 @@ class Settings(DbSettings):
     neo4j_username: str | None = None
     neo4j_password: str | None = None
     neo4j_database: str = "neo4j"
+    graph_read_backend: Literal["auto", "neo4j", "aura", "postgres"] = "auto"
 
     # Workers
     run_local_workers: bool = False

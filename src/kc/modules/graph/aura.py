@@ -26,10 +26,12 @@ def _driver_target(uri: str) -> tuple[str, dict[str, Any]]:
         "trusted_certificates": TrustCustomCAs(certifi.where()),
     }
 
+
 SCHEMA_QUERIES = (
     "CREATE CONSTRAINT node_uuid_unique IF NOT EXISTS FOR (n:Node) REQUIRE n.node_uuid IS UNIQUE",
     "CREATE INDEX node_project_type IF NOT EXISTS FOR (n:Node) ON (n.project_uuid, n.type)",
     "CREATE INDEX node_project_name IF NOT EXISTS FOR (n:Node) ON (n.project_uuid, n.name)",
+    "CREATE INDEX node_project_uuid IF NOT EXISTS FOR (n:Node) ON (n.project_uuid, n.node_uuid)",
 )
 
 
@@ -37,28 +39,30 @@ class AuraUnavailableError(RuntimeError):
     """Raised when Neo4j Aura Free is paused or unreachable."""
 
 
+def is_aura_configured() -> bool:
+    """Return True when all required Neo4j AuraDB connection settings are populated."""
+    return bool(
+        (settings.neo4j_uri or "").strip()
+        and (settings.neo4j_username or "").strip()
+        and (settings.neo4j_password or "").strip()
+    )
+
+
 def get_driver() -> AsyncDriver:
     global _DRIVER
     if _DRIVER is not None:
         return _DRIVER
-    if not (settings.neo4j_uri and settings.neo4j_username and settings.neo4j_password):
+    if not is_aura_configured():
         raise AuraUnavailableError("NEO4J_URI, NEO4J_USERNAME, and NEO4J_PASSWORD must be configured")
-    uri, tls_config = _driver_target(settings.neo4j_uri)
+    uri, tls_config = _driver_target(str(settings.neo4j_uri))
     _DRIVER = AsyncGraphDatabase.driver(
         uri,
-        auth=(settings.neo4j_username, settings.neo4j_password),
+        auth=(str(settings.neo4j_username), str(settings.neo4j_password)),
         connection_timeout=3.0,
         max_transaction_retry_time=2.0,
         **tls_config,
     )
     return _DRIVER
-
-
-async def close_driver() -> None:
-    global _DRIVER
-    if _DRIVER is not None:
-        await _DRIVER.close()
-        _DRIVER = None
 
 
 async def init_aura_schema() -> None:
@@ -71,13 +75,4 @@ async def init_aura_schema() -> None:
         raise
     except Exception as exc:
         raise AuraUnavailableError(f"Aura schema initialization failed: {exc}") from exc
-
-
-async def check_aura_health() -> dict[str, Any]:
-    try:
-        driver = get_driver()
-        await driver.verify_connectivity()
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
-    return {"ok": True}
 

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.config import settings
 from src.kc.modules.chat.citations import format_page_paragraph_label
 
 
@@ -44,25 +45,54 @@ async def create_conversation(
     user_uuid: str,
     title: str | None = None,
     visibility: Literal["shared", "private"] = "shared",
+    initial_summary: str | None = None,
+    compacted_message_count: int = 0,
 ) -> dict[str, Any]:
-    """Create a conversation in `project_uuid`."""
-    row = (
-        await session.execute(
-            text(
-                """
-                INSERT INTO conversations (project_uuid, created_by, title, visibility)
-                VALUES (:p, :u, :t, :v)
-                RETURNING convo_uuid, project_uuid, created_by, title, visibility, created_at, updated_at
-                """
-            ),
-            {
-                "p": str(project_uuid),
-                "u": str(user_uuid),
-                "t": title.strip() if title else "New conversation",
-                "v": visibility,
-            },
-        )
-    ).mappings().one()
+    """Create a conversation in `project_uuid`, optionally seeded with carried-over compacted memory."""
+    clean_summary = initial_summary.strip() if initial_summary and initial_summary.strip() else None
+    if clean_summary is not None:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO conversations (
+                        project_uuid, created_by, title, visibility,
+                        summary, compacted_message_count, compacted_at
+                    )
+                    VALUES (:p, :u, :t, :v, :sum, :cnt, now())
+                    RETURNING convo_uuid, project_uuid, created_by, title, visibility,
+                              summary, compacted_message_count, compacted_at, created_at, updated_at
+                    """
+                ),
+                {
+                    "p": str(project_uuid),
+                    "u": str(user_uuid),
+                    "t": title.strip() if title else "New conversation",
+                    "v": visibility,
+                    "sum": clean_summary,
+                    "cnt": max(0, int(compacted_message_count)),
+                },
+            )
+        ).mappings().one()
+    else:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO conversations (project_uuid, created_by, title, visibility)
+                    VALUES (:p, :u, :t, :v)
+                    RETURNING convo_uuid, project_uuid, created_by, title, visibility, created_at, updated_at
+                    """
+                ),
+                {
+                    "p": str(project_uuid),
+                    "u": str(user_uuid),
+                    "t": title.strip() if title else "New conversation",
+                    "v": visibility,
+                },
+            )
+        ).mappings().one()
+    comp_at = row.get("compacted_at")
     return {
         "convo_uuid": str(row["convo_uuid"]),
         "project_uuid": str(row["project_uuid"]),
@@ -70,6 +100,11 @@ async def create_conversation(
         "title": row["title"],
         "visibility": row["visibility"],
         "excluded_doc_uuids": [],
+        "summary": row.get("summary"),
+        "compacted_message_count": int(row.get("compacted_message_count") or 0),
+        "compacted_at": comp_at.isoformat() if comp_at is not None and hasattr(comp_at, "isoformat") else comp_at,
+        "message_count": 0,
+        "max_messages": settings.chat_max_messages_per_conversation,
         "created_at": row["created_at"].isoformat() if row["created_at"] else None,
         "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
     }
@@ -87,6 +122,21 @@ async def list_conversations(
             text(
                 """
                 SELECT c.convo_uuid, c.project_uuid, c.created_by, c.title, c.visibility,
+                       c.summary, c.compacted_message_count, c.compacted_at,
+                       (SELECT count(*) FROM messages m2 WHERE m2.convo_uuid = c.convo_uuid) AS message_count,
+                       (
+                           EXISTS (
+                               SELECT 1 FROM messages m_act
+                               WHERE m_act.convo_uuid = c.convo_uuid
+                                 AND m_act.type = 'ai'
+                                 AND m_act.status IN ('pending', 'streaming')
+                           )
+                           OR EXISTS (
+                               SELECT 1 FROM research_runs rr_act
+                               WHERE rr_act.convo_uuid = c.convo_uuid
+                                 AND rr_act.status IN ('planned', 'running')
+                           )
+                       ) AS has_active_turn,
                        c.created_at, c.updated_at,
                        coalesce(
                            array_agg(ces.doc_uuid) FILTER (WHERE ces.doc_uuid IS NOT NULL),
@@ -113,6 +163,16 @@ async def list_conversations(
             "title": r["title"],
             "visibility": r["visibility"],
             "excluded_doc_uuids": [str(d) for d in (r["excluded_doc_uuids"] or []) if d is not None],
+            "summary": r.get("summary"),
+            "compacted_message_count": int(r.get("compacted_message_count") or 0),
+            "compacted_at": (
+                r["compacted_at"].isoformat()
+                if r.get("compacted_at") is not None and hasattr(r["compacted_at"], "isoformat")
+                else r.get("compacted_at")
+            ),
+            "message_count": int(r.get("message_count") or 0),
+            "max_messages": settings.chat_max_messages_per_conversation,
+            "has_active_turn": bool(r.get("has_active_turn") or False),
             "created_at": r["created_at"].isoformat() if r["created_at"] else None,
             "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
         }
@@ -132,7 +192,9 @@ async def get_accessible_conversation(
         await session.execute(
             text(
                 """
-                SELECT convo_uuid, project_uuid, created_by, title, visibility, created_at, updated_at
+                SELECT convo_uuid, project_uuid, created_by, title, visibility,
+                       summary, compacted_through_created_at, compacted_message_count, compacted_at,
+                       created_at, updated_at
                 FROM conversations
                 WHERE convo_uuid = :c AND project_uuid = :p AND deleted_at IS NULL
                 """
@@ -331,6 +393,7 @@ async def get_conversation_detail(
                     }
                 )
 
+    comp_at = convo.get("compacted_at")
     return {
         "convo_uuid": str(convo["convo_uuid"]),
         "project_uuid": str(convo["project_uuid"]),
@@ -338,6 +401,11 @@ async def get_conversation_detail(
         "title": convo["title"],
         "visibility": convo["visibility"],
         "excluded_doc_uuids": [str(d) for d in excluded if d is not None],
+        "summary": convo.get("summary"),
+        "compacted_message_count": int(convo.get("compacted_message_count") or 0),
+        "compacted_at": comp_at.isoformat() if comp_at is not None and hasattr(comp_at, "isoformat") else comp_at,
+        "message_count": len(msg_rows),
+        "max_messages": settings.chat_max_messages_per_conversation,
         "created_at": convo["created_at"].isoformat() if convo["created_at"] else None,
         "updated_at": convo["updated_at"].isoformat() if convo["updated_at"] else None,
         "messages": [

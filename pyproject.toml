@@ -1,41 +1,42 @@
 [project]
-name = "knowledge-cartographer"
+name = "cosmograph"
 version = "0.1.0"
 requires-python = ">=3.13"
 # API image: keep this slim (no docling / torch).
 dependencies = [
     "fastapi[standard]>=0.141",
-    "uvicorn[standard]>=0.53",
-    "python-multipart>=0.0.32",
-    "pydantic-settings>=2.15",
     "sqlalchemy[asyncio]>=2.1",
     "asyncpg>=0.32",
     "psycopg[binary]>=3.3",
     "alembic>=1.20",
-    "python-dotenv>=1.2",
     "firebase-admin",
+    "google-cloud-storage",  # keyless GCS on Cloud Run (src/kc/core/storage.py)
     "boto3",
     "google-auth>=2.62",
     "requests>=2.34",
     "google-genai>=2.30.1",
-    "docling>=2.145.0",
     "neo4j>=5.28",
     "certifi",  # CA bundle for Aura TLS (see src/kc/modules/graph/aura.py)
     "markdown-it-py>=3",
     "python-docx>=1.1",
     "fpdf2>=2.8",
+    "langgraph==1.2.25",
+    "langgraph-checkpoint-postgres==3.2.1",
+    "langchain-core==1.8.5",
+    "langchain-google-genai==4.5.3",
+    "langchain-openai==1.8.5",
 ]
 
 [dependency-groups]
 # Worker image only: `uv sync --group worker`.
 worker = [
     "docling>=2.137",
-    "torch>=2.14",
+    "torch>=2.14,<2.15",  # torchvision 0.29.x is built against torch 2.14
+    "torchvision",  # direct dep so it comes from the same CPU index as torch (ABI match)
 ]
 dev = [
     "pytest>=9.2",
     "pytest-asyncio",
-    "httpx>=0.28",
     "ruff>=0.17",
     "pyright",
 ]
@@ -46,6 +47,7 @@ package = false  # app is run from the repo root (`src.kc...`, `main:app`), not 
 # Linux (the worker image) gets CPU-only torch; Windows dev keeps the default wheel.
 [tool.uv.sources]
 torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+torchvision = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

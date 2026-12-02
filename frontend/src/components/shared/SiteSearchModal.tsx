@@ -39,7 +39,6 @@ import {
   InputGroupInput,
 } from '@/components/ui/input-group'
 import { FAQ_ITEMS } from '@/data/faqData'
-import { trackEvent } from '@/lib/utm'
 import { cn } from '@/lib/utils'
 import {
   getAppTheme,
@@ -149,7 +148,7 @@ export function SiteSearchModal(): React.ReactElement {
       {
         id: 'page-home',
         group: 'Pages',
-        title: 'Home — Knowledge Cartographer',
+        title: 'Home — CosmoGraph',
         subtitle: 'Overview, workflow pipeline, Rustin intelligence, and walkthrough',
         keywords: 'landing home overview',
         icon: <LayersIcon className="size-4 text-primary" aria-hidden="true" />,
@@ -186,7 +185,7 @@ export function SiteSearchModal(): React.ReactElement {
         id: 'page-signup',
         group: 'Pages',
         title: 'Create account',
-        subtitle: 'Sign up for Knowledge Cartographer',
+        subtitle: 'Sign up for CosmoGraph',
         keywords: 'signup register create account',
         icon: <ArrowRightIcon className="size-4 text-primary" aria-hidden="true" />,
         onSelect: () => {
@@ -201,8 +200,8 @@ export function SiteSearchModal(): React.ReactElement {
         id: 'sec-pipeline',
         group: 'Sections',
         title: 'How it works (Pipeline)',
-        subtitle: 'Upload sources, hybrid RAG indexing, and citation verification',
-        keywords: 'pipeline workflow docling pdf docx',
+        subtitle: 'Upload sources, semantic search indexing, and citation verification',
+        keywords: 'pipeline workflow documents pdf docx',
         icon: <LayersIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
         onSelect: () => navigateToSection('#pipeline'),
       },
@@ -323,7 +322,6 @@ export function SiteSearchModal(): React.ReactElement {
     filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : 0
 
   const handleSelect = (entry: SearchEntry): void => {
-    trackEvent('site_search_select', { id: entry.id, group: entry.group })
     entry.onSelect()
   }
 
@@ -369,7 +367,7 @@ export function SiteSearchModal(): React.ReactElement {
       >
         <DialogHeader className="gap-1">
           <DialogTitle className="text-base font-semibold">
-            Search Knowledge Cartographer
+            Search CosmoGraph
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
             Jump to pages, landing sections, FAQ answers, workspaces, or quick actions.
@@ -394,7 +392,7 @@ export function SiteSearchModal(): React.ReactElement {
             className="h-10"
           />
           <InputGroupAddon align="inline-end" className="pr-3">
-            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-medium text-foreground/75">
               Esc
             </kbd>
           </InputGroupAddon>
@@ -420,7 +418,7 @@ export function SiteSearchModal(): React.ReactElement {
           ) : (
             grouped.map(([groupName, items]) => (
               <div key={groupName} className="flex flex-col gap-1.5">
-                <span className="px-2 font-mono text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                <span className="px-2 text-xs font-semibold uppercase tracking-wider text-foreground/75">
                   {groupName}
                 </span>
                 <div className="flex flex-col gap-1">
@@ -457,7 +455,7 @@ export function SiteSearchModal(): React.ReactElement {
                         {item.badge && (
                           <Badge
                             variant="secondary"
-                            className="shrink-0 font-mono text-[10px] uppercase"
+                            className="shrink-0 text-xs font-medium capitalize"
                           >
                             {item.badge}
                           </Badge>

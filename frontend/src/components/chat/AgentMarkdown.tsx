@@ -67,34 +67,34 @@ function renderTokenizedChildren(children: React.ReactNode, animate: boolean): R
 function buildComponents(animate: boolean): Components {
   return {
     h1: ({ node: _node, className, children, ...props }) => (
-      <h2 className={cn('agent-md-section mt-5 text-[15px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
+      <h2 className={cn('agent-md-section mt-5 text-[17px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </h2>
     ),
     h2: ({ node: _node, className, children, ...props }) => (
-      <h2 className={cn('agent-md-section mt-5 text-[15px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
+      <h2 className={cn('agent-md-section mt-5 text-[17px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </h2>
     ),
     h3: ({ node: _node, className, children, ...props }) => (
-      <h3 className={cn('mt-4 text-sm font-semibold text-foreground first:mt-0', className)} {...props}>
+      <h3 className={cn('mt-4 text-[15.5px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </h3>
     ),
     h4: ({ node: _node, className, children, ...props }) => (
-      <h4 className={cn('mt-3 text-sm font-medium text-foreground first:mt-0', className)} {...props}>
+      <h4 className={cn('mt-3.5 text-[15px] font-semibold text-foreground first:mt-0', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </h4>
     ),
     p: ({ node: _node, className, children, ...props }) => (
-      <p className={cn('max-w-[72ch] leading-[1.65] text-pretty', className)} {...props}>
+      <p className={cn('max-w-[74ch] leading-[1.65] text-foreground text-pretty', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </p>
     ),
     ul: ({ node: _node, className, ...props }) => (
       <ul
         className={cn(
-          'flex max-w-[72ch] list-disc flex-col gap-1 pl-5 marker:text-muted-foreground [&_ul]:mt-1 [&.contains-task-list]:list-none [&.contains-task-list]:pl-1',
+          'flex max-w-[74ch] list-disc flex-col gap-1.5 pl-5 text-foreground marker:text-foreground/75 [&_ul]:mt-1 [&.contains-task-list]:list-none [&.contains-task-list]:pl-1',
           className,
         )}
         {...props}
@@ -102,12 +102,12 @@ function buildComponents(animate: boolean): Components {
     ),
     ol: ({ node: _node, className, ...props }) => (
       <ol
-        className={cn('flex max-w-[72ch] list-decimal flex-col gap-1 pl-5 marker:text-muted-foreground marker:tabular-nums [&_ol]:mt-1', className)}
+        className={cn('flex max-w-[74ch] list-decimal flex-col gap-1.5 pl-5 text-foreground marker:text-foreground/75 marker:tabular-nums [&_ol]:mt-1', className)}
         {...props}
       />
     ),
     li: ({ node: _node, className, children, ...props }) => (
-      <li className={cn('pl-0.5 leading-[1.65] [&>input]:mr-2 [&>input]:align-middle [&>input]:accent-primary', className)} {...props}>
+      <li className={cn('pl-0.5 leading-[1.65] text-foreground [&>input]:mr-2 [&>input]:align-middle [&>input]:accent-primary', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </li>
     ),
@@ -127,7 +127,7 @@ function buildComponents(animate: boolean): Components {
     ),
     blockquote: ({ node: _node, className, ...props }) => (
       <blockquote
-        className={cn('max-w-[72ch] border-l border-primary/60 pl-3 italic text-muted-foreground [&>p]:leading-relaxed', className)}
+        className={cn('max-w-[74ch] border-l-2 border-primary/70 pl-3.5 italic text-foreground/85 [&>p]:leading-relaxed [&>p]:text-foreground/85', className)}
         {...props}
       />
     ),
@@ -139,21 +139,21 @@ function buildComponents(animate: boolean): Components {
         tabIndex={0}
         className="max-w-full overflow-x-auto rounded-md border border-border focus-visible:outline-2 focus-visible:outline-ring"
       >
-        <table className={cn('w-full border-collapse text-[13px] tabular-nums', className)} {...props} />
+        <table className={cn('w-full border-collapse text-[13.5px] text-foreground tabular-nums', className)} {...props} />
       </div>
     ),
     thead: ({ node: _node, className, ...props }) => <thead className={cn('bg-muted/60', className)} {...props} />,
     th: ({ node: _node, className, style, children, ...props }) => (
       <th
         style={style}
-        className={cn('border-b border-border px-3 py-1.5 text-left text-xs font-semibold whitespace-nowrap text-foreground', className)}
+        className={cn('border-b border-border px-3 py-2 text-left text-[12.5px] font-semibold whitespace-nowrap text-foreground', className)}
         {...props}
       >
         {renderTokenizedChildren(children, animate)}
       </th>
     ),
     td: ({ node: _node, className, style, children, ...props }) => (
-      <td style={style} className={cn('border-b border-border/60 px-3 py-1.5 align-top [tr:last-child_&]:border-b-0', className)} {...props}>
+      <td style={style} className={cn('border-b border-border/60 px-3 py-2 align-top text-foreground [tr:last-child_&]:border-b-0', className)} {...props}>
         {renderTokenizedChildren(children, animate)}
       </td>
     ),
@@ -259,7 +259,7 @@ export function AgentMarkdown({
   return (
     <div
       className={cn(
-        'agent-md flex min-w-0 flex-col gap-3 text-sm text-foreground',
+        'agent-md flex min-w-0 flex-col gap-3 text-[15px] leading-[1.65] text-foreground',
         isStreaming && 'kc-md-streaming',
         className,
       )}

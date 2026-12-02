@@ -3,6 +3,7 @@ checkpointed multi-step execution, and non-duplicating resume (D020, D021, T097)
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import asyncio
 import json
 import logging
 import re
@@ -14,7 +15,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import call_with_retries, scrub_secrets
+from src.kc.core.openrouter import OpenRouterClient
 from src.kc.modules.chat.byok import get_turn_llm_client, resolve_model_name
 from src.kc.modules.chat.citations import humanize_answer_references, validate_and_build_citations
 from src.kc.modules.chat.conversations import compute_source_scope, record_message_sources, create_conversation
@@ -23,7 +26,21 @@ from src.kc.modules.chat.prompts import (
     RESEARCH_REPORT_SYSTEM_PROMPT,
     RESEARCH_STEP_SYSTEM_PROMPT,
 )
+from src.kc.modules.ingestion.parsers.parse import (
+    JobCancelledError,
+    complete as complete_job,
+    fail as fail_job,
+    is_cancel_requested,
+    mark_cancelled as mark_job_cancelled,
+    set_job_stage,
+)
 from src.kc.modules.search import graph_rag
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    consume_global_resource,
+    usd_to_micros,
+)
 from src.kc.modules.usage.service import check_and_consume_quota
 from src.kc.modules.websearch.service import route_and_execute_web_search
 
@@ -127,18 +144,21 @@ async def _generate_sub_questions(
         prompt_text = f"{sources_context}\n\n{prompt_text}"
     try:
         async def _call() -> Any:
-            return await llm_client.aio.interactions.create(
-                model=model,
-                system_instruction=RESEARCH_PLAN_SYSTEM_PROMPT,
-                input=[{"type": "text", "text": prompt_text}],
-                response_format={
+            call_kwargs: dict[str, Any] = {
+                "model": model,
+                "system_instruction": RESEARCH_PLAN_SYSTEM_PROMPT,
+                "input": [{"type": "text", "text": prompt_text}],
+                "response_format": {
                     "type": "text",
                     "mime_type": "application/json",
                     "schema": ResearchPlanOutput.model_json_schema(),
                 },
-                store=False,
-                stream=False,
-            )
+                "store": False,
+                "stream": False,
+            }
+            if isinstance(llm_client, OpenRouterClient):
+                call_kwargs["generation_config"] = {"reasoning_effort": "none"}
+            return await llm_client.aio.interactions.create(**call_kwargs)
 
         interaction = await call_with_retries(_call)
         raw = getattr(interaction, "output_text", "") or ""
@@ -147,6 +167,8 @@ async def _generate_sub_questions(
             cleaned = [s.strip() for s in parsed.sub_questions if s and s.strip()][:max_steps]
             if cleaned:
                 return cleaned
+    except AppShutdownError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.debug("Using deterministic fallback research plan: %s", scrub_secrets(str(exc)))
 
@@ -176,6 +198,7 @@ async def create_research_run(
     clean_question = question.strip()
     if not clean_question:
         raise ValueError("Research question must not be empty")
+    assert_not_shutdown_sync()
 
     active_runner = runner_id or str(uuid.uuid4())
     now_utc = datetime.now(timezone.utc)
@@ -254,6 +277,17 @@ async def create_research_run(
         if did in docs_meta
     ]
     sources_context = "Active Project Sources:\n" + "\n".join(source_lines) if source_lines else ""
+    if mode == "managed":
+        await check_and_consume_quota(
+            session,
+            user_uuid=str(user_uuid),
+            project_uuid=str(project_uuid),
+            kind="llm_call",
+            amount=1,
+        )
+        # Release `usage` row locks before awaiting the planning LLM call.
+        if hasattr(session, "commit"):
+            await session.commit()
     sub_qs = await _generate_sub_questions(
         clean_question,
         llm_client=llm_client,
@@ -343,6 +377,46 @@ async def get_research_run(
     if row is None:
         raise LookupError("Research run not found")
     return _serialize_run(row)
+
+
+async def list_research_runs(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+    convo_uuid: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """List recent Deep Research runs for `user_uuid` in `project_uuid` (optionally filtered by conversation)."""
+    if convo_uuid:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT * FROM research_runs
+                    WHERE project_uuid = :p AND user_uuid = :u AND convo_uuid = :c
+                    ORDER BY created_at DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"p": str(project_uuid), "u": str(user_uuid), "c": str(convo_uuid), "lim": max(1, min(limit, 50))},
+            )
+        ).mappings().all()
+    else:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT * FROM research_runs
+                    WHERE project_uuid = :p AND user_uuid = :u
+                    ORDER BY created_at DESC
+                    LIMIT :lim
+                    """
+                ),
+                {"p": str(project_uuid), "u": str(user_uuid), "lim": max(1, min(limit, 50))},
+            )
+        ).mappings().all()
+    return [_serialize_run(r) for r in rows]
 
 
 async def heartbeat_research_run(
@@ -479,28 +553,47 @@ async def _synthesize_step_summary(
     chunks: list[dict[str, Any]],
     graph: dict[str, Any],
     web_results: list[dict[str, Any]],
+    docs_meta: dict[str, dict[str, Any]] | None = None,
 ) -> str:
-    ctx = graph_rag.format_context_within_budget(chunks[:4], graph, max_chars=8000)
+    doc_names = {
+        str(did): str(m["filename"])
+        for did, m in (docs_meta or {}).items()
+        if isinstance(m, dict) and m.get("filename")
+    }
+    ctx = graph_rag.format_context_within_budget(chunks[:6], graph, max_chars=10000, doc_names=doc_names)
     web_text = "\n".join(f"- {w.get('title')}: {w.get('snippet')} ({w.get('url')})" for w in web_results[:4])
     prompt = (
         f"Sub-question: {sub_question}\n\n"
         f"{ctx}\n\nWeb Snippets:\n{web_text or '(none)'}\n\n"
-        "Write a concise 2-4 sentence grounded note citing exact chunk_ids/node_uuids/URLs."
+        "Write a clear 3-5 sentence grounded note citing exact document filenames with page/paragraph numbers "
+        "(e.g., (final.pdf, p. 30, ¶ 59)) and any verified web URLs. Never output raw UUIDs, doc hashes, or chunk_ids."
     )
+    shown_chunks = {str(c["chunk_id"]): c for c in chunks if c.get("chunk_id")}
+    shown_nodes = {str(n["node_uuid"]): n for n in (graph.get("nodes") or []) if n.get("node_uuid")}
     try:
         async def _call() -> Any:
-            return await llm_client.aio.interactions.create(
-                model=model,
-                system_instruction=RESEARCH_STEP_SYSTEM_PROMPT,
-                input=[{"type": "text", "text": prompt}],
-                store=False,
-                stream=False,
-            )
+            call_kwargs: dict[str, Any] = {
+                "model": model,
+                "system_instruction": RESEARCH_STEP_SYSTEM_PROMPT,
+                "input": [{"type": "text", "text": prompt}],
+                "store": False,
+                "stream": False,
+            }
+            if isinstance(llm_client, OpenRouterClient):
+                call_kwargs["generation_config"] = {"reasoning_effort": "none"}
+            return await llm_client.aio.interactions.create(**call_kwargs)
 
         res = await call_with_retries(_call)
         txt = (getattr(res, "output_text", "") or "").strip()
         if txt:
-            return txt
+            return humanize_answer_references(
+                txt,
+                shown_chunks=shown_chunks,
+                shown_nodes=shown_nodes,
+                docs_meta=docs_meta,
+            )
+    except AppShutdownError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.debug("Step summary fallback for %r: %s", sub_question, scrub_secrets(str(exc)))
 
@@ -526,29 +619,60 @@ async def _synthesize_final_report(
     shown_urls: dict[str, dict[str, Any]] = plan.get("shown_urls") or {}
 
     findings_text = "\n\n".join(
-        f"### Step {int(f['step_index']) + 1}: {f['sub_question']}\n{f['summary']}"
+        f"### Step {int(f['step_index']) + 1}: {f['sub_question']}\n"
+        f"{humanize_answer_references(str(f.get('summary') or ''), shown_chunks=shown_chunks, shown_nodes=shown_nodes, docs_meta=docs_meta)}"
         for f in findings
     )
-    prompt = f"Main Research Question: {question}\n\nStep Findings:\n{findings_text}"
 
-    try:
+    gen_cfg: dict[str, Any] = (
+        {
+            "max_output_tokens": min(int(settings.chat_max_output_tokens), 8192),
+            "reasoning_effort": "none",
+        }
+        if isinstance(llm_client, OpenRouterClient)
+        else {"max_output_tokens": settings.chat_max_output_tokens}
+    )
+
+    async def _run_synth(body_findings: str, cfg: dict[str, Any]) -> str:
+        prompt = f"Main Research Question: {question}\n\nStep Findings:\n{body_findings}"
+
         async def _call() -> Any:
             return await llm_client.aio.interactions.create(
                 model=model,
                 system_instruction=RESEARCH_REPORT_SYSTEM_PROMPT,
                 input=[{"type": "text", "text": prompt}],
-                generation_config={"max_output_tokens": settings.chat_max_output_tokens},
+                generation_config=cfg,
                 store=False,
                 stream=False,
             )
 
         res = await call_with_retries(_call, max_attempts=2)
-        report_text = (getattr(res, "output_text", "") or "").strip()
-    except Exception:  # noqa: BLE001
+        return (getattr(res, "output_text", "") or "").strip()
+
+    report_text = ""
+    try:
+        report_text = await _run_synth(findings_text, gen_cfg)
+    except AppShutdownError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Primary deep research report synthesis failed (%s): %s", model, scrub_secrets(str(exc)))
         report_text = ""
 
     if not report_text:
-        report_text = f"# Research Report: {question}\n\n" + findings_text
+        retry_cfg = dict(gen_cfg)
+        retry_cfg["max_output_tokens"] = min(int(retry_cfg.get("max_output_tokens") or 4096), 4096)
+        try:
+            report_text = await _run_synth(findings_text[:14000], retry_cfg)
+        except AppShutdownError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Retry deep research report synthesis failed (%s): %s", model, scrub_secrets(str(exc)))
+            report_text = ""
+
+    if not report_text:
+        first_line = next((ln.strip().lstrip("#").strip() for ln in question.splitlines() if ln.strip()), "Research Report")
+        short_title = (first_line[:97] + "...") if len(first_line) > 100 else first_line
+        report_text = f"# {short_title}\n\n{findings_text}"
 
     report_text = humanize_answer_references(
         report_text,
@@ -586,8 +710,10 @@ async def step_research_run(
     serp_api_key: str | None = None,
     base_url: str | None = None,
     search_limits_override: dict[str, int] | None = None,
+    ignore_heartbeat: bool = False,
 ) -> dict[str, Any]:
     """Execute the next pending sub-question checkpoint of a Deep Research run (D021, T097)."""
+    assert_not_shutdown_sync()
     row = (
         await session.execute(
             text(
@@ -624,11 +750,11 @@ async def step_research_run(
         return _serialize_run(expired)
 
     current_lease = _as_utc(row.get("lease_until"))
-    if row["runner_id"] and row["runner_id"] != runner_id and current_lease and current_lease > now_utc:
+    if not ignore_heartbeat and row["runner_id"] and row["runner_id"] != runner_id and current_lease and current_lease > now_utc:
         raise ResearchLeaseConflictError("Another active tab holds the lease on this research run.")
 
     last_hb = _as_utc(row.get("last_heartbeat_at"))
-    if last_hb and (now_utc - last_hb).total_seconds() > settings.research_heartbeat_timeout_seconds:
+    if not ignore_heartbeat and last_hb and (now_utc - last_hb).total_seconds() > settings.research_heartbeat_timeout_seconds:
         paused = (
             await session.execute(
                 text(
@@ -677,6 +803,9 @@ async def step_research_run(
                 kind="llm_call",
                 amount=1,
             )
+            # Release `usage` row locks before retrieval / web search / step synthesis LLM calls.
+            if hasattr(session, "commit"):
+                await session.commit()
 
         sub_q = str(pending_item["sub_question"])
         ctx = await graph_rag.retrieve_context(
@@ -730,6 +859,8 @@ async def step_research_run(
                     u = str(item.get("url") or "")
                     if u:
                         plan["shown_urls"][u] = {**item, "source": used_source}
+            except AppShutdownError:
+                raise
             except Exception as web_exc:  # noqa: BLE001
                 search_error = scrub_secrets(str(web_exc))
                 logger.warning("Deep research web search failed at step: %s", search_error)
@@ -741,6 +872,7 @@ async def step_research_run(
             chunks=chunks,
             graph=graph,
             web_results=web_results,
+            docs_meta=docs_meta,
         )
         pending_item["status"] = "completed"
         plan["findings"].append(
@@ -761,6 +893,17 @@ async def step_research_run(
     new_status = "running"
     if all_done:
         new_status = "completed"
+        if mode == "managed":
+            await consume_global_resource(
+                session,
+                kind="llm_call",
+                amount=1,
+                cap=settings.global_daily_llm_calls,
+                cost_micros=usd_to_micros(settings.llm_min_cost_per_call_usd),
+            )
+            # Release `usage` row locks before awaiting final report synthesis LLM call.
+            if hasattr(session, "commit"):
+                await session.commit()
         final_report = await _synthesize_final_report(
             llm_client=llm_client,
             model=resolved_model,
@@ -860,3 +1003,182 @@ async def step_research_run(
         )
     ).mappings().one()
     return _serialize_run(updated)
+
+
+# ---------------------------------------------------------------------------
+# Durable Server-Side Deep Research Execution (Queue Worker + Detached Runner)
+# ---------------------------------------------------------------------------
+
+
+class _ResearchTaskRegistry:
+    """Tracks in-process detached research runs (used for ephemeral BYOK/SerpApi keys or local fallback)
+    so page refreshes never stop them while manual Pause/Stop cancels them immediately."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def start(self, run_uuid: str, coro) -> asyncio.Task[None]:
+        key = str(run_uuid)
+        existing = self._tasks.get(key)
+        if existing is not None and not existing.done():
+            return existing
+        task = asyncio.create_task(coro)
+        self._tasks[key] = task
+
+        def _cleanup(_t: asyncio.Task[None]) -> None:
+            if self._tasks.get(key) is _t:
+                self._tasks.pop(key, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    def cancel(self, run_uuid: str) -> bool:
+        task = self._tasks.get(str(run_uuid))
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def shutdown(self) -> None:
+        active = [t for t in self._tasks.values() if not t.done()]
+        for t in active:
+            t.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+
+
+research_task_registry = _ResearchTaskRegistry()
+
+
+async def run_research_run_to_completion(
+    *,
+    run_uuid: str,
+    user_uuid: str,
+    runner_id: str = "worker-research",
+    byok_api_key: str | None = None,
+    serp_api_key: str | None = None,
+    base_url: str | None = None,
+    search_limits_override: dict[str, int] | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Execute all remaining Deep Research checkpoints server-side until completed, failed,
+    or explicitly paused/cancelled by the user. Commits after every single checkpoint."""
+    max_iters = max(2, settings.research_max_steps_per_run + 2)
+    last_state: dict[str, Any] | None = None
+    for idx in range(max_iters):
+        if job_id and await is_cancel_requested(job_id):
+            async with SessionLocal() as sess:
+                await pause_research_run(sess, run_uuid=str(run_uuid), user_uuid=str(user_uuid))
+                await sess.commit()
+            raise JobCancelledError("Deep research paused/cancelled by user.")
+
+        async with SessionLocal() as sess:
+            current = await get_research_run(sess, run_uuid=str(run_uuid), user_uuid=str(user_uuid))
+            last_state = current
+            if current["status"] in ("completed", "failed", "cancelled", "paused"):
+                return current
+
+            total_steps = len((current.get("plan") or {}).get("sub_questions") or []) or settings.research_max_steps_per_run
+            if job_id:
+                await set_job_stage(job_id, f"step_{min(current['steps_used'] + 1, total_steps)}_of_{total_steps}")
+
+            try:
+                updated = await step_research_run(
+                    sess,
+                    run_uuid=str(run_uuid),
+                    user_uuid=str(user_uuid),
+                    runner_id=runner_id,
+                    byok_api_key=byok_api_key,
+                    serp_api_key=serp_api_key,
+                    base_url=base_url,
+                    search_limits_override=search_limits_override,
+                    ignore_heartbeat=True,
+                )
+                await sess.commit()
+                last_state = updated
+                if updated["status"] in ("completed", "failed", "cancelled", "paused"):
+                    return updated
+            except asyncio.CancelledError:
+                await sess.rollback()
+                async with SessionLocal() as cancel_sess:
+                    try:
+                        await pause_research_run(cancel_sess, run_uuid=str(run_uuid), user_uuid=str(user_uuid))
+                        await cancel_sess.commit()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            except AppShutdownError:
+                await sess.rollback()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                await sess.rollback()
+                logger.warning("Deep research step %s failed for run %s: %s", idx + 1, run_uuid, scrub_secrets(str(exc)))
+                async with SessionLocal() as err_sess:
+                    try:
+                        await pause_research_run(err_sess, run_uuid=str(run_uuid), user_uuid=str(user_uuid))
+                        await err_sess.commit()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+    return last_state
+
+
+async def run_research_job(job: dict[str, Any]) -> None:
+    """Postgres worker handler (`HANDLERS['research']`) for durable managed Deep Research runs."""
+    payload = job.get("payload") or {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    run_uuid = str(payload.get("run_uuid") or "")
+    user_uuid = str(payload.get("user_uuid") or job.get("user_uuid") or "")
+    if not run_uuid or not user_uuid:
+        raise ValueError("Research job missing run_uuid or user_uuid")
+    await run_research_run_to_completion(
+        run_uuid=run_uuid,
+        user_uuid=user_uuid,
+        runner_id=f"worker:{job.get('job_id')}",
+        base_url=payload.get("base_url"),
+        search_limits_override=payload.get("search_limits"),
+        job_id=str(job.get("job_id")) if job.get("job_id") else None,
+    )
+
+
+def launch_detached_research_run(
+    *,
+    run_uuid: str,
+    user_uuid: str,
+    job_id: str | None = None,
+    byok_api_key: str | None = None,
+    serp_api_key: str | None = None,
+    base_url: str | None = None,
+    search_limits_override: dict[str, int] | None = None,
+) -> asyncio.Task[None]:
+    """Launch an in-process detached runner (for ephemeral BYOK/SerpApi keys or local dev without worker)."""
+
+    async def _runner() -> None:
+        try:
+            await run_research_run_to_completion(
+                run_uuid=run_uuid,
+                user_uuid=user_uuid,
+                runner_id=f"detached:{run_uuid}",
+                byok_api_key=byok_api_key,
+                serp_api_key=serp_api_key,
+                base_url=base_url,
+                search_limits_override=search_limits_override,
+                job_id=job_id,
+            )
+            if job_id:
+                await complete_job(job_id)
+        except (asyncio.CancelledError, JobCancelledError):
+            if job_id:
+                try:
+                    await mark_job_cancelled(job_id, "Paused by user")
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            if job_id:
+                try:
+                    await fail_job(job_id, scrub_secrets(str(exc)))
+                except Exception:  # noqa: BLE001
+                    pass
+
+    return research_task_registry.start(run_uuid, _runner())

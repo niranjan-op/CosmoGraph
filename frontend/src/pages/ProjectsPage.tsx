@@ -22,7 +22,6 @@ import {
   ScrollProgressIndicator,
 } from '../components/patterns/GraphPatterns'
 import { CopyButton } from '../components/shared/CopyButton'
-import { useSiteSearch } from '../components/shared/SiteSearchModal'
 import { Avatar, AvatarFallback } from '../components/ui/avatar'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -81,7 +80,6 @@ import {
   focusFirstInvalidField,
   validateRequired,
 } from '../lib/formValidation'
-import { attachUtmToPayload, trackEvent } from '../lib/utm'
 import {
   createWorkspaceProject,
   loadWorkspaceState,
@@ -103,7 +101,6 @@ export function ProjectsPage(): React.ReactElement {
     signOutWorkspace,
   } = useAuth()
   const navigate = useNavigate()
-  const { setOpen: setSiteSearchOpen } = useSiteSearch()
 
   const [store, setStore] = useState(() => loadWorkspaceState())
   const [searchQuery, setSearchQuery] = useState('')
@@ -255,13 +252,6 @@ export function ProjectsPage(): React.ReactElement {
       }
       setStore(nextState)
       saveWorkspaceState(nextState)
-      trackEvent(
-        'project_created',
-        attachUtmToPayload({
-          project_uuid: createdProject.project_uuid,
-          invite_count: stagedInvites.length,
-        }),
-      )
       setCreateDialogOpen(false)
       resetCreateForm()
       setCreateSuccessMsg(`Workspace "${createdProject.name}" created.`)
@@ -302,62 +292,49 @@ export function ProjectsPage(): React.ReactElement {
   return (
     <div
       data-workspace-theme={store.theme}
-      className="relative min-h-screen bg-background text-foreground"
+      className="relative min-h-dvh bg-background text-foreground"
     >
       <PatternDotGrid id="dashboard-dot-grid" className="opacity-[0.04] pointer-events-none" />
 
       {/* Top Navigation Header */}
-      <header className="sticky top-0 z-30 border-b border-border/80 bg-sidebar/95 backdrop-blur-md">
+      <header className="pt-safe sticky top-0 z-30 border-b border-border bg-sidebar/95 backdrop-blur-md">
         <ScrollProgressIndicator />
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:px-8">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <Link
               to="/"
-              className="flex items-center gap-2.5 text-sm font-semibold tracking-tight text-foreground transition-opacity hover:opacity-90"
+              aria-label="CosmoGraph Home"
+              className="flex shrink-0 items-center gap-2 text-[15px] font-semibold tracking-tight text-foreground transition-opacity hover:opacity-90 sm:gap-2.5"
             >
               <BrandGlyph size={24} />
-              <span>Knowledge Cartographer</span>
+              <span className="hidden sm:inline">CosmoGraph</span>
             </Link>
-            <Separator orientation="vertical" className="h-5 bg-border/60" />
-            <span className="rounded-md border border-border/60 bg-card px-2 py-0.5 font-mono text-xs text-muted-foreground">
+            <Separator orientation="vertical" className="hidden h-5 bg-border sm:block" />
+            <span className="truncate rounded-md border border-border bg-card px-2.5 py-0.5 text-[13px] font-medium text-foreground/85">
               Workspaces
             </span>
           </div>
 
-          <div className="flex items-center gap-2.5">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setSiteSearchOpen(true)}
-              aria-label="Search site (Ctrl+K)"
-              className="hidden h-8 gap-1.5 border-border bg-card/70 px-2.5 text-xs text-muted-foreground hover:bg-secondary hover:text-foreground sm:inline-flex"
-            >
-              <SearchIcon data-icon="inline-start" aria-hidden="true" />
-              <span>Search</span>
-              <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px]">
-                ⌘K
-              </kbd>
-            </Button>
+          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={() => void handleSyncProjects()}
               disabled={syncing}
-              title="Sync projects with PostgreSQL backend"
-              className="h-8 gap-1.5 border-border bg-card/70 px-2.5 text-xs font-medium hover:bg-secondary hover:text-foreground"
+              title="Sync workspaces with cloud backend"
+              className="h-9 gap-2 border-border bg-card px-3 text-[13px] font-medium text-foreground hover:bg-secondary hover:text-foreground"
             >
               <RefreshCwIcon
                 data-icon="inline-start"
-                className={cn('size-3.5', syncing && 'animate-spin')}
+                className={cn('size-3.5 text-foreground/80', syncing && 'animate-spin')}
               />
               <span className="hidden sm:inline">
-                {backendOnline ? 'DB Connected' : 'Local Preview'}
+                {backendOnline ? 'Synced' : 'Local Preview'}
               </span>
               <span
                 className={cn(
-                  'size-1.5 rounded-full',
+                  'size-2 rounded-full',
                   backendOnline ? 'bg-emerald-400' : 'bg-amber-400',
                 )}
               />
@@ -378,18 +355,18 @@ export function ProjectsPage(): React.ReactElement {
                   ? 'Switch to light theme'
                   : 'Switch to dark theme'
               }
-              className="rounded-lg text-muted-foreground hover:bg-card hover:text-foreground"
+              className="rounded-lg text-foreground/80 hover:bg-card hover:text-foreground"
             >
               {store.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
             </Button>
 
-            <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-card px-2.5 py-1">
+            <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5">
               <Avatar className="size-6">
-                <AvatarFallback className="bg-secondary text-xs font-normal text-foreground">
+                <AvatarFallback className="bg-secondary text-xs font-semibold text-foreground">
                   {userInitials}
                 </AvatarFallback>
               </Avatar>
-              <span className="hidden max-w-40 truncate text-xs font-normal text-muted-foreground sm:inline">
+              <span className="hidden max-w-44 truncate text-[13px] font-medium text-foreground/85 sm:inline">
                 {user?.email || 'dev_user_1@kc.local'}
               </span>
             </div>
@@ -405,12 +382,12 @@ export function ProjectsPage(): React.ReactElement {
                 }}
                 aria-label="Sign out"
                 title="Sign out"
-                className="text-muted-foreground hover:bg-card hover:text-foreground"
+                className="text-foreground/80 hover:bg-card hover:text-foreground"
               >
                 <LogOutIcon />
               </Button>
             ) : (
-              <Button asChild variant="outline" size="sm" className="h-8 border-border bg-card">
+              <Button asChild variant="outline" size="sm" className="h-9 border-border bg-card text-[13px] font-medium text-foreground">
                 <Link to="/login">Sign in</Link>
               </Button>
             )}
@@ -425,12 +402,12 @@ export function ProjectsPage(): React.ReactElement {
         className="relative z-10 mx-auto flex max-w-7xl flex-col gap-7 px-4 py-8 outline-none sm:px-6 lg:px-8"
       >
         {/* Page Heading + New Project Trigger */}
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-          <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col justify-between gap-4 border-b border-border/80 pb-6 sm:flex-row sm:items-end">
+          <div className="flex flex-col gap-2">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
               Project Workspaces
             </h1>
-            <p className="max-w-2xl text-sm leading-relaxed text-secondary-foreground/90 sm:text-base">
+            <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
               Select a workspace to query uploaded documents, filter active sources per conversation, and inspect the decision graph.
             </p>
           </div>
@@ -443,7 +420,7 @@ export function ProjectsPage(): React.ReactElement {
             }}
           >
             <DialogTrigger asChild>
-              <Button size="default" className="h-10 gap-2 rounded-lg bg-primary px-4 font-semibold text-primary-foreground shadow-xs hover:bg-primary/90">
+              <Button size="default" className="h-10 w-full gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-xs hover:bg-primary/90 sm:w-auto">
                 <PlusIcon data-icon="inline-start" className="size-4" />
                 New Project Workspace
               </Button>
@@ -451,7 +428,7 @@ export function ProjectsPage(): React.ReactElement {
 
             <DialogContent
               data-workspace-theme={store.theme}
-              className="max-h-[90vh] overflow-y-auto border-border bg-popover shadow-elevated sm:max-w-xl"
+              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-popover p-6 shadow-elevated sm:max-w-xl"
             >
               <form
                 ref={createFormRef}
@@ -459,12 +436,12 @@ export function ProjectsPage(): React.ReactElement {
                 onSubmit={(e) => void handleCreateWorkspace(e)}
                 className="flex flex-col gap-5"
               >
-                <DialogHeader>
+                <DialogHeader className="gap-1.5">
                   <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
                     Create Project Workspace
                   </DialogTitle>
-                  <DialogDescription className="text-sm text-muted-foreground">
-                    Create your project workspace and configure collaborator access
+                  <DialogDescription className="text-sm leading-relaxed text-foreground/80">
+                    Create your project workspace and configure collaborator access.
                   </DialogDescription>
                 </DialogHeader>
 
@@ -489,7 +466,7 @@ export function ProjectsPage(): React.ReactElement {
                         setCreateTouched((prev) => ({ ...prev, name: true }))
                       }
                       onChange={(e) => setProjectName(e.target.value)}
-                      className="border-border bg-card text-foreground focus-visible:border-primary"
+                      className="h-10 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
                     />
                     {projectNameError && (
                       <FieldError id={projectNameErrId}>
@@ -522,9 +499,9 @@ export function ProjectsPage(): React.ReactElement {
                         }))
                       }
                       onChange={(e) => setProjectDescription(e.target.value)}
-                      className="border-border bg-card text-foreground focus-visible:border-primary"
+                      className="border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
                     />
-                    <FieldDescription className="text-xs text-muted-foreground">
+                    <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
                       Shown on the workspace card so collaborators understand the project focus.
                     </FieldDescription>
                     {projectDescError && (
@@ -542,7 +519,7 @@ export function ProjectsPage(): React.ReactElement {
                       >
                         Add Collaborators
                       </FieldLabel>
-                      <span className="font-mono text-xs text-muted-foreground">
+                      <span className="text-[13px] font-medium text-foreground/80 tabular-nums">
                         {1 + stagedInvites.length} / {maxMembers} members
                       </span>
                     </div>
@@ -565,28 +542,28 @@ export function ProjectsPage(): React.ReactElement {
                             handleAddCollaborator()
                           }
                         }}
-                        className="flex-1 border-border bg-card text-foreground focus-visible:border-primary"
+                        className="h-10 flex-1 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
                       />
                       <Select
                         value={inviteRole}
                         onValueChange={(val) => setInviteRole(val as InviteRole)}
                       >
-                        <SelectTrigger className="w-full sm:w-32 border-border bg-card text-xs font-normal" aria-label="Collaborator role">
+                        <SelectTrigger className="h-10 w-full border-border bg-card text-[13px] font-medium text-foreground sm:w-32" aria-label="Collaborator role">
                           <SelectValue placeholder="Role" />
                         </SelectTrigger>
                         <SelectContent data-workspace-theme={store.theme}>
                           <SelectGroup>
-                            <SelectItem value="edit" className="text-xs font-normal">Can Edit</SelectItem>
-                            <SelectItem value="view" className="text-xs font-normal">Can View</SelectItem>
+                            <SelectItem value="edit" className="text-[13px] font-medium">Can Edit</SelectItem>
+                            <SelectItem value="view" className="text-[13px] font-medium">Can View</SelectItem>
                           </SelectGroup>
                         </SelectContent>
                       </Select>
                       <Button
                         type="button"
                         variant="secondary"
-                        size="sm"
+                        size="default"
                         onClick={handleAddCollaborator}
-                        className="border border-border/60 bg-secondary text-secondary-foreground hover:bg-secondary/80"
+                        className="h-10 border border-border bg-secondary px-3.5 text-[13px] font-medium text-foreground hover:bg-secondary/80"
                       >
                         <UserPlusIcon data-icon="inline-start" />
                         Add
@@ -594,28 +571,28 @@ export function ProjectsPage(): React.ReactElement {
                     </div>
 
                     {inviteError && (
-                      <FieldError id={inviteErrId} className="text-xs">
+                      <FieldError id={inviteErrId} className="text-[13px]">
                         {inviteError}
                       </FieldError>
                     )}
 
-                    <FieldDescription className="text-xs text-muted-foreground">
+                    <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
                       Invite up to 3 collaborators by email with Edit or View access.
                     </FieldDescription>
 
                     {stagedInvites.length > 0 && (
-                      <div className="mt-2 flex flex-col gap-1.5 rounded-lg border border-border bg-card/60 p-2.5">
+                      <div className="mt-2 flex flex-col gap-2 rounded-lg border border-border bg-card p-3">
                         {stagedInvites.map((inv) => (
                           <div
                             key={inv.email}
-                            className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-card px-2.5 py-1.5 text-xs font-normal"
+                            className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/50 px-3 py-2 text-[13px]"
                           >
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="truncate font-mono text-xs text-foreground">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <span className="truncate font-medium text-foreground">
                                 {inv.email}
                               </span>
-                              <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-medium uppercase">
-                                {inv.role}
+                              <Badge variant="secondary" className="border border-border/80 px-2 py-0.5 text-xs font-medium capitalize text-foreground">
+                                {inv.role === 'edit' ? 'Editor' : 'Viewer'}
                               </Badge>
                             </div>
                             <Button
@@ -624,7 +601,7 @@ export function ProjectsPage(): React.ReactElement {
                               size="icon-xs"
                               onClick={() => handleRemoveCollaborator(inv.email)}
                               aria-label={`Remove ${inv.email}`}
-                              className="text-muted-foreground hover:text-destructive"
+                              className="text-foreground/75 hover:text-destructive"
                             >
                               <Trash2Icon className="size-3.5" />
                             </Button>
@@ -635,36 +612,36 @@ export function ProjectsPage(): React.ReactElement {
                   </Field>
 
                   {/* Workspace Terms & Conditions */}
-                  <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-card/50 p-3.5 text-xs text-muted-foreground">
-                    <span className="text-xs font-medium text-foreground">
+                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-[13px] text-foreground/80">
+                    <span className="text-sm font-semibold text-foreground">
                       Workspace Quotas &amp; Safeguards
                     </span>
-                    <ul className="flex flex-col gap-1 list-disc pl-4 text-xs leading-relaxed text-secondary-foreground/80">
+                    <ul className="flex list-disc flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground/80">
                       <li>Up to 4 members per workspace (1 owner + 3 collaborators)</li>
                       <li>Up to 50 documents (5 MB max per file)</li>
-                      <li>25 daily file uploads with hybrid vector + BM25 indexing</li>
+                      <li>25 daily file uploads with semantic search and knowledge graph indexing</li>
                     </ul>
                   </div>
                   {createError && (
                     <div
                       role="alert"
-                      className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                      className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-[13px] font-medium text-destructive"
                     >
                       {createError}
                     </div>
                   )}
                 </FieldGroup>
 
-                <DialogFooter className="gap-2 pt-2">
+                <DialogFooter className="flex-col-reverse gap-2 pt-2 sm:flex-row">
                   <Button
                     type="button"
                     variant="outline"
                     onClick={() => setCreateDialogOpen(false)}
-                    className="border-border bg-card hover:bg-secondary"
+                    className="h-10 border-border bg-card px-4 text-sm font-medium text-foreground hover:bg-secondary"
                   >
                     Cancel
                   </Button>
-                  <Button type="submit" disabled={creating} className="bg-primary font-semibold text-primary-foreground hover:bg-primary/90">
+                  <Button type="submit" disabled={creating} className="h-10 bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
                     {creating && <Spinner data-icon="inline-start" />}
                     <span>
                       {creating ? 'Creating Workspace...' : 'Create & Open Workspace'}
@@ -679,7 +656,7 @@ export function ProjectsPage(): React.ReactElement {
         {createSuccessMsg && (
           <div
             role="status"
-            className="flex items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-foreground"
+            className="flex items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm font-medium text-foreground"
           >
             <CheckCircle2Icon className="size-4 shrink-0 text-emerald-400" aria-hidden="true" />
             <span>{createSuccessMsg}</span>
@@ -689,7 +666,7 @@ export function ProjectsPage(): React.ReactElement {
         {syncError && (
           <div
             role="alert"
-            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-xs text-destructive"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm font-medium text-destructive"
           >
             <span>{syncError}</span>
             <Button
@@ -697,7 +674,7 @@ export function ProjectsPage(): React.ReactElement {
               variant="outline"
               size="sm"
               onClick={() => void handleSyncProjects()}
-              className="h-7 border-destructive/40 bg-transparent px-2.5 text-xs text-destructive hover:bg-destructive/15"
+              className="h-8 border-destructive/40 bg-transparent px-3 text-[13px] font-medium text-destructive hover:bg-destructive/15"
             >
               Retry sync
             </Button>
@@ -706,23 +683,23 @@ export function ProjectsPage(): React.ReactElement {
 
         {/* Search & Role Filter Bar */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <InputGroup className="w-full sm:max-w-md rounded-lg border border-border bg-card shadow-xs focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/25">
+          <InputGroup className="h-10 w-full rounded-lg border border-border bg-card shadow-xs focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/25 sm:max-w-md">
             <InputGroupAddon align="inline-start" className="pl-3">
-              <SearchIcon className="size-4 text-muted-foreground" />
+              <SearchIcon className="size-4 text-foreground/70" />
             </InputGroupAddon>
             <InputGroupInput
               placeholder="Search workspaces by title or description..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               aria-label="Search workspaces"
-              className="border-0 bg-transparent text-sm placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:border-0"
+              className="h-10 border-0 bg-transparent text-sm text-foreground placeholder:text-foreground/55 focus-visible:border-0 focus-visible:ring-0"
             />
             {searchQuery && (
               <InputGroupAddon align="inline-end" className="pr-2">
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted"
+                  className="rounded px-2 py-0.5 text-xs font-medium text-foreground/80 hover:bg-muted hover:text-foreground"
                   aria-label="Clear search"
                 >
                   Clear
@@ -731,7 +708,7 @@ export function ProjectsPage(): React.ReactElement {
             )}
           </InputGroup>
 
-          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border/80 bg-card/80 p-1">
+          <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card p-1">
             {(['all', 'owner', 'edit', 'view'] as const).map((role) => {
               const count =
                 role === 'all'
@@ -753,19 +730,19 @@ export function ProjectsPage(): React.ReactElement {
                   type="button"
                   onClick={() => setRoleFilter(role)}
                   className={cn(
-                    'flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all',
+                    'flex items-center gap-2 rounded-md px-3 py-1.5 text-[13px] font-medium transition-all',
                     isActive
-                      ? 'border border-border/80 bg-secondary text-foreground shadow-xs'
-                      : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                      ? 'border border-border bg-secondary text-foreground shadow-xs'
+                      : 'border border-transparent text-foreground/75 hover:bg-muted/60 hover:text-foreground',
                   )}
                 >
                   <span>{label}</span>
                   <span
                     className={cn(
-                      'rounded-full px-1.5 py-0.2 font-mono text-[10px]',
+                      'rounded-full px-2 py-0.5 text-xs font-medium tabular-nums',
                       isActive
-                        ? 'bg-muted text-foreground'
-                        : 'bg-muted/40 text-muted-foreground',
+                        ? 'bg-primary/15 text-primary'
+                        : 'bg-muted text-foreground/80',
                     )}
                   >
                     {count}
@@ -801,20 +778,20 @@ export function ProjectsPage(): React.ReactElement {
             ))}
           </div>
         ) : filteredProjects.length === 0 ? (
-          <Empty className="my-8 rounded-xl border border-dashed border-border bg-card/40 py-16 shadow-xs">
+          <Empty className="my-8 rounded-xl border border-dashed border-border bg-card/80 py-16 shadow-xs">
             <EmptyHeader>
-              <EmptyMedia variant="icon" className="size-10 rounded-xl bg-secondary text-primary">
+              <EmptyMedia variant="icon" className="size-11 rounded-xl border border-border bg-secondary text-primary">
                 <FolderKanbanIcon className="size-5" />
               </EmptyMedia>
-              <EmptyTitle className="text-base font-semibold text-foreground">No matching workspaces</EmptyTitle>
-              <EmptyDescription className="text-sm leading-relaxed text-secondary-foreground/80">
+              <EmptyTitle className="text-lg font-semibold text-foreground">No matching workspaces</EmptyTitle>
+              <EmptyDescription className="max-w-md text-[14px] leading-relaxed text-foreground/80">
                 {searchQuery
                   ? `No workspaces found matching "${searchQuery}". Clear your search or change the filter.`
                   : 'Create a new project workspace to upload documents, invite collaborators, and start querying with source-scoped citations.'}
               </EmptyDescription>
             </EmptyHeader>
-            <EmptyContent className="mt-2">
-              <Button onClick={() => setCreateDialogOpen(true)} className="bg-primary font-semibold text-primary-foreground hover:bg-primary/90">
+            <EmptyContent className="mt-3">
+              <Button onClick={() => setCreateDialogOpen(true)} className="h-10 bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
                 <PlusIcon data-icon="inline-start" />
                 New Project Workspace
               </Button>
@@ -838,21 +815,21 @@ export function ProjectsPage(): React.ReactElement {
               return (
                 <Card
                   key={project.project_uuid}
-                  className="group relative flex flex-col justify-between rounded-xl border border-border bg-card p-0 shadow-card transition-all duration-200 hover:border-primary/50 hover:bg-[color-mix(in_oklab,var(--card),#38BDF8_2%)] hover:shadow-elevated"
+                  className="group relative flex flex-col justify-between rounded-xl border border-border bg-card p-0 shadow-card transition-all duration-200 hover:border-primary/60 hover:bg-[color-mix(in_oklab,var(--card),var(--primary)_4%)] hover:shadow-elevated"
                 >
                   <CardHeader className="flex flex-col gap-3 p-5">
                     <div className="flex items-center justify-between gap-2">
                       {project.role === 'owner' ? (
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-primary/40 bg-primary/15 px-2.5 py-0.5 text-xs font-semibold text-primary">
                           <span className="size-1.5 rounded-full bg-primary" />
                           Owner
                         </span>
                       ) : (
-                        <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary-foreground capitalize">
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary px-2.5 py-0.5 text-xs font-medium text-foreground/90">
                           {project.role === 'edit' ? 'Editor' : 'Viewer'}
                         </span>
                       )}
-                      <span className="font-mono text-xs text-muted-foreground">
+                      <span className="text-[13px] font-medium text-foreground/75 tabular-nums">
                         {new Date(project.created_at).toLocaleDateString(undefined, {
                           month: 'short',
                           day: 'numeric',
@@ -862,47 +839,47 @@ export function ProjectsPage(): React.ReactElement {
                     </div>
 
                     <div className="flex flex-col gap-1.5">
-                      <CardTitle className="text-base font-semibold leading-snug tracking-tight text-foreground group-hover:text-primary transition-colors">
+                      <CardTitle className="text-base font-semibold leading-snug tracking-tight text-foreground transition-colors group-hover:text-primary">
                         <Link
                           to={`/projects/${project.project_uuid}`}
-                          className="after:absolute after:inset-0 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                          className="rounded-xl after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                         >
                           {project.name}
                         </Link>
                       </CardTitle>
 
-                      <CardDescription className="line-clamp-2 min-h-[2.25rem] text-xs leading-relaxed text-secondary-foreground/80">
+                      <CardDescription className="line-clamp-2 min-h-[2.625rem] text-[14px] leading-relaxed text-foreground/80">
                         {project.description || 'No description provided.'}
                       </CardDescription>
                     </div>
                   </CardHeader>
 
                   <CardContent className="px-5 pb-4 pt-0">
-                    <div className="rounded-lg border border-border/60 bg-muted/50 p-2.5">
-                      <div className="grid grid-cols-3 gap-2 text-xs">
+                    <div className="rounded-lg border border-border/80 bg-muted/70 px-3 py-2.5">
+                      <div className="grid grid-cols-3 gap-2 text-[13px]">
                         <div className="flex items-center gap-1.5" title="Uploaded documents">
                           <FileTextIcon className="size-3.5 shrink-0 text-sky-400" />
-                          <span className="truncate font-medium text-foreground">
+                          <span className="truncate font-semibold text-foreground tabular-nums">
                             {docCount}{' '}
-                            <span className="font-normal text-muted-foreground">
+                            <span className="font-normal text-foreground/75">
                               {docCount === 1 ? 'doc' : 'docs'}
                             </span>
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5" title="Conversations in project">
                           <MessageSquareIcon className="size-3.5 shrink-0 text-indigo-400" />
-                          <span className="truncate font-medium text-foreground">
+                          <span className="truncate font-semibold text-foreground tabular-nums">
                             {convoCount}{' '}
-                            <span className="font-normal text-muted-foreground">
+                            <span className="font-normal text-foreground/75">
                               {convoCount === 1 ? 'chat' : 'chats'}
                             </span>
                           </span>
                         </div>
                         <div className="flex items-center gap-1.5" title="Team members">
                           <UsersIcon className="size-3.5 shrink-0 text-emerald-400" />
-                          <span className="truncate font-medium text-foreground">
+                          <span className="truncate font-semibold text-foreground tabular-nums">
                             {memberCount}{' '}
-                            <span className="font-normal text-muted-foreground">
+                            <span className="font-normal text-foreground/75">
                               {memberCount === 1 ? 'member' : 'members'}
                             </span>
                           </span>
@@ -911,9 +888,9 @@ export function ProjectsPage(): React.ReactElement {
                     </div>
                   </CardContent>
 
-                  <CardFooter className="flex items-center justify-between border-t border-border/70 bg-transparent px-5 py-3 text-xs">
+                  <CardFooter className="flex items-center justify-between border-t border-border/80 bg-transparent px-5 py-3.5 text-[13px]">
                     <div className="relative z-10 flex items-center gap-1.5">
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                      <span className="text-[13px] font-medium text-foreground/75">
                         Shared workspace
                       </span>
                       <CopyButton
@@ -925,7 +902,7 @@ export function ProjectsPage(): React.ReactElement {
                         ariaLabel={`Copy link to ${project.name}`}
                       />
                     </div>
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-primary transition-transform group-hover:translate-x-0.5">
+                    <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-primary transition-transform group-hover:translate-x-0.5">
                       Open Workspace
                       <ArrowUpRightIcon className="size-3.5" />
                     </span>

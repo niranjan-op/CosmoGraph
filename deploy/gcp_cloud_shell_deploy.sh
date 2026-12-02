@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Knowledge Cartographer — Interactive Google Cloud Shell Deploy Script
-# Provisions: APIs, Service Accounts, GCS Bucket + HMAC keys, Cloud SQL PG17,
+# CosmoGraph — Interactive Google Cloud Shell Deploy Script
+# Provisions: APIs, Service Accounts, GCS Bucket (keyless, via service accounts), Cloud SQL PG17,
 # Secret Manager, Artifact Registry + Cloud Build image, Alembic Migrations Job,
 # Cloud Run Worker Job + Cloud Scheduler, and Cloud Run API Service.
 
@@ -59,8 +59,6 @@ gcloud config set project "$GCP_PROJECT_ID" >/dev/null
 read -r -p "GCP Region [us-central1]: " REGION
 REGION="${REGION:-us-central1}"
 
-read -r -p "Firebase Project ID [${GCP_PROJECT_ID}]: " FIREBASE_PROJECT_ID
-FIREBASE_PROJECT_ID="${FIREBASE_PROJECT_ID:-$GCP_PROJECT_ID}"
 DEFAULT_FIREBASE_PROJECT="cosmograph-e4420"
 read -r -p "Firebase Project ID [${DEFAULT_FIREBASE_PROJECT}]: " FIREBASE_PROJECT_ID
 FIREBASE_PROJECT_ID="${FIREBASE_PROJECT_ID:-$DEFAULT_FIREBASE_PROJECT}"
@@ -160,7 +158,7 @@ SCHED_SA="kc-scheduler@${GCP_PROJECT_ID}.iam.gserviceaccount.com"
 
 for sa_name in kc-api kc-worker kc-scheduler; do
   if ! gcloud iam service-accounts describe "${sa_name}@${GCP_PROJECT_ID}.iam.gserviceaccount.com" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
-    gcloud iam service-accounts create "$sa_name" --display-name="Knowledge Cartographer $sa_name" --project="$GCP_PROJECT_ID"
+    gcloud iam service-accounts create "$sa_name" --display-name="CosmoGraph $sa_name" --project="$GCP_PROJECT_ID"
   fi
 done
 
@@ -183,7 +181,7 @@ if gcloud iam service-accounts describe "$COMPUTE_SA" --project="$GCP_PROJECT_ID
   grant_sa_role "serviceAccount:${COMPUTE_SA}" "roles/logging.logWriter"
 fi
 
-banner "Stage 4 / 10 — GCS Bucket & HMAC Keys"
+banner "Stage 4 / 10 — GCS Bucket"
 if ! gcloud storage buckets describe "gs://${GCS_BUCKET}" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
   gcloud storage buckets create "gs://${GCS_BUCKET}" --location="$REGION" --uniform-bucket-level-access --project="$GCP_PROJECT_ID"
 fi
@@ -192,16 +190,6 @@ gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
 gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
   --member="serviceAccount:${WORKER_SA}" --role="roles/storage.objectAdmin" --quiet >/dev/null
 
-if gcloud secrets describe "kc-s3-access-key" --project="$GCP_PROJECT_ID" >/dev/null 2>&1 && \
-   gcloud secrets describe "kc-s3-secret-key" --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
-  echo "  [hmac] Reusing existing kc-s3-access-key / kc-s3-secret-key in Secret Manager."
-else
-  HMAC_JSON="$(gcloud storage hmac create "$API_SA" --project="$GCP_PROJECT_ID" --format=json)"
-  S3_ACCESS_KEY="$(python3 -c "import json,sys; print(json.load(sys.stdin)['metadata']['accessId'])" <<<"$HMAC_JSON")"
-  S3_SECRET_KEY="$(python3 -c "import json,sys; print(json.load(sys.stdin)['secret'])" <<<"$HMAC_JSON")"
-  upsert_secret "kc-s3-access-key" "$S3_ACCESS_KEY"
-  upsert_secret "kc-s3-secret-key" "$S3_SECRET_KEY"
-fi
 
 banner "Stage 5 / 10 — Cloud SQL Postgres 17"
 SQL_INSTANCE="kc-pg"
@@ -248,7 +236,7 @@ else
 fi
 
 banner "Stage 6 / 10 — Secret Manager"
-SECRETS_ARG="DATABASE_URL=kc-database-url:latest,S3_ACCESS_KEY=kc-s3-access-key:latest,S3_SECRET_KEY=kc-s3-secret-key:latest"
+SECRETS_ARG="DATABASE_URL=kc-database-url:latest"
 
 if [[ -n "$GEMINI_API_KEY" ]]; then
   upsert_secret "kc-gemini-api-key" "$GEMINI_API_KEY"
@@ -269,7 +257,7 @@ if ! gcloud artifacts repositories describe "$AR_REPO" --location="$REGION" --pr
   gcloud artifacts repositories create "$AR_REPO" \
     --repository-format=docker \
     --location="$REGION" \
-    --description="Knowledge Cartographer container images" \
+    --description="CosmoGraph container images" \
     --project="$GCP_PROJECT_ID"
 fi
 
@@ -301,7 +289,9 @@ gcloud run jobs deploy kc-migrate \
 gcloud run jobs execute kc-migrate --region="$REGION" --project="$GCP_PROJECT_ID" --wait
 
 banner "Stage 9 / 10 — Deploy Worker Job & Cloud Scheduler"
-COMMON_ENV="FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}@S3_ENDPOINT=https://storage.googleapis.com@S3_BUCKET=${GCS_BUCKET}@KEYWORD_ENGINE=${KEYWORD_ENGINE}@GRAPH_READ_BACKEND=${GRAPH_READ_BACKEND}@RUN_LOCAL_WORKERS=false"
+# Budget note: Cloud SQL tier (db-custom-1-3840) + idle Cloud Run/Scheduler baseline burns ~$2.50/day fixed;
+# GLOBAL_DAILY_BUDGET_USD=6.00 reserves GLOBAL_DAILY_FIXED_INFRA_USD=2.50 and caps variable spend at $3.50/day.
+COMMON_ENV="FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}@S3_ENDPOINT=https://storage.googleapis.com@S3_BUCKET=${GCS_BUCKET}@KEYWORD_ENGINE=${KEYWORD_ENGINE}@GRAPH_READ_BACKEND=${GRAPH_READ_BACKEND}@RUN_LOCAL_WORKERS=false@ENFORCE_GLOBAL_DAILY_LIMITS=true@GLOBAL_DAILY_BUDGET_USD=6.00@GLOBAL_DAILY_FIXED_INFRA_USD=2.50"
 if [[ "$LLM_MODE" == "vertex" ]]; then
   COMMON_ENV="${COMMON_ENV}@GOOGLE_GENAI_USE_VERTEXAI=true@GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID}@GOOGLE_CLOUD_LOCATION=global"
 fi
@@ -366,8 +356,8 @@ gcloud run deploy kc-api \
 
 API_URL="$(gcloud run services describe kc-api --region="$REGION" --project="$GCP_PROJECT_ID" --format='value(status.url)')"
 
-echo "  Testing ${API_URL}/healthz ..."
-curl -fsS "${API_URL}/healthz"
+echo "  Testing ${API_URL}/system/status ..."
+curl -fsS "${API_URL}/system/status"
 echo ""
 
 banner "Deployment Complete"
@@ -377,7 +367,6 @@ echo "Next steps:"
 echo "  1. Deploy frontend/ to Vercel with:"
 echo "       VITE_API_BASE_URL=${API_URL}"
 echo "       VITE_FIREBASE_API_KEY=<your-firebase-web-api-key>"
-echo "       VITE_FIREBASE_AUTH_DOMAIN=<your-firebase-auth-domain>"
 echo "       VITE_FIREBASE_AUTH_DOMAIN=${FIREBASE_PROJECT_ID}.firebaseapp.com"
 echo "       VITE_FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID}"
 echo "  2. Update CORS_ORIGINS on kc-api with your Vercel URL:"

@@ -1,12 +1,23 @@
 """Atomic daily usage & quota service, usage event refunds, and SerpApi search limits (D018, D019, D020, T051, T061, T096)."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.modules.ingestion.parsers.types import MAX_FILE_SIZE
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    get_circuit_breaker_status,
+    next_utc_midnight_info,
+    trip_circuit_breaker,
+    usd_to_micros,
+    variable_budget_micros,
+)
 
 SERP_MAX_PER_HOUR = 50
 SERP_MAX_PER_MONTH = 250
@@ -17,7 +28,19 @@ DEFAULT_SEARCH_LIMITS: dict[str, int] = {
     "serp_per_month": SERP_MAX_PER_MONTH,
 }
 
-VALID_USAGE_KINDS = {"llm_call", "doc_upload", "embed_query", "web_search", "serp_search"}
+VALID_USAGE_KINDS = {
+    "llm_call",
+    "doc_upload",
+    "embed_query",
+    "web_search",
+    "serp_search",
+    "upload_bytes",
+    "worker_run",
+    "worker_seconds",
+    "api_request",
+    "doc_export",
+    "spend_micros",
+}
 
 
 class QuotaExceededError(Exception):
@@ -197,6 +220,8 @@ async def _resolve_default_limits(
     elif kind == "doc_upload":
         if resolved_user is None:
             resolved_user = settings.user_daily_uploads
+        if resolved_global is None:
+            resolved_global = settings.global_daily_uploads
         if project_uuid is not None and resolved_project is None:
             db_proj_cap = (
                 await session.execute(
@@ -281,6 +306,16 @@ async def _increment_scope_atomic(
     return int(new_used)
 
 
+def _unit_cost_micros_for_kind(norm_kind: str, amount: int) -> int:
+    if norm_kind == "llm_call":
+        return usd_to_micros(float(settings.llm_min_cost_per_call_usd)) * amount
+    if norm_kind == "doc_upload":
+        return usd_to_micros(float(settings.cost_per_upload_usd)) * amount
+    if norm_kind == "web_search":
+        return usd_to_micros(float(settings.cost_per_web_search_usd)) * amount
+    return 0
+
+
 async def check_and_consume_quota(
     session: AsyncSession,
     *,
@@ -300,6 +335,7 @@ async def check_and_consume_quota(
     if amount <= 0:
         raise ValueError("amount must be >= 1")
     norm_kind = _normalize_kind(kind)
+    assert_not_shutdown_sync()
 
     cap_user, cap_proj, cap_global = await _resolve_default_limits(
         session,
@@ -310,7 +346,11 @@ async def check_and_consume_quota(
         global_limit=global_limit,
     )
 
-    async with session.begin_nested():
+    trip_on_global_failure = global_limit is None and settings.enforce_global_daily_limits
+    cost_micros = _unit_cost_micros_for_kind(norm_kind, amount) if (cap_global is not None and trip_on_global_failure) else 0
+
+    savepoint = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
+    async with savepoint:
         if cap_user is not None:
             await _increment_scope_atomic(
                 session,
@@ -330,14 +370,34 @@ async def check_and_consume_quota(
                 cap=cap_proj,
             )
         if cap_global is not None:
-            await _increment_scope_atomic(
-                session,
-                scope_type="global",
-                scope_id="global",
-                kind=norm_kind,
-                amount=amount,
-                cap=cap_global,
-            )
+            try:
+                await _increment_scope_atomic(
+                    session,
+                    scope_type="global",
+                    scope_id="global",
+                    kind=norm_kind,
+                    amount=amount,
+                    cap=cap_global,
+                )
+            except QuotaExceededError as exc:
+                if trip_on_global_failure:
+                    await trip_circuit_breaker(f"GLOBAL_{norm_kind.upper()}_LIMIT_EXCEEDED", str(exc))
+                raise
+
+        if cost_micros > 0:
+            try:
+                await _increment_scope_atomic(
+                    session,
+                    scope_type="global",
+                    scope_id="global",
+                    kind="spend_micros",
+                    amount=cost_micros,
+                    cap=variable_budget_micros(),
+                )
+            except QuotaExceededError as exc:
+                detail = f"Global daily budget of ${float(settings.global_daily_budget_usd):.2f} reached."
+                await trip_circuit_breaker("DAILY_BUDGET_EXCEEDED", detail)
+                raise AppShutdownError(reason_code="DAILY_BUDGET_EXCEEDED", reason_detail=detail) from exc
 
         event_uuid = (
             await session.execute(
@@ -459,7 +519,8 @@ async def check_serp_window_limits(
 
 
 async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[str, Any]:
-    """Return today's per-user usage breakdown and active SerpApi limits."""
+    """Return today's and cumulative per-user usage breakdown and active limits across all tracked resources."""
+    uid = str(user_uuid)
     rows = (
         await session.execute(
             text(
@@ -471,27 +532,333 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
                   AND day = (now() AT TIME ZONE 'UTC')::date
                 """
             ),
-            {"u": str(user_uuid)},
+            {"u": uid},
         )
     ).mappings().all()
     used_map = {str(r["kind"]): int(r["used"]) for r in rows}
-    limits = await get_search_limits(session, str(user_uuid))
+    limits = await get_search_limits(session, uid)
+    global_status = await get_circuit_breaker_status(session=session)
+    resets_at, _ = next_utc_midnight_info()
+
+    serp_win = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    coalesce(sum(amount) FILTER (WHERE created_at >= now() - interval '1 hour'), 0) AS used_hour,
+                    coalesce(sum(amount) FILTER (WHERE date_trunc('month', created_at AT TIME ZONE 'UTC') = date_trunc('month', now() AT TIME ZONE 'UTC')), 0) AS used_month
+                FROM usage_events
+                WHERE user_uuid = :u
+                  AND kind = 'serp_search'
+                  AND refunded_at IS NULL
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    ev_totals = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    coalesce(sum(amount) FILTER (WHERE kind = 'llm_call'), 0) AS llm_calls,
+                    coalesce(sum(amount) FILTER (WHERE kind = 'doc_upload'), 0) AS doc_uploads,
+                    coalesce(sum(amount) FILTER (WHERE kind = 'web_search'), 0) AS web_searches,
+                    coalesce(sum(amount) FILTER (WHERE kind = 'serp_search'), 0) AS serp_searches
+                FROM usage_events
+                WHERE user_uuid = :u
+                  AND refunded_at IS NULL
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    msg_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    coalesce(sum(coalesce(m.input_tokens, 0)) FILTER (WHERE (m.created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date), 0) AS today_input_tokens,
+                    coalesce(sum(coalesce(m.output_tokens, 0)) FILTER (WHERE (m.created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date), 0) AS today_output_tokens,
+                    coalesce(sum(coalesce(m.input_tokens, 0)), 0) AS total_input_tokens,
+                    coalesce(sum(coalesce(m.output_tokens, 0)), 0) AS total_output_tokens,
+                    count(*) FILTER (WHERE m.type = 'human' AND (m.created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) AS today_messages_sent,
+                    count(*) AS total_messages
+                FROM messages m
+                JOIN conversations c ON c.convo_uuid = m.convo_uuid
+                WHERE c.deleted_at IS NULL
+                  AND (m.user_uuid = :u OR (m.type = 'ai' AND c.created_by = :u))
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    research_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    count(*) AS total_runs,
+                    count(*) FILTER (WHERE (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) AS today_runs,
+                    count(*) FILTER (WHERE status IN ('planned', 'running')) AS active_runs
+                FROM research_runs
+                WHERE user_uuid = :u
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    doc_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    count(*) AS total_docs,
+                    coalesce(sum(coalesce(size_bytes, 0)), 0) AS total_bytes,
+                    coalesce(sum(coalesce(size_bytes, 0)) FILTER (WHERE (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date), 0) AS today_bytes
+                FROM documents
+                WHERE uploaded_by = :u
+                  AND deleted_at IS NULL
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    workspace_stats = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    (SELECT count(*) FROM artifacts WHERE created_by = :u AND deleted_at IS NULL) AS total_artifacts,
+                    (SELECT count(*) FROM artifacts WHERE created_by = :u AND deleted_at IS NULL AND (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) AS today_artifacts,
+                    (SELECT count(*) FROM conversations WHERE created_by = :u AND deleted_at IS NULL) AS total_conversations,
+                    (SELECT count(*) FROM conversations WHERE created_by = :u AND deleted_at IS NULL AND (created_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date) AS today_conversations
+                """
+            ),
+            {"u": uid},
+        )
+    ).mappings().first() or {}
+
+    llm_used_today = used_map.get("llm_call", 0)
+    doc_upload_today = used_map.get("doc_upload", 0)
+    web_search_today = used_map.get("web_search", 0)
+    serp_search_today = used_map.get("serp_search", 0)
+
+    serp_used_hour = int(serp_win.get("used_hour") or 0)
+    serp_used_month = max(int(serp_win.get("used_month") or 0), serp_search_today)
+
+    today_in_tokens = int(msg_stats.get("today_input_tokens") or 0)
+    today_out_tokens = int(msg_stats.get("today_output_tokens") or 0)
+    today_total_tokens = today_in_tokens + today_out_tokens
+    total_in_tokens = int(msg_stats.get("total_input_tokens") or 0)
+    total_out_tokens = int(msg_stats.get("total_output_tokens") or 0)
+    total_tokens = total_in_tokens + total_out_tokens
+    today_messages_sent = int(msg_stats.get("today_messages_sent") or 0)
+    total_messages = int(msg_stats.get("total_messages") or 0)
+
+    total_research_runs = int(research_stats.get("total_runs") or 0)
+    today_research_runs = int(research_stats.get("today_runs") or 0)
+    active_research_runs = int(research_stats.get("active_runs") or 0)
+
+    total_docs = int(doc_stats.get("total_docs") or 0)
+    total_storage_bytes = int(doc_stats.get("total_bytes") or 0)
+    today_storage_bytes = int(doc_stats.get("today_bytes") or 0)
+
+    total_artifacts = int(workspace_stats.get("total_artifacts") or 0)
+    today_artifacts = int(workspace_stats.get("today_artifacts") or 0)
+    total_conversations = int(workspace_stats.get("total_conversations") or 0)
+    today_conversations = int(workspace_stats.get("today_conversations") or 0)
+
+    total_llm_calls = max(int(ev_totals.get("llm_calls") or 0), llm_used_today)
+    total_doc_uploads = max(int(ev_totals.get("doc_uploads") or 0), doc_upload_today, total_docs)
+    total_web_searches = max(int(ev_totals.get("web_searches") or 0), web_search_today)
+    total_serp_searches = max(int(ev_totals.get("serp_searches") or 0), serp_used_month, serp_search_today)
+
+    resources: list[dict[str, Any]] = [
+        {
+            "key": "llm_call",
+            "label": "AI Model Calls",
+            "category": "ai",
+            "used": llm_used_today,
+            "limit": settings.user_daily_llm_calls,
+            "window": "daily",
+            "unit": "calls",
+            "total_used": total_llm_calls,
+        },
+        {
+            "key": "llm_tokens",
+            "label": "AI Tokens Processed",
+            "category": "ai",
+            "used": today_total_tokens,
+            "limit": None,
+            "window": "daily",
+            "unit": "tokens",
+            "input_used": today_in_tokens,
+            "output_used": today_out_tokens,
+            "total_used": total_tokens,
+            "total_input_used": total_in_tokens,
+            "total_output_used": total_out_tokens,
+        },
+        {
+            "key": "doc_upload",
+            "label": "Document Uploads",
+            "category": "storage",
+            "used": doc_upload_today,
+            "limit": settings.user_daily_uploads,
+            "window": "daily",
+            "unit": "files",
+            "total_used": total_doc_uploads,
+        },
+        {
+            "key": "storage_bytes",
+            "label": "Document Storage",
+            "category": "storage",
+            "used": total_storage_bytes,
+            "limit": None,
+            "window": "total",
+            "unit": "bytes",
+            "today_used": today_storage_bytes,
+            "max_file_bytes": MAX_FILE_SIZE,
+        },
+        {
+            "key": "web_search",
+            "label": "Managed Web Searches",
+            "category": "search",
+            "used": web_search_today,
+            "limit": settings.user_daily_web_searches,
+            "window": "daily",
+            "unit": "searches",
+            "total_used": total_web_searches,
+        },
+        {
+            "key": "serp_search_day",
+            "label": "Web Search API (Daily)",
+            "category": "search",
+            "used": serp_search_today,
+            "limit": limits["serp_per_day"],
+            "window": "daily",
+            "unit": "searches",
+            "total_used": total_serp_searches,
+        },
+        {
+            "key": "serp_search_hour",
+            "label": "Web Search API (Hourly)",
+            "category": "search",
+            "used": serp_used_hour,
+            "limit": limits["serp_per_hour"],
+            "window": "hourly",
+            "unit": "searches",
+        },
+        {
+            "key": "serp_search_month",
+            "label": "Web Search API (Monthly)",
+            "category": "search",
+            "used": serp_used_month,
+            "limit": limits["serp_per_month"],
+            "window": "monthly",
+            "unit": "searches",
+        },
+        {
+            "key": "deep_research",
+            "label": "Deep Research Runs",
+            "category": "research",
+            "used": active_research_runs,
+            "limit": 1,
+            "window": "concurrent",
+            "unit": "active runs",
+            "today_used": today_research_runs,
+            "total_used": total_research_runs,
+            "max_steps_per_run": settings.research_max_steps_per_run,
+            "max_searches_per_run": settings.research_max_searches_per_run,
+        },
+        {
+            "key": "artifacts",
+            "label": "Generated Artifacts",
+            "category": "workspace",
+            "used": total_artifacts,
+            "limit": None,
+            "window": "total",
+            "unit": "artifacts",
+            "today_used": today_artifacts,
+        },
+        {
+            "key": "conversations",
+            "label": "Conversations",
+            "category": "workspace",
+            "used": total_conversations,
+            "limit": None,
+            "window": "total",
+            "unit": "threads",
+            "today_used": today_conversations,
+        },
+        {
+            "key": "messages",
+            "label": "Conversation Messages",
+            "category": "workspace",
+            "used": total_messages,
+            "limit": None,
+            "window": "total",
+            "unit": "messages",
+            "today_used": today_messages_sent,
+            "max_per_conversation": settings.chat_max_messages_per_conversation,
+        },
+    ]
+
     return {
         "day": "today_utc",
+        "resets_at": resets_at,
         "daily_used": {
-            "llm_call": used_map.get("llm_call", 0),
-            "doc_upload": used_map.get("doc_upload", 0),
-            "web_search": used_map.get("web_search", 0),
-            "serp_search": used_map.get("serp_search", 0),
+            "llm_call": llm_used_today,
+            "doc_upload": doc_upload_today,
+            "web_search": web_search_today,
+            "serp_search": serp_search_today,
+            "deep_research_runs": today_research_runs,
+            "llm_input_tokens": today_in_tokens,
+            "llm_output_tokens": today_out_tokens,
+            "llm_total_tokens": today_total_tokens,
+            "artifacts_created": today_artifacts,
+            "messages_sent": today_messages_sent,
+            "upload_bytes": today_storage_bytes,
         },
         "daily_limits": {
             "llm_call": settings.user_daily_llm_calls,
             "doc_upload": settings.user_daily_uploads,
             "web_search": settings.user_daily_web_searches,
             "serp_search": limits["serp_per_day"],
+            "active_research_runs": 1,
+            "max_file_size_bytes": MAX_FILE_SIZE,
+            "max_messages_per_conversation": settings.chat_max_messages_per_conversation,
+            "max_query_chars": settings.chat_max_query_chars,
+            "query_rate_per_minute": settings.query_rate_limit_per_minute,
+            "global_daily_exports": settings.global_daily_exports,
+            "global_daily_upload_mb": settings.global_daily_upload_mb,
         },
+        "totals": {
+            "llm_calls": total_llm_calls,
+            "llm_input_tokens": total_in_tokens,
+            "llm_output_tokens": total_out_tokens,
+            "llm_total_tokens": total_tokens,
+            "web_searches": total_web_searches,
+            "serp_searches": total_serp_searches,
+            "serp_used_hour": serp_used_hour,
+            "serp_used_month": serp_used_month,
+            "deep_research_runs": total_research_runs,
+            "active_research_runs": active_research_runs,
+            "documents_uploaded": total_doc_uploads,
+            "storage_bytes": total_storage_bytes,
+            "artifacts_created": total_artifacts,
+            "conversations": total_conversations,
+            "messages": total_messages,
+        },
+        "resources": resources,
         "search_limits": limits,
         "web_search_status": {
             "vertex_enabled": not bool((settings.openrouter_api_key or "").strip()),
         },
+        "global_budget": global_status.get("budget"),
     }

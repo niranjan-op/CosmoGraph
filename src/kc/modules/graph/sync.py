@@ -15,9 +15,8 @@ from src.kc.modules.graph.aura import AuraUnavailableError, get_driver
 from src.kc.modules.graph.gateway import ALLOWED_EDGE_TYPES
 
 UPSERT_NODE_CYPHER = """
-MERGE (n:Node {node_uuid: $node_uuid})
-SET n.project_uuid = $project_uuid,
-    n.type = $type,
+MERGE (n:Node {project_uuid: $project_uuid, node_uuid: $node_uuid})
+SET n.type = $type,
     n.role = $role,
     n.layer = $layer,
     n.name = $name,
@@ -34,6 +33,11 @@ DETACH DELETE n
 DELETE_EDGE_CYPHER = """
 MATCH (:Node {project_uuid: $project_uuid})-[r {edge_uuid: $edge_uuid}]->(:Node {project_uuid: $project_uuid})
 DELETE r
+"""
+
+DELETE_PROJECT_CYPHER = """
+MATCH (n:Node {project_uuid: $project_uuid})
+DETACH DELETE n
 """
 
 
@@ -146,58 +150,42 @@ async def sync_project_to_aura(project_uuid: str) -> dict[str, Any]:
     return {"applied": len(changes), "last_applied_change_id": new_last_id}
 
 
-async def replay_project_to_aura(project_uuid: str) -> dict[str, int]:
-    """Wipe a project's subgraph in AuraDB and rebuild it from Postgres `nodes` and `edges`."""
+async def sync_project_to_aura_if_pending(project_uuid: str) -> dict[str, Any]:
+    """Sync pending `graph_changes` to Aura only when new changes exist beyond `graph_sync_state`."""
     async with SessionLocal() as pg:
-        nodes = (
+        row = (
             await pg.execute(
                 text(
                     """
-                    SELECT node_uuid, project_uuid, type, role, layer, name, status, aliases
-                    FROM nodes WHERE project_uuid = :p
+                    SELECT
+                        coalesce((SELECT max(change_id) FROM graph_changes WHERE project_uuid = :p), 0) AS max_change_id,
+                        coalesce((SELECT last_applied_change_id FROM graph_sync_state WHERE project_uuid = :p), 0) AS last_id
                     """
                 ),
                 {"p": project_uuid},
             )
-        ).mappings().all()
-        edges = (
-            await pg.execute(
-                text(
-                    """
-                    SELECT edge_uuid, project_uuid, src_node, dst_node, type, kind, scope, aspects, status
-                    FROM edges WHERE project_uuid = :p
-                    """
-                ),
-                {"p": project_uuid},
-            )
-        ).mappings().all()
-        max_change = (
-            await pg.execute(
-                text("SELECT coalesce(max(change_id), 0) FROM graph_changes WHERE project_uuid = :p"),
-                {"p": project_uuid},
-            )
-        ).scalar_one()
+        ).mappings().first()
 
-    driver = get_driver()
-    async with driver.session(database=settings.neo4j_database) as neo:
-        await neo.run("MATCH (n:Node {project_uuid: $p}) DETACH DELETE n", p=str(project_uuid))
-        for n in nodes:
-            await _apply_change(neo, "upsert_node", dict(n))
-        for e in edges:
-            await _apply_change(neo, "upsert_edge", dict(e))
+    max_change_id = int(row["max_change_id"] or 0) if row else 0
+    last_id = int(row["last_id"] or 0) if row else 0
+    if max_change_id <= last_id:
+        return {"applied": 0, "last_applied_change_id": last_id}
+    return await sync_project_to_aura(project_uuid)
+
+
+async def purge_project_from_aura(project_uuid: str) -> dict[str, Any]:
+    """Remove all projected nodes/edges for `project_uuid` from AuraDB and clear `graph_sync_state`."""
+    try:
+        driver = get_driver()
+        async with driver.session(database=settings.neo4j_database) as neo:
+            await neo.run(DELETE_PROJECT_CYPHER, project_uuid=str(project_uuid))
+    except Exception as exc:
+        raise AuraUnavailableError(f"Failed to purge project from AuraDB: {exc}") from exc
 
     async with SessionLocal() as pg:
         await pg.execute(
-            text(
-                """
-                INSERT INTO graph_sync_state (project_uuid, last_applied_change_id, updated_at)
-                VALUES (:p, :last_id, now())
-                ON CONFLICT (project_uuid) DO UPDATE
-                SET last_applied_change_id = EXCLUDED.last_applied_change_id, updated_at = now()
-                """
-            ),
-            {"p": project_uuid, "last_id": int(max_change)},
+            text("DELETE FROM graph_sync_state WHERE project_uuid = :p"),
+            {"p": str(project_uuid)},
         )
         await pg.commit()
-
-    return {"nodes": len(nodes), "edges": len(edges)}
+    return {"purged": True, "project_uuid": str(project_uuid)}

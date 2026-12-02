@@ -4,10 +4,17 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.kc.core.llm import call_with_retries, client as _managed_client
-from src.kc.modules.chat.byok import resolve_model_name
+from src.kc.core.llm import call_with_retries
+from src.kc.core.models import (
+    active_managed_set,
+    build_chat_model,
+    chat_model_for_request,
+    resolve_model,
+)
 from src.kc.modules.graph.aura import AuraUnavailableError
 from src.kc.modules.graph.gateway import (
     ALLOWED_EDGE_TYPES,
@@ -17,6 +24,7 @@ from src.kc.modules.graph.gateway import (
 )
 from src.kc.modules.graph.read_tools import invalidate_allowed_nodes_cache
 from src.kc.modules.graph.sync import sync_project_to_aura
+from src.kc.modules.usage.budget import assert_not_shutdown_sync
 
 logger = logging.getLogger(__name__)
 
@@ -56,34 +64,34 @@ async def propose_from_conversation(
     project_uuid: str,
     convo_uuid: str,
     transcript_text: str,
-    llm_client: Any = None,
-    model: str | None = None,
+    model: BaseChatModel | str | None = None,
 ) -> dict[str, Any]:
     """Extract candidate nodes and edges from chat text WITHOUT writing to Postgres or Aura (T089)."""
     clean_text = transcript_text.strip()
     if not clean_text:
         raise ValueError("Conversation text must not be empty")
+    assert_not_shutdown_sync()
 
-    client_to_use = llm_client or _managed_client()
-    resolved_model = resolve_model_name(model)
+    if isinstance(model, BaseChatModel):
+        chat_model = model
+    elif isinstance(model, str) and model.strip():
+        chat_model, _ = chat_model_for_request(mode="managed", model=model, tier="medium")
+    else:
+        spec = resolve_model(tier="medium", set_name=active_managed_set())
+        chat_model = build_chat_model(spec)
 
-    async def _call() -> Any:
-        return await client_to_use.aio.interactions.create(
-            model=resolved_model,
-            system_instruction=PROPOSAL_SYSTEM_PROMPT,
-            input=[{"type": "text", "text": clean_text}],
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": ProposalExtraction.model_json_schema(),
-            },
-            store=False,
-            stream=False,
-        )
-
-    interaction = await call_with_retries(_call)
-    raw = getattr(interaction, "output_text", "") or ""
-    parsed = ProposalExtraction.model_validate_json(raw) if raw else ProposalExtraction()
+    structured = chat_model.with_structured_output(ProposalExtraction)
+    messages = [
+        SystemMessage(content=PROPOSAL_SYSTEM_PROMPT),
+        HumanMessage(content=clean_text),
+    ]
+    raw_parsed = await call_with_retries(lambda: structured.ainvoke(messages))
+    if isinstance(raw_parsed, ProposalExtraction):
+        parsed = raw_parsed
+    elif raw_parsed is None:
+        parsed = ProposalExtraction()
+    else:
+        parsed = ProposalExtraction.model_validate(raw_parsed)
     return {
         "project_uuid": str(project_uuid),
         "convo_uuid": str(convo_uuid),

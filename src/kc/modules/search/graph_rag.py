@@ -6,33 +6,16 @@ import json
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal
-from src.kc.core.llm import client as _client
-from src.kc.modules.chat.prompts import AGENT_ANSWER_SYSTEM_PROMPT, AGENT_TOOL_SYSTEM_PROMPT
-from src.kc.modules.graph import read_tools
+from src.kc.modules.graph import analytics, read_tools
 from src.kc.modules.ingestion.embedder import EMBED_DIMS, embed_query
 from src.kc.modules.search.hybrid import search_chunks
 
 MAX_CONTEXT_CHARS = 24000
 MAX_TOOL_CALLS_PER_TURN = 4
-
-SYNTHESIS_SYSTEM_PROMPT = AGENT_ANSWER_SYSTEM_PROMPT
-
-
-class GroundedAnswer(BaseModel):
-    answer: str = Field(description="Grounded answer synthesized from the retrieved chunks and knowledge graph")
-    cited_chunk_ids: list[str] = Field(
-        default_factory=list,
-        description="Exact chunk_ids from the shown context that support the answer",
-    )
-    cited_node_uuids: list[str] = Field(
-        default_factory=list,
-        description="Exact node_uuids from the shown graph context that support the answer",
-    )
 
 
 TOOL_DECLARATIONS: list[dict[str, Any]] = [
@@ -89,7 +72,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "get_path_between",
-        "description": "Find the shortest path (up to 5 hops) between two node_uuids in the project's knowledge graph.",
+        "description": "Find the shortest multi-hop path (up to 5 hops) between two node_uuids in the project knowledge graph.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -97,6 +80,68 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "end_node_uuid": {"type": "string", "description": "End node UUID"},
             },
             "required": ["start_node_uuid", "end_node_uuid"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "analyze_impact",
+        "description": "Trace multi-hop upstream/downstream blast radius (1-5 hops) from a decision, assumption, requirement, or module node_uuid.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "node_uuid": {"type": "string", "description": "Root node_uuid to analyze blast radius from"},
+                "direction": {
+                    "type": "string",
+                    "description": "Traversal direction: 'both', 'incoming' (what relies on it), or 'outgoing' (what it affects)",
+                    "default": "both",
+                },
+                "max_hops": {"type": "integer", "description": "Maximum traversal depth (1-5)", "default": 4},
+            },
+            "required": ["node_uuid"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "audit_architecture_drift",
+        "description": "Run 5 architectural drift checks across the graph: superseded dependencies, unmet requirements, unjustified decisions, blocking open questions, and dependency cycles.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "type": "function",
+        "name": "analyze_graph_structure",
+        "description": "Compute PageRank centrality and subsystem clusters to find the most load-bearing decisions, modules, and architecture communities.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "top_k": {"type": "integer", "description": "Number of top ranked hub nodes to return (1-20)", "default": 8},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "trace_multi_hop_context",
+        "description": "Run deep multi-hop reasoning (2-5 hops) from one or more seed node_uuids to uncover indirect paths, rationales, and cross-layer chains.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "seed_node_uuids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Starting node_uuids from the current graph context",
+                },
+                "max_hops": {"type": "integer", "description": "Maximum traversal depth (1-5)", "default": 3},
+                "edge_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional edge type allowlist (e.g. RELIES_ON, JUSTIFIES, SUPERSEDES, FLOWS_TO)",
+                },
+                "target_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional target node type filter (e.g. Decision, Module, Requirement, Constraint)",
+                },
+            },
+            "required": ["seed_node_uuids"],
         },
     },
     {
@@ -381,68 +426,6 @@ async def retrieve_context(
     }
 
 
-async def _call_tool_turn(prompt_text: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
-    """Execute one tool-enabled interaction turn WITHOUT `response_format` JSON schema."""
-    interaction = await _client().aio.interactions.create(
-        model=settings.chat_model,
-        system_instruction=AGENT_TOOL_SYSTEM_PROMPT,
-        input=[{"type": "text", "text": prompt_text}],
-        tools=tools,  # pyright: ignore[reportArgumentType]
-        store=False,
-        stream=False,
-    )
-    tool_calls: list[dict[str, Any]] = []
-    for out in getattr(interaction, "outputs", None) or []:
-        if getattr(out, "type", None) == "function_call":
-            args = getattr(out, "arguments", {}) or {}
-            if isinstance(args, str):
-                args = json.loads(args)
-            tool_calls.append({"name": getattr(out, "name", ""), "args": dict(args)})
-    return {
-        "tool_calls": tool_calls,
-        "text": getattr(interaction, "output_text", "") or "",
-    }
-
-
-async def _call_structured_answer(prompt_text: str) -> GroundedAnswer:
-    """Final no-tools synthesis call carrying the `GroundedAnswer` structured output schema."""
-    interaction = await _client().aio.interactions.create(
-        model=settings.chat_model,
-        system_instruction=SYNTHESIS_SYSTEM_PROMPT,
-        input=[{"type": "text", "text": prompt_text}],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": GroundedAnswer.model_json_schema(),
-        },
-        store=False,
-        stream=False,
-    )
-    raw = getattr(interaction, "output_text", "") or ""
-    if not raw:
-        return GroundedAnswer(answer="", cited_chunk_ids=[], cited_node_uuids=[])
-    return GroundedAnswer.model_validate_json(raw)
-
-
-def _collect_shown_ids_from_tool_result(
-    tool_name: str,
-    result: Any,
-    shown_chunk_ids: set[str],
-    shown_node_uuids: set[str],
-) -> None:
-    """Record any `chunk_id` or `node_uuid` returned by a follow-up tool into the shown sets."""
-    if isinstance(result, dict):
-        if "chunk_id" in result and result["chunk_id"]:
-            shown_chunk_ids.add(str(result["chunk_id"]))
-        if "node_uuid" in result and result["node_uuid"]:
-            shown_node_uuids.add(str(result["node_uuid"]))
-        for v in result.values():
-            _collect_shown_ids_from_tool_result(tool_name, v, shown_chunk_ids, shown_node_uuids)
-    elif isinstance(result, list):
-        for item in result:
-            _collect_shown_ids_from_tool_result(tool_name, item, shown_chunk_ids, shown_node_uuids)
-
-
 async def _execute_bound_tool(
     name: str,
     args: dict[str, Any],
@@ -507,132 +490,67 @@ async def _execute_bound_tool(
     if name == "get_open_questions":
         return await read_tools.open_questions(project_uuid, excluded_docs=excluded_docs), 0
 
-    return {"error": f"Unknown tool: {name}"}, 0
-
-
-async def retrieve_and_answer(
-    project_uuid: str,
-    query: str,
-    excluded_docs: list[str] | None = None,
-    convo_uuid: str | None = None,
-    k_chunks: int = 8,
-    k_nodes: int = 5,
-    search_mode: Literal["hybrid", "vector", "keyword"] = "hybrid",
-    use_graph: bool = True,
-    use_tools: bool = True,
-    generate_answer: bool = True,
-    max_tool_calls: int = MAX_TOOL_CALLS_PER_TURN,
-) -> dict[str, Any]:
-    """Full Graph-RAG pipeline:
-    1. Deterministic initial retrieval (`retrieve_context`).
-    2. Optional bounded tool-calling loop (`use_tools=True`, capped at `max_tool_calls`) WITHOUT structured schema.
-    3. Final no-tools call carrying `GroundedAnswer` JSON schema.
-    4. Strict citation verification against `shown_chunk_ids` and `shown_node_uuids`."""
-    ctx = await retrieve_context(
-        project_uuid=project_uuid,
-        query=query,
-        excluded_docs=excluded_docs,
-        convo_uuid=convo_uuid,
-        k_chunks=k_chunks,
-        k_nodes=k_nodes,
-        search_mode=search_mode,
-        use_graph=use_graph,
-    )
-    chunks: list[dict[str, Any]] = ctx["chunks"]
-    graph: dict[str, Any] = ctx["graph"]
-    embed_queries: int = int(ctx.get("embed_queries", 0))
-
-    shown_chunk_ids: set[str] = {str(c["chunk_id"]) for c in chunks}
-    shown_node_uuids: set[str] = {str(n["node_uuid"]) for n in (graph.get("nodes") or [])}
-
-    if not generate_answer:
-        return {
-            "answer": None,
-            "citations": {"chunk_ids": [], "node_uuids": []},
-            "rejected_citations": {"chunk_ids": [], "node_uuids": []},
-            "chunks": chunks,
-            "graph": graph,
-            "metrics": {
-                "embed_queries": embed_queries,
-                "llm_calls": 0,
-                "tool_calls_used": 0,
-            },
-        }
-
-    tool_outputs: list[dict[str, Any]] = []
-    tool_calls_used = 0
-    llm_calls = 0
-
-    if use_tools and max_tool_calls > 0:
-        active_tools = (
-            TOOL_DECLARATIONS
-            if use_graph
-            else [t for t in TOOL_DECLARATIONS if t["name"] == "search_chunks"]
+    if name == "analyze_impact":
+        nid = str(args.get("node_uuid") or "").strip()
+        raw_dir = str(args.get("direction") or "both").strip().lower()
+        direction: Literal["both", "incoming", "outgoing"] = (
+            raw_dir if raw_dir in ("both", "incoming", "outgoing") else "both"  # type: ignore[assignment]
         )
-        while tool_calls_used < max_tool_calls:
-            context_str = format_context_within_budget(chunks, graph, tool_outputs=tool_outputs)
-            turn_prompt = f"User Question: {query}\n\n{context_str}"
-            turn_res = await _call_tool_turn(turn_prompt, active_tools)
-            llm_calls += 1
-            requested_calls = turn_res.get("tool_calls") or []
-            if not requested_calls:
-                break
-            for call in requested_calls:
-                if tool_calls_used >= max_tool_calls:
-                    break
-                t_name = str(call.get("name") or "")
-                t_args = dict(call.get("args") or {})
-                t_result, extra_embeds = await _execute_bound_tool(
-                    t_name,
-                    t_args,
-                    project_uuid=project_uuid,
-                    excluded_docs=excluded_docs,
-                    convo_uuid=convo_uuid,
-                    search_mode=search_mode,
-                )
-                embed_queries += extra_embeds
-                tool_calls_used += 1
-                _collect_shown_ids_from_tool_result(t_name, t_result, shown_chunk_ids, shown_node_uuids)
-                tool_outputs.append({"tool": t_name, "args": t_args, "result": t_result})
+        max_hops = max(1, min(int(args.get("max_hops") or 4), 5))
+        return (
+            await analytics.impact_analysis(
+                project_uuid,
+                nid,
+                excluded_docs=excluded_docs,
+                convo_uuid=convo_uuid,
+                direction=direction,
+                max_hops=max_hops,
+            ),
+            0,
+        )
 
-    final_context_str = format_context_within_budget(chunks, graph, tool_outputs=tool_outputs)
-    final_prompt = f"User Question: {query}\n\n{final_context_str}"
-    structured = await _call_structured_answer(final_prompt)
-    llm_calls += 1
+    if name == "audit_architecture_drift":
+        return (
+            await analytics.architecture_lint(
+                project_uuid,
+                excluded_docs=excluded_docs,
+                convo_uuid=convo_uuid,
+            ),
+            0,
+        )
 
-    # Strict context-shown citation validation: cited IDs MUST be a subset of IDs actually shown this turn
-    accepted_chunks: list[str] = []
-    rejected_chunks: list[str] = []
-    for cid in dict.fromkeys(structured.cited_chunk_ids):
-        if cid in shown_chunk_ids:
-            accepted_chunks.append(cid)
-        else:
-            rejected_chunks.append(cid)
+    if name == "analyze_graph_structure":
+        top_k = max(1, min(int(args.get("top_k") or 8), 20))
+        return (
+            await analytics.structural_importance(
+                project_uuid,
+                excluded_docs=excluded_docs,
+                convo_uuid=convo_uuid,
+                top_k=top_k,
+            ),
+            0,
+        )
 
-    accepted_nodes: list[str] = []
-    rejected_nodes: list[str] = []
-    for nid in dict.fromkeys(structured.cited_node_uuids):
-        if nid in shown_node_uuids:
-            accepted_nodes.append(nid)
-        else:
-            rejected_nodes.append(nid)
+    if name == "trace_multi_hop_context":
+        raw_seeds = args.get("seed_node_uuids") or []
+        seeds = [str(s).strip() for s in raw_seeds if str(s).strip()] if isinstance(raw_seeds, list) else []
+        max_hops = max(1, min(int(args.get("max_hops") or 3), 5))
+        raw_edges = args.get("edge_types")
+        edge_types = [str(e).strip() for e in raw_edges] if isinstance(raw_edges, list) else None
+        raw_targets = args.get("target_types")
+        target_types = [str(t).strip() for t in raw_targets] if isinstance(raw_targets, list) else None
+        return (
+            await analytics.multi_hop_reasoning(
+                project_uuid,
+                seeds,
+                excluded_docs=excluded_docs,
+                convo_uuid=convo_uuid,
+                max_hops=max_hops,
+                edge_types=edge_types,
+                target_types=target_types,
+            ),
+            0,
+        )
 
-    return {
-        "answer": structured.answer,
-        "citations": {
-            "chunk_ids": accepted_chunks,
-            "node_uuids": accepted_nodes,
-        },
-        "rejected_citations": {
-            "chunk_ids": rejected_chunks,
-            "node_uuids": rejected_nodes,
-        },
-        "chunks": chunks,
-        "graph": graph,
-        "metrics": {
-            "embed_queries": embed_queries,
-            "llm_calls": llm_calls,
-            "tool_calls_used": tool_calls_used,
-        },
-    }
+    return {"error": f"Unknown tool: {name}"}, 0
 

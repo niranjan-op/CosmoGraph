@@ -5,12 +5,20 @@ import logging
 import re
 from typing import Any
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.kc.core.llm import call_with_retries, client as _managed_client
-from src.kc.modules.chat.byok import resolve_model_name
+from src.kc.core.llm import call_with_retries
+from src.kc.core.models import (
+    active_managed_set,
+    build_chat_model,
+    chat_model_for_request,
+    resolve_model,
+)
+from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +49,7 @@ async def check_document_conflicts(
     project_uuid: str,
     doc_uuid: str,
     use_llm: bool = True,
-    llm_client: Any = None,
-    model: str | None = None,
+    model: BaseChatModel | str | None = None,
 ) -> dict[str, Any]:
     """Inspect a document's chunks against agreed Decision/Constraint nodes WITHOUT mutating the graph."""
     node_rows = (
@@ -85,9 +92,16 @@ async def check_document_conflicts(
 
     # Try structured LLM conflict analysis first when enabled
     if use_llm:
+        assert_not_shutdown_sync()
         try:
-            client_to_use = llm_client or _managed_client()
-            resolved_model = resolve_model_name(model)
+            if isinstance(model, BaseChatModel):
+                chat_model = model
+            elif isinstance(model, str) and model.strip():
+                chat_model, _ = chat_model_for_request(mode="managed", model=model, tier="medium")
+            else:
+                spec = resolve_model(tier="medium", set_name=active_managed_set())
+                chat_model = build_chat_model(spec)
+
             nodes_block = "\n".join(
                 f"- [{n['node_uuid']}] ({n['type']}: {n['name']}): {n.get('summary') or n.get('text') or ''}"
                 for n in nodes[:20]
@@ -97,40 +111,30 @@ async def check_document_conflicts(
                 for c in chunks[:15]
             )
 
-            async def _call() -> Any:
-                return await client_to_use.aio.interactions.create(
-                    model=resolved_model,
-                    system_instruction=(
+            structured = chat_model.with_structured_output(ConflictReport)
+            messages = [
+                SystemMessage(
+                    content=(
                         "Compare the document chunks against the agreed project Decisions and Constraints. "
                         "Report ONLY clear contradictions or policy/architecture conflicts."
-                    ),
-                    input=[
-                        {
-                            "type": "text",
-                            "text": f"Agreed Project Nodes:\n{nodes_block}\n\nDocument Chunks:\n{chunks_block}",
-                        }
-                    ],
-                    response_format={
-                        "type": "text",
-                        "mime_type": "application/json",
-                        "schema": ConflictReport.model_json_schema(),
-                    },
-                    store=False,
-                    stream=False,
-                )
-
-            interaction = await call_with_retries(_call)
-            raw = getattr(interaction, "output_text", "") or ""
-            if raw:
-                report = ConflictReport.model_validate_json(raw)
-                valid_node_ids = {n["node_uuid"] for n in nodes}
-                valid_chunk_ids = {c["chunk_id"] for c in chunks}
-                filtered = [
-                    c.model_dump()
-                    for c in report.conflicts
-                    if c.node_uuid in valid_node_ids and c.chunk_id in valid_chunk_ids
-                ]
-                return {"project_uuid": str(project_uuid), "doc_uuid": str(doc_uuid), "conflicts": filtered}
+                    )
+                ),
+                HumanMessage(
+                    content=f"Agreed Project Nodes:\n{nodes_block}\n\nDocument Chunks:\n{chunks_block}"
+                ),
+            ]
+            parsed = await call_with_retries(lambda: structured.ainvoke(messages))
+            report = parsed if isinstance(parsed, ConflictReport) else ConflictReport.model_validate(parsed)
+            valid_node_ids = {n["node_uuid"] for n in nodes}
+            valid_chunk_ids = {c["chunk_id"] for c in chunks}
+            filtered = [
+                c.model_dump()
+                for c in report.conflicts
+                if c.node_uuid in valid_node_ids and c.chunk_id in valid_chunk_ids
+            ]
+            return {"project_uuid": str(project_uuid), "doc_uuid": str(doc_uuid), "conflicts": filtered}
+        except AppShutdownError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug("LLM conflict check unavailable, falling back to heuristic check: %s", exc)
 

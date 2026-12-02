@@ -3,7 +3,7 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
-const API_TARGET = 'http://127.0.0.1:8000'
+const API_TARGET = process.env.KC_API_PROXY_TARGET ?? 'http://127.0.0.1:8000'
 const AUTH_EMULATOR_TARGET = 'http://127.0.0.1:9099'
 
 // Shared server/preview configuration: allow ngrok tunnel hostnames and reverse-proxy

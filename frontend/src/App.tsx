@@ -10,7 +10,8 @@ import {
 } from './components/shared/SiteSearchModal'
 import { SkipToContent } from './components/shared/SkipToContent'
 import { AuthProvider } from './lib/auth'
-import { captureUtmParams } from './lib/utm'
+import { SystemShutdownProvider, useSystemShutdown } from './lib/shutdown'
+import { DailyShutdownPage } from './pages/DailyShutdownPage'
 import { LandingPage } from './pages/LandingPage'
 import { LoginPage } from './pages/LoginPage'
 import { ProjectsPage } from './pages/ProjectsPage'
@@ -27,26 +28,24 @@ const KnowledgeBasePage = lazy(() =>
   })),
 )
 
-function UtmAndTitleSync(): null {
+function TitleSync(): null {
   const location = useLocation()
 
   useEffect(() => {
-    captureUtmParams(location.search, location.pathname)
-
     const p = location.pathname
     if (p === '/') {
       document.title =
-        'Knowledge Cartographer — Cited Knowledge Base & Decision Graph'
+        'CosmoGraph — Cited Knowledge Base & Decision Graph'
     } else if (p === '/login') {
-      document.title = 'Sign In | Knowledge Cartographer'
+      document.title = 'Sign In | CosmoGraph'
     } else if (p === '/signup') {
-      document.title = 'Create Account | Knowledge Cartographer'
+      document.title = 'Create Account | CosmoGraph'
     } else if (p === '/projects') {
-      document.title = 'Project Workspaces | Knowledge Cartographer'
+      document.title = 'Project Workspaces | CosmoGraph'
     } else if (p.endsWith('/knowledge-base')) {
-      document.title = 'Project Knowledge Base | Knowledge Cartographer'
+      document.title = 'Project Knowledge Base | CosmoGraph'
     } else if (p.startsWith('/projects/')) {
-      document.title = 'Workspace | Knowledge Cartographer'
+      document.title = 'Workspace | CosmoGraph'
     }
   }, [location.pathname, location.search])
 
@@ -59,11 +58,11 @@ function GlobalFloatingChrome(): React.ReactElement {
 
   return (
     <>
-      <CookieBanner />
+      <CookieBanner compactTopOnMobile={isWorkspaceChatRoute} />
       {!isWorkspaceChatRoute && (
         <div
           data-print-hide="true"
-          className="fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5"
+          className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-4 z-40 flex flex-col items-end gap-2.5"
         >
           <ScrollToTopButton />
         </div>
@@ -72,39 +71,66 @@ function GlobalFloatingChrome(): React.ReactElement {
   )
 }
 
+function ShutdownGate({ children }: { children: React.ReactNode }): React.ReactElement {
+  const { shutdownInfo, checking, recheckStatus } = useSystemShutdown()
+
+  useEffect(() => {
+    if (shutdownInfo) {
+      document.title = 'Resting Until Tomorrow | CosmoGraph'
+    }
+  }, [shutdownInfo])
+
+  if (shutdownInfo) {
+    return (
+      <DailyShutdownPage
+        key={shutdownInfo.resets_at}
+        info={shutdownInfo}
+        checking={checking}
+        onRecheck={recheckStatus}
+      />
+    )
+  }
+
+  return <>{children}</>
+}
+
 export function App(): React.ReactElement {
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <SiteSearchProvider>
-          <SkipToContent />
-          <UtmAndTitleSync />
-          <Suspense fallback={<PageLoadingSkeleton />}>
-            <Routes>
-              <Route path="/" element={<LandingPage />} />
-              <Route path="/login" element={<LoginPage initialMode="login" />} />
-              <Route
-                path="/signup"
-                element={<LoginPage initialMode="signup" />}
-              />
-              <Route path="/projects" element={<ProjectsPage />} />
-              <Route
-                path="/projects/:projectId"
-                element={<ProjectWorkspacePage />}
-              />
-              <Route
-                path="/projects/:projectId/knowledge-base"
-                element={<KnowledgeBasePage />}
-              />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </Suspense>
-          <SiteSearchModal />
-          <FloatingContactWidget />
-          <GlobalFloatingChrome />
-        </SiteSearchProvider>
-      </BrowserRouter>
-    </AuthProvider>
+    <SystemShutdownProvider>
+      <ShutdownGate>
+        <AuthProvider>
+          <BrowserRouter>
+            <SiteSearchProvider>
+              <SkipToContent />
+              <TitleSync />
+              <Suspense fallback={<PageLoadingSkeleton />}>
+                <Routes>
+                  <Route path="/" element={<LandingPage />} />
+                  <Route path="/login" element={<LoginPage initialMode="login" />} />
+                  <Route
+                    path="/signup"
+                    element={<LoginPage initialMode="signup" />}
+                  />
+                  <Route path="/projects" element={<ProjectsPage />} />
+                  <Route
+                    path="/projects/:projectId"
+                    element={<ProjectWorkspacePage />}
+                  />
+                  <Route
+                    path="/projects/:projectId/knowledge-base"
+                    element={<KnowledgeBasePage />}
+                  />
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Routes>
+              </Suspense>
+              <SiteSearchModal />
+              <FloatingContactWidget />
+              <GlobalFloatingChrome />
+            </SiteSearchProvider>
+          </BrowserRouter>
+        </AuthProvider>
+      </ShutdownGate>
+    </SystemShutdownProvider>
   )
 }
 

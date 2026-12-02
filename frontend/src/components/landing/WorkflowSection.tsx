@@ -1,11 +1,12 @@
 import React, { useRef, useState } from 'react'
 import {
-  ChatCenteredDots,
+  ArrowDown,
   Database,
   FolderPlus,
-  Graph,
-  Receipt,
-} from '@phosphor-icons/react'
+  MessageSquare,
+  ReceiptText,
+  Share2,
+} from 'lucide-react'
 import { AnimatedBeam } from '@/components/ui/animated-beam'
 import { Badge } from '@/components/ui/badge'
 
@@ -143,7 +144,7 @@ export function WorkflowSection(): React.ReactElement {
         <div className="mx-auto mb-8 max-w-2xl text-center">
           <Badge
             variant="outline"
-            className="h-6 border-border bg-card/80 px-3 text-[11px] text-foreground backdrop-blur-md"
+            className="h-6 border-border bg-card/80 px-3 text-xs font-medium text-foreground backdrop-blur-md"
           >
             How It Works
           </Badge>
@@ -164,7 +165,7 @@ export function WorkflowSection(): React.ReactElement {
                 className="flex flex-col items-center rounded-2xl border border-border bg-card/95 p-5 text-center backdrop-blur-xl shadow-xl"
               >
                 <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground">
-                  <FolderPlus size={36} weight="regular" />
+                  <FolderPlus size={36} strokeWidth={1.6} />
                 </div>
                 <h3 className="mt-4 text-lg font-semibold text-foreground">
                   Start a project
@@ -172,6 +173,12 @@ export function WorkflowSection(): React.ReactElement {
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
                   Name what you&apos;re trying to figure out
                 </p>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
               </div>
             </div>
 
@@ -229,14 +236,20 @@ export function WorkflowSection(): React.ReactElement {
                 <p className="mt-1 text-xs text-muted-foreground">
                   Papers, repos, docs, anything
                 </p>
-                <p className="mt-2 rounded-lg border border-border bg-muted/50 px-3 py-1.5 font-mono text-[11px] text-muted-foreground">
+                <p className="mt-2 rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground/80">
                   .pdf · .docx · .pptx · .xlsx · .csv · .md · .txt
                 </p>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
               </div>
             </div>
 
             {/* ================================================================
-                BOX 3 (3 cols): PROJECT BRAIN (Knowledge Graph + Vector DB in One Box)
+                BOX 3 (3 cols): PROJECT BRAIN (Knowledge Graph + Semantic Search)
                ================================================================ */}
             <div className="flex flex-col justify-center lg:col-span-3">
               <div
@@ -244,7 +257,7 @@ export function WorkflowSection(): React.ReactElement {
                 className="flex flex-col gap-4 rounded-2xl border border-border bg-card/95 p-5 backdrop-blur-xl shadow-xl"
               >
                 <div className="text-center">
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-foreground/80">
                     Your Project Brain
                   </span>
                 </div>
@@ -252,7 +265,7 @@ export function WorkflowSection(): React.ReactElement {
                 {/* Section A: Knowledge Graph (Enlarged Graph Logo) */}
                 <div className="flex items-center gap-4 rounded-xl border border-border bg-muted/40 p-3.5">
                   <div className="flex size-16 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
-                    <Graph size={40} weight="regular" />
+                    <Share2 size={40} strokeWidth={1.5} />
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
@@ -264,20 +277,26 @@ export function WorkflowSection(): React.ReactElement {
                   </div>
                 </div>
 
-                {/* Section B: Vector Database (Enlarged Database Logo) */}
+                {/* Section B: Semantic Search (Enlarged Memory Logo) */}
                 <div className="flex items-center gap-4 rounded-xl border border-border bg-muted/40 p-3.5">
                   <div className="flex size-16 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
-                    <Database size={40} weight="regular" />
+                    <Database size={40} strokeWidth={1.5} />
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
-                      Vector Database
+                      Semantic Search
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Stores files to database
+                      Indexes every passage for retrieval
                     </p>
                   </div>
                 </div>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
               </div>
             </div>
 
@@ -292,7 +311,7 @@ export function WorkflowSection(): React.ReactElement {
               >
                 <div className="flex items-center gap-3.5">
                   <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
-                    <ChatCenteredDots size={32} weight="regular" />
+                    <MessageSquare size={32} strokeWidth={1.6} />
                   </div>
                   <div>
                     <h3 className="text-lg font-semibold text-foreground">
@@ -306,7 +325,7 @@ export function WorkflowSection(): React.ReactElement {
 
                 {/* 4 Prompt Chips */}
                 <div
-                  className="mt-3.5 grid grid-cols-2 gap-2"
+                  className="mt-3.5 grid grid-cols-1 gap-2 min-[400px]:grid-cols-2"
                   role="tablist"
                   aria-label="Ask Rustin prompt chips"
                 >
@@ -319,7 +338,7 @@ export function WorkflowSection(): React.ReactElement {
                         role="tab"
                         aria-selected={isSelected}
                         onClick={() => setSelectedChipId(chip.id)}
-                        className={`cursor-pointer rounded-xl border px-3 py-2 text-left text-xs font-medium leading-tight transition-colors ${isSelected
+                        className={`min-h-11 cursor-pointer rounded-xl border px-3 py-2 text-left text-xs font-medium leading-tight transition-colors ${isSelected
                             ? 'border-primary/50 bg-secondary text-foreground'
                             : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30 hover:text-foreground'
                           }`}
@@ -331,6 +350,13 @@ export function WorkflowSection(): React.ReactElement {
                 </div>
               </div>
 
+              <div
+                aria-hidden="true"
+                className="flex justify-center -my-3 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
+              </div>
+
               {/* Box 5: Get answers with citations */}
               <div
                 ref={citationsBoxRef}
@@ -338,7 +364,7 @@ export function WorkflowSection(): React.ReactElement {
               >
                 <div className="flex items-center gap-3.5">
                   <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
-                    <Receipt size={32} weight="regular" />
+                    <ReceiptText size={32} strokeWidth={1.6} />
                   </div>
                   <div>
                     <h3 className="text-lg font-semibold text-foreground">

@@ -1,11 +1,17 @@
 import React, { useState } from 'react'
 import { CookieIcon, XIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { trackEvent } from '@/lib/utm'
+import { cn } from '@/lib/utils'
 
 const COOKIE_CONSENT_KEY = 'kc_cookie_consent_v1'
 
-export function CookieBanner(): React.ReactElement | null {
+interface CookieBannerProps {
+  compactTopOnMobile?: boolean
+}
+
+export function CookieBanner({
+  compactTopOnMobile = false,
+}: CookieBannerProps): React.ReactElement | null {
   const [dismissed, setDismissed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true
     try {
@@ -29,7 +35,6 @@ export function CookieBanner(): React.ReactElement | null {
     } catch {
       // ignore storage errors
     }
-    trackEvent('cookie_consent_saved', { choice })
     setDismissed(true)
   }
 
@@ -38,7 +43,12 @@ export function CookieBanner(): React.ReactElement | null {
       role="region"
       aria-label="Cookie and local storage notice"
       data-print-hide="true"
-      className="fixed bottom-4 left-4 right-4 z-40 rounded-xl border border-border bg-popover/95 p-4 text-popover-foreground shadow-elevated backdrop-blur-md sm:right-auto sm:max-w-md"
+      className={cn(
+        'fixed left-4 right-4 z-40 rounded-xl border border-border bg-popover/95 p-4 text-popover-foreground shadow-elevated backdrop-blur-md sm:bottom-[max(1rem,env(safe-area-inset-bottom))] sm:top-auto sm:right-auto sm:max-w-md',
+        compactTopOnMobile
+          ? 'top-[calc(3.75rem+env(safe-area-inset-top))] bottom-auto'
+          : 'bottom-[max(1rem,env(safe-area-inset-bottom))]',
+      )}
     >
       <div className="flex items-start gap-3">
         <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/60 text-primary">
@@ -51,7 +61,7 @@ export function CookieBanner(): React.ReactElement | null {
                 Storage &amp; Session Notice
               </p>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                Knowledge Cartographer uses essential browser storage for authentication sessions, theme preference, and campaign attribution.
+                CosmoGraph uses essential browser storage for authentication sessions, theme preference, and campaign attribution.
               </p>
             </div>
             <Button

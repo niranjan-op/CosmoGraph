@@ -12,8 +12,11 @@ html {
   font-family: var(--font-sans);
   font-size: 16px;
   line-height: 1.6;
-  scroll-behavior: smooth;
+  max-width: 100%;
   overflow-x: clip;
+  overscroll-behavior-x: none;
+  scroll-behavior: smooth;
+  scroll-padding-bottom: max(5rem, env(safe-area-inset-bottom));
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -21,11 +24,47 @@ html {
 
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 100%;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
   background-color: var(--bg-void);
   color: var(--ink-primary);
-  overflow-x: clip;
+  overflow-wrap: break-word;
   caret-color: var(--accent-primary);
+}
+
+#root {
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+img,
+video {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
+}
+
+:root {
+  --target-size: 24px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
+
+  button:not([data-compact-target='true']),
+  [role='button']:not([data-compact-target='true']),
+  [role='tab']:not([data-compact-target='true']),
+  input:not([type='checkbox']):not([type='radio']),
+  select {
+    min-height: var(--target-size);
+  }
 }
 
 section[id] {

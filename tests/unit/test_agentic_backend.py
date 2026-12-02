@@ -16,7 +16,7 @@ import pytest
 
 from src.kc.core.llm import clear_redacted_secrets_for_tests, register_secret_for_redaction
 from src.kc.modules.artifacts.service import generate_project_artifact
-from src.kc.modules.chat import agent, byok, citations, rewrite
+from src.kc.modules.chat import agent, byok, citations, tools as chat_tools
 from src.kc.modules.graph import conflicts, proposals, read_tools
 from src.kc.modules.research import service as research_svc
 from src.kc.modules.search import graph_rag
@@ -271,9 +271,21 @@ def test_byok_isolation_allowlist_and_secret_redaction(caplog):
     assert "AIzaSySecretKey123456789" not in caplog.text
     assert "[REDACTED_KEY]" in caplog.text
 
-    # Model deprecation guard
+    # Model deprecation guard and free OpenRouter model passthrough
     assert byok.resolve_model_name("gemini-2.5-flash") == "gemini-3.1-flash-lite"
     assert byok.resolve_model_name("gemini-3.1-pro") == "gemini-3.1-pro"
+    assert (
+        byok.resolve_model_name("nvidia/nemotron-3.5-super-vl:free")
+        == "nvidia/nemotron-3.5-super-vl:free"
+    )
+    assert (
+        byok.resolve_model_name("nvidia/nemotron-3.5-lightning:free")
+        == "nvidia/nemotron-3.5-lightning:free"
+    )
+    assert (
+        byok.resolve_model_name("baidu/ernie-5.5-flash-preview:free")
+        == "baidu/ernie-5.5-flash-preview:free"
+    )
     clear_redacted_secrets_for_tests()
 
 
@@ -412,18 +424,8 @@ async def test_web_search_routing_serpapi_and_cache():
 
 
 async def test_query_rewriter_citation_scoping_and_agent_turn(monkeypatch):
-    # Test query rewriter
-    class FakeInteractions:
-        async def create(self, **kwargs):
-            return SimpleNamespace(output_text="Cloud SQL Postgres 17 migration D026 rationale")
-
-    fake_client = SimpleNamespace(aio=SimpleNamespace(interactions=FakeInteractions()))
-    rewritten = await rewrite.rewrite_followup_query(
-        "Why did they switch to that?",
-        [{"type": "human", "content": "Tell me about D026 Cloud SQL Postgres 17 migration."}],
-        llm_client=fake_client,
-    )
-    assert rewritten == "Cloud SQL Postgres 17 migration D026 rationale"
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
 
     # Test strict source-scoped citation filtering
     bundle = citations.validate_and_build_citations(
@@ -452,77 +454,77 @@ async def test_query_rewriter_citation_scoping_and_agent_turn(monkeypatch):
     }
     assert len(bundle["citation_details"]) == 3
 
-    # Test full run_agentic_turn & SSE stream without touching external LLM or Postgres
-    async def fake_retrieve_context(**kwargs):
+    # Test full run_agentic_turn through LangGraph simple agent without touching external LLM or Postgres
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return None
+
+    async def fake_search_chunks(session, project_uuid, query, **kwargs):
+        return [
+            {"chunk_id": "c1", "doc_uuid": "d1", "heading_path": "Arch", "page_start": 1, "page_end": 1, "text": "Use Cloud SQL", "score": 0.95}
+        ]
+
+    async def fake_bound_tool(name, args, **kwargs):
         return {
-            "chunks": [
-                {"chunk_id": "c1", "doc_uuid": "d1", "heading_path": "Arch", "page_start": 1, "page_end": 1, "text": "Use Cloud SQL", "score": 0.95}
-            ],
-            "graph": {
-                "nodes": [{"node_uuid": "n1", "type": "Decision", "layer": "Why", "name": "Cloud SQL", "status": "agreed", "summary": "Use Cloud SQL"}],
-                "relationships": [],
-                "evidence_by_node": {},
-                "graph_source": "postgres",
-            },
-            "embed_queries": 1,
-        }
+            "nodes": [{"node_uuid": "n1", "type": "Decision", "layer": "Why", "name": "Cloud SQL", "status": "agreed", "summary": "Use Cloud SQL"}],
+            "relationships": [],
+        }, 1
 
     async def fake_allowed_nodes(project_uuid, excluded_docs=None, convo_uuid=None):
         return {"n1"}
 
-    monkeypatch.setattr(graph_rag, "retrieve_context", fake_retrieve_context)
+    monkeypatch.setattr(chat_tools, "search_chunks", fake_search_chunks)
+    monkeypatch.setattr(chat_tools, "SessionLocal", lambda: _DummySessionCtx())
+    monkeypatch.setattr(graph_rag, "_execute_bound_tool", fake_bound_tool)
     monkeypatch.setattr(read_tools, "get_allowed_node_ids", fake_allowed_nodes)
 
-    turn_counter = {"n": 0}
-    final_call_kwargs: dict = {}
-
-    class AgentFakeInteractions:
-        async def create(self, **kwargs):
-            turn_counter["n"] += 1
-            if "tools" not in kwargs:
-                final_call_kwargs.update(kwargs)
-                return SimpleNamespace(
-                    output_text=(
-                        "## Why Cloud SQL\n\nCloud SQL is used per the architecture notes.\n\n"
-                        '<citations>{"chunk_ids": ["c1", "c_fake"], "node_uuids": ["n1"], "urls": []}</citations>'
-                    ),
-                    usage=SimpleNamespace(total_input_tokens=120, total_output_tokens=40),
-                )
-            return SimpleNamespace(outputs=[], output_text="Sufficient context.", usage=None)
-
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=AgentFakeInteractions())),
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "search", "args": {"query": "Cloud SQL"}, "id": "call-s1"},
+                    {"name": "search_nodes", "args": {"query": "Cloud SQL"}, "id": "call-n1"},
+                ],
+                usage_metadata={"input_tokens": 60, "output_tokens": 20, "total_tokens": 80},
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "## Why Cloud SQL\n\nCloud SQL is used per the architecture notes.",
+                            "cited_chunk_ids": ["c1", "c_fake"],
+                            "cited_node_uuids": ["n1"],
+                            "cited_urls": [],
+                            "uses_project_facts": True,
+                        },
+                        "id": "call-sub",
+                    }
+                ],
+                usage_metadata={"input_tokens": 120, "output_tokens": 40, "total_tokens": 160},
+            ),
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
 
-    events = [
-        evt
-        async for evt in agent.stream_agentic_turn(
-            project_uuid="p1",
-            user_uuid="u1",
-            query="Why Cloud SQL?",
-            mode="managed",
-            use_tools=True,
-        )
-    ]
-    evt_names = [e["event"] for e in events]
-    assert "trace" in evt_names
-    assert "delta" in evt_names
-    assert "citations" in evt_names
-    assert evt_names[-1] == "done"
-    cit_evt = next(e for e in events if e["event"] == "citations")["data"]
-    assert cit_evt["citations"]["chunk_ids"] == ["c1"]
-    assert cit_evt["rejected_citations"]["chunk_ids"] == ["c_fake"]
-    delta_texts = [e["data"]["text"] for e in events if e["event"] == "delta"]
-    assert len(delta_texts) >= 6
-    answer_text = "".join(delta_texts)
-    assert answer_text == "## Why Cloud SQL\n\nCloud SQL is used per the architecture notes."
-    assert "<citations>" not in answer_text
-    trace_kinds = [e["data"].get("kind") for e in events if e["event"] == "trace"]
+    result = await agent.run_agentic_turn(
+        project_uuid="p1",
+        user_uuid="u1",
+        query="Why Cloud SQL?",
+        mode="managed",
+        use_tools=True,
+    )
+    assert result["citations"]["chunk_ids"] == ["c1"]
+    assert result["rejected_citations"]["chunk_ids"] == ["c_fake"]
+    assert result["answer"] == "## Why Cloud SQL\n\nCloud SQL is used per the architecture notes."
+    assert "<citations>" not in result["answer"]
+    trace_kinds = [step.get("kind") for step in result.get("trace_steps") or []]
     assert "graph_query" not in trace_kinds
-    assert final_call_kwargs["generation_config"] == {"max_output_tokens": agent.settings.chat_max_output_tokens}
-    assert "response_format" not in final_call_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -827,33 +829,30 @@ async def test_proposals_conflicts_and_artifact_versioning(monkeypatch):
         lambda **kw: write_called.__setitem__("count", write_called["count"] + 1),
     )
 
-    class FakeProposalClient:
-        class aio:
-            class interactions:
-                @staticmethod
-                async def create(**kw):
-                    return SimpleNamespace(
-                        output_text=json.dumps(
-                            {
-                                "nodes": [
-                                    {
-                                        "name": "Use FastAPI SSE",
-                                        "type": "Decision",
-                                        "status": "agreed",
-                                        "summary": "Stream token deltas over SSE",
-                                        "quote": "Let's stream tokens via SSE.",
-                                    }
-                                ],
-                                "edges": [],
-                            }
-                        )
+    from tests.unit.fakes import ScriptedChatModel
+
+    prop_model = ScriptedChatModel(
+        responses=[
+            proposals.ProposalExtraction(
+                nodes=[
+                    proposals.ProposedNode(
+                        name="Use FastAPI SSE",
+                        type="Decision",
+                        status="agreed",
+                        summary="Stream token deltas over SSE",
+                        quote="Let's stream tokens via SSE.",
                     )
+                ],
+                edges=[],
+            )
+        ]
+    )
 
     prop = await proposals.propose_from_conversation(
         project_uuid="p1",
         convo_uuid="c1",
         transcript_text="Let's stream tokens via SSE.",
-        llm_client=FakeProposalClient(),
+        model=prop_model,
     )
     assert len(prop["proposed_nodes"]) == 1
     assert write_called["count"] == 0
@@ -1087,7 +1086,7 @@ async def test_fastapi_agentic_routes(monkeypatch):
 
             # QuotaExceeded returns 429 with structured code + byok_available
             q_resp = await ac.post(
-                f"/projects/{proj_id}/query",
+                f"/projects/{proj_id}/conversations/{convo_id}/messages",
                 json={"query": "Tell me more", "model": "gemini-3.1-flash-lite"},
             )
             assert q_resp.status_code == 429
@@ -1516,13 +1515,6 @@ async def test_artifact_export_kb_promotion_and_fast_chat(monkeypatch):
     assert promoted["status"] == "ready"
     assert promo_sess.inserted_chunks >= 1
 
-    # Conversational fast-path: greeting skips retrieve_context & tool loop
-    assert agent._is_conversational_fast_path("Hey there!") is True
-    assert agent._is_conversational_fast_path("hello son") is True
-    assert agent._is_conversational_fast_path("yo buddy what's up") is True
-    assert agent._is_conversational_fast_path("hello, summarize page 2") is False
-    assert agent._is_conversational_fast_path("How does the HNSW index work on page 3?") is False
-
 
 def test_format_context_within_budget_avoids_raw_tool_syntax():
     formatted = graph_rag.format_context_within_budget(
@@ -1539,6 +1531,9 @@ def test_format_context_within_budget_avoids_raw_tool_syntax():
 
 
 async def test_empty_source_scope_skips_retrieval_and_tool_loop(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
     async def fake_compute_source_scope(session, *, project_uuid, convo_uuid, request_excluded_docs):
         return (
             [],
@@ -1549,29 +1544,32 @@ async def test_empty_source_scope_skips_retrieval_and_tool_loop(monkeypatch):
     async def fail_if_called(*args, **kwargs):
         raise AssertionError("Retrieval/graph should be skipped when source_scope is empty")
 
-    seen_prompts: list[str] = []
-
-    class NoToolFakeInteractions:
-        async def create(self, **kwargs):
-            assert "tools" not in kwargs, "Tool loop must not run with 0 active sources and no web tools"
-            prompt_text = kwargs["input"][0]["text"]
-            seen_prompts.append(prompt_text)
-            return SimpleNamespace(
-                output_text=(
-                    "All uploaded sources are currently unticked (0 active sources), so I did not search project files.\n"
-                    '<citations>{"chunk_ids": [], "node_uuids": [], "urls": []}</citations>'
-                ),
-                usage=SimpleNamespace(total_input_tokens=45, total_output_tokens=22),
-            )
-
     monkeypatch.setattr(agent, "compute_source_scope", fake_compute_source_scope)
-    monkeypatch.setattr(graph_rag, "retrieve_context", fail_if_called)
+    monkeypatch.setattr(chat_tools, "search_chunks", fail_if_called)
     monkeypatch.setattr(read_tools, "get_allowed_node_ids", fail_if_called)
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=NoToolFakeInteractions())),
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "All uploaded sources are currently unticked (0 active sources), so I did not search project files.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 45, "output_tokens": 22, "total_tokens": 67},
+            )
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
 
     res = await agent.run_agentic_turn(
         project_uuid="p-empty",
@@ -1588,80 +1586,75 @@ async def test_empty_source_scope_skips_retrieval_and_tool_loop(monkeypatch):
     assert res["metrics"]["embed_queries"] == 0
     assert res["metrics"]["tool_calls_used"] == 0
     assert res["metrics"]["llm_calls"] == 1
-    assert any("Skipped project retrieval" in step["title"] for step in res["trace_steps"])
-    assert "[NO ACTIVE PROJECT SOURCES]" in seen_prompts[0]
+    sys_prompt = str(scripted.calls[0][0].content)
+    assert "Accessible files: 0" in sys_prompt
+    assert "[NO ACTIVE PROJECT SOURCES]" in sys_prompt
     assert "[TOOL " not in res["answer"]
     assert res["citations"] == {"chunk_ids": [], "node_uuids": [], "urls": []}
 
 
 async def test_tool_loop_dedup_and_raw_tool_leak_synthesis_recovery(monkeypatch):
-    async def fake_retrieve_context(**kwargs):
-        return {
-            "chunks": [
-                {
-                    "chunk_id": "c1",
-                    "doc_uuid": "d1",
-                    "heading_path": "Sidebar",
-                    "page_start": 1,
-                    "page_end": 1,
-                    "text": "Sidebar toggles excluded_docs.",
-                    "score": 0.9,
-                }
-            ],
-            "graph": {"nodes": [], "relationships": [], "evidence_by_node": {}, "graph_source": "none"},
-            "embed_queries": 1,
-        }
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
 
-    exec_calls: list[tuple[str, dict]] = []
+    exec_calls: list[dict] = []
 
-    async def fake_exec_tool(tool_name, args, **kwargs):
-        exec_calls.append((tool_name, args))
-        return [], 1
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
 
-    async def fake_allowed_nodes(project_uuid, excluded_docs=None, convo_uuid=None):
-        return set()
+        async def __aexit__(self, *args):
+            return None
 
-    tool_rounds = {"n": 0}
-    synth_calls = {"n": 0}
+    async def fake_search_chunks(session, project_uuid, query, **kwargs):
+        exec_calls.append({"query": query, **kwargs})
+        return [
+            {
+                "chunk_id": "c1",
+                "doc_uuid": "d1",
+                "heading_path": "Sidebar",
+                "page_start": 1,
+                "page_end": 1,
+                "text": "Sidebar toggles excluded_docs.",
+                "score": 0.9,
+            }
+        ]
 
-    class LeakyFakeInteractions:
-        async def create(self, **kwargs):
-            if "tools" in kwargs:
-                tool_rounds["n"] += 1
-                # Emit duplicate calls within the first round and repeat on round 2
-                return SimpleNamespace(
-                    outputs=[
-                        SimpleNamespace(type="function_call", name="search_chunks", arguments={"query": "dup", "k": 10}),
-                        SimpleNamespace(type="function_call", name="search_chunks", arguments={"query": "dup", "k": 10}),
-                    ],
-                    output_text="",
-                    usage=SimpleNamespace(total_input_tokens=30, total_output_tokens=10),
-                )
-            synth_calls["n"] += 1
-            if synth_calls["n"] == 1:
-                return SimpleNamespace(
-                    output_text=(
-                        '[TOOL search_chunks({"query": "dup", "k": 10})] '
-                        '[TOOL search_nodes({"query": "dup", "k": 10})]'
-                    ),
-                    usage=SimpleNamespace(total_input_tokens=50, total_output_tokens=20),
-                )
-            return SimpleNamespace(
-                output_text=(
-                    "Sidebar unticking populates `excluded_docs`.\n"
-                    '<citations>{"chunk_ids": ["c1"], "node_uuids": [], "urls": []}</citations>'
-                ),
-                usage=SimpleNamespace(total_input_tokens=40, total_output_tokens=15),
-            )
+    monkeypatch.setattr(chat_tools, "search_chunks", fake_search_chunks)
+    monkeypatch.setattr(chat_tools, "SessionLocal", lambda: _DummySessionCtx())
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
 
-    monkeypatch.setattr(graph_rag, "retrieve_context", fake_retrieve_context)
-    monkeypatch.setattr(graph_rag, "_execute_bound_tool", fake_exec_tool)
-    monkeypatch.setattr(read_tools, "get_allowed_node_ids", fake_allowed_nodes)
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=LeakyFakeInteractions())),
+    scripted = ScriptedChatModel(
+        responses=[
+            # Emit identical duplicate search calls in one turn
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "search", "args": {"query": "dup", "k": 10}, "id": "call-1"},
+                    {"name": "search", "args": {"query": "dup", "k": 10}, "id": "call-2"},
+                ],
+                usage_metadata={"input_tokens": 30, "output_tokens": 10, "total_tokens": 40},
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": '[TOOL search_chunks({"query": "dup", "k": 10})] Sidebar unticking populates `excluded_docs`.',
+                            "cited_chunk_ids": ["c1"],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": True,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 40, "output_tokens": 15, "total_tokens": 55},
+            ),
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
 
     res = await agent.run_agentic_turn(
         project_uuid="p-dedup",
@@ -1673,28 +1666,26 @@ async def test_tool_loop_dedup_and_raw_tool_leak_synthesis_recovery(monkeypatch)
     )
 
     assert len(exec_calls) == 1
-    assert tool_rounds["n"] == 2
-    assert synth_calls["n"] == 2
     assert res["metrics"]["tool_calls_used"] == 1
     assert "[TOOL " not in res["answer"]
     assert "excluded_docs" in res["answer"]
     assert res["citations"]["chunk_ids"] == ["c1"]
 
-    # Also ensure persistent raw tool leakage on retry falls back to a safe grounded message
-    class AlwaysLeakyInteractions(LeakyFakeInteractions):
-        async def create(self, **kwargs):
-            if "tools" in kwargs:
-                return SimpleNamespace(outputs=[], output_text="", usage=None)
-            return SimpleNamespace(
-                output_text='[TOOL search_chunks({"query": "forever", "k": 10})]',
-                usage=SimpleNamespace(total_input_tokens=20, total_output_tokens=10),
-            )
-
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=AlwaysLeakyInteractions())),
+    # Persistent raw tool leakage only falls back to a safe grounded message
+    leaky = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content='[TOOL search_chunks({"query": "forever", "k": 10})]',
+                usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            ),
+            # Plain text without a citation trailer earns one resubmit request; it leaks again.
+            AIMessage(
+                content='[TOOL search_chunks({"query": "forever", "k": 10})]',
+                usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            ),
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (leaky, "nvidia/nemotron-3.5-lightning:free"))
     fallback_res = await agent.run_agentic_turn(
         project_uuid="p-dedup",
         user_uuid="u-1",
@@ -1738,35 +1729,38 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
     }
 
     # 3. research_mode="web" without SerpApi key emits explicit error trace step
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
     async def fake_scope(session, *, project_uuid, convo_uuid, request_excluded_docs=None):
         return (["d1"], [], {"d1": {"doc_uuid": "d1", "filename": "guide.md"}})
 
     monkeypatch.setattr(agent, "compute_source_scope", fake_scope)
-    monkeypatch.setattr(
-        graph_rag,
-        "retrieve_context",
-        lambda **kw: _async_val({"chunks": [], "graph": {"nodes": [], "relationships": [], "evidence_by_node": {}}, "embed_queries": 1}),
-    )
     monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
     monkeypatch.setattr(agent.settings, "openrouter_api_key", "or_dummy_key")
 
-    tool_prompts: list[str] = []
-
-    class WebTestInteractions:
-        async def create(self, **kwargs):
-            if "tools" in kwargs:
-                tool_prompts.append(kwargs["input"][0]["text"])
-                return SimpleNamespace(outputs=[], output_text="Done.", usage=None)
-            return SimpleNamespace(
-                output_text='Answered cleanly.\n<citations>{"chunk_ids": [], "node_uuids": [], "urls": []}</citations>',
-                usage=SimpleNamespace(total_input_tokens=10, total_output_tokens=5),
+    missing_model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Answered cleanly.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
             )
-
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=WebTestInteractions())),
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (missing_model, "nvidia/nemotron-3.5-lightning:free"))
 
     missing_key_res = await agent.run_agentic_turn(
         session=sess,  # type: ignore[arg-type]
@@ -1782,7 +1776,7 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
     assert missing_web_step["status"] == "error"
     assert "SerpApi" in missing_web_step["title"]
 
-    # 4. research_mode="web" WITH serp_api_key executes SerpApi upfront and notes [WEB SEARCH STATUS] in prompt
+    # 4. research_mode="web" WITH serp_api_key offers web_search tool and cites returned URL
     serp_queries: list[str] = []
 
     async def fake_route_web(session, *, user_uuid, project_uuid, query, **kwargs):
@@ -1794,23 +1788,35 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
             "queries_metered": 1,
         }
 
-    monkeypatch.setattr(agent, "route_and_execute_web_search", fake_route_web)
+    monkeypatch.setattr(chat_tools, "route_and_execute_web_search", fake_route_web)
 
-    class CitedWebInteractions(WebTestInteractions):
-        async def create(self, **kwargs):
-            if "tools" in kwargs:
-                tool_prompts.append(kwargs["input"][0]["text"])
-                return SimpleNamespace(outputs=[], output_text="Sufficient context.", usage=None)
-            return SimpleNamespace(
-                output_text='Unity 6 uses URP.\n<citations>{"chunk_ids": [], "node_uuids": [], "urls": ["https://docs.unity3d.com/6000.0/"]}</citations>',
-                usage=SimpleNamespace(total_input_tokens=25, total_output_tokens=15),
-            )
-
-    monkeypatch.setattr(
-        byok,
-        "_managed_client",
-        lambda: SimpleNamespace(aio=SimpleNamespace(interactions=CitedWebInteractions())),
+    cited_web_model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "web_search", "args": {"query": "Latest Unity 6 documentation"}, "id": "w-1"}],
+                usage_metadata={"input_tokens": 15, "output_tokens": 8, "total_tokens": 23},
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Unity 6 uses URP.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": ["https://docs.unity3d.com/6000.0/"],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-2",
+                    }
+                ],
+                usage_metadata={"input_tokens": 25, "output_tokens": 15, "total_tokens": 40},
+            ),
+        ]
     )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (cited_web_model, "nvidia/nemotron-3.5-lightning:free"))
     web_ok_res = await agent.run_agentic_turn(
         session=sess,  # type: ignore[arg-type]
         project_uuid="p1",
@@ -1823,7 +1829,7 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
     )
     assert serp_queries == ["Latest Unity 6 documentation"]
     assert web_ok_res["citations"]["urls"] == ["https://docs.unity3d.com/6000.0/"]
-    assert any("[WEB SEARCH STATUS]" in p for p in tool_prompts)
+    assert any(t.name == "web_search" for t in cited_web_model.bound_tools)
     clear_redacted_secrets_for_tests()
 
 
@@ -1972,16 +1978,11 @@ async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch)
         captured.append(("agent_turn", kw.get("serp_api_key"), kw.get("research_mode")))
         return {"answer": "ok", "citations": {}, "metrics": {}}
 
-    async def fake_stream_turn(**kw):
-        captured.append(("stream_turn", kw.get("serp_api_key"), kw.get("research_mode")))
-        yield {"event": "done", "data": {"answer": "ok"}}
-
     main.app.dependency_overrides[get_current_user] = override_user
     main.app.dependency_overrides[get_session] = override_sess
     monkeypatch.setattr(main, "create_research_run", fake_create_run)
     monkeypatch.setattr(main, "step_research_run", fake_step_run)
     monkeypatch.setattr(main, "run_agentic_turn", fake_agent_turn)
-    monkeypatch.setattr(main, "stream_agentic_turn", fake_stream_turn)
 
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as ac:
@@ -2000,26 +2001,12 @@ async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch)
             )
             assert r_step.status_code == 200
 
-            r_query = await ac.post(
-                f"/projects/{proj_id}/query",
-                headers=hdrs,
-                json={"query": "Find docs", "research_mode": "quick"},
-            )
-            assert r_query.status_code == 200
-
             r_msg = await ac.post(
                 f"/projects/{proj_id}/conversations/{convo_id}/messages",
                 headers=hdrs,
                 json={"query": "Search web", "research_mode": "web"},
             )
             assert r_msg.status_code == 200
-
-            r_stream = await ac.post(
-                f"/projects/{proj_id}/conversations/{convo_id}/messages/stream",
-                headers=hdrs,
-                json={"query": "Search web stream", "research_mode": "web"},
-            )
-            assert r_stream.status_code == 200
 
             # Legacy hyphenated header also still accepted
             r_legacy = await ac.post(
@@ -2034,9 +2021,7 @@ async def test_fastapi_x_serpapi_key_header_forwarded_across_routes(monkeypatch)
     assert captured == [
         ("create_run", "serp_header_value_123", None),
         ("step_run", "serp_header_value_123", {"serp_per_hour": 10, "serp_per_day": 25, "serp_per_month": 250}),
-        ("agent_turn", "serp_header_value_123", "quick"),
         ("agent_turn", "serp_header_value_123", "web"),
-        ("stream_turn", "serp_header_value_123", "web"),
         ("create_run", "serp_legacy_456", None),
     ]
 
@@ -2072,3 +2057,272 @@ async def test_deep_research_web_query_sanitization_and_answer_box_fallback():
     assert res[1]["url"] == "https://iso.org/29148"
 
 
+
+
+# ---------------------------------------------------------------------------
+# 10. Plan 1 Task 7 — Simple Agent Delegation & Contract Tests (D029)
+# ---------------------------------------------------------------------------
+
+
+async def test_turn_return_contract_keys(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Hey! How can I help?",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 12, "output_tokens": 8, "total_tokens": 20},
+            )
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
+
+    res = await agent.run_agentic_turn(
+        project_uuid="p1",
+        user_uuid="u1",
+        query="Hello brother what can you do?",
+        mode="managed",
+    )
+
+    expected_keys = {
+        "answer",
+        "message_uuid",
+        "human_message_uuid",
+        "convo_uuid",
+        "conversation_title",
+        "citations",
+        "rejected_citations",
+        "citation_details",
+        "artifacts",
+        "created_artifacts",
+        "chunks",
+        "graph",
+        "trace_steps",
+        "rewritten_query",
+        "mode",
+        "model",
+        "effort",
+        "source_scope",
+        "compaction",
+        "window",
+        "metrics",
+    }
+    assert expected_keys.issubset(set(res.keys()))
+    assert set(res["metrics"].keys()) == {
+        "embed_queries",
+        "llm_calls",
+        "tool_calls_used",
+        "input_tokens",
+        "output_tokens",
+    }
+    assert res["metrics"]["llm_calls"] == 1
+    assert res["metrics"]["tool_calls_used"] == 0
+    assert res["answer"] == "Hey! How can I help?"
+
+
+async def test_normal_mode_offers_no_web_tools(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Quick answer.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
+
+    await agent.run_agentic_turn(
+        project_uuid="p1",
+        user_uuid="u1",
+        query="Hi",
+        mode="managed",
+        research_mode="quick",
+        serp_api_key=None,
+    )
+
+    bound_names = {t.name for t in scripted.bound_tools}
+    assert "web_search" not in bound_names
+    assert "web_fetch" not in bound_names
+
+
+async def test_web_mode_with_serp_key_offers_web_tools(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Web ready.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
+
+    await agent.run_agentic_turn(
+        project_uuid="p1",
+        user_uuid="u1",
+        query="Latest Python release",
+        mode="managed",
+        research_mode="web",
+        serp_api_key="serp-test-key-999",
+    )
+
+    bound_names = {t.name for t in scripted.bound_tools}
+    assert "web_search" in bound_names
+    assert "web_fetch" in bound_names
+    clear_redacted_secrets_for_tests()
+
+
+async def test_byok_turn_never_persists_key(monkeypatch):
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    clear_redacted_secrets_for_tests()
+    secret_key = "sk-or-byok-supersecret-987654"
+    executed_params: list[dict] = []
+
+    class RecordingSession:
+        async def execute(self, stmt, params=None):
+            executed_params.append(dict(params or {}))
+            sql = " ".join(str(stmt).split())
+            if "FROM documents" in sql:
+                return FakeScalarResult(mappings_list=[])
+            if "FROM conversation_excluded_sources" in sql:
+                return FakeScalarResult(scalars_list=[])
+            if "SELECT summary, compacted_through_created_at" in sql:
+                return FakeScalarResult(mapping={"summary": None, "compacted_through_created_at": None, "compacted_message_count": 0, "compacted_at": None})
+            if "count(*) AS total_messages" in sql:
+                return FakeScalarResult(mapping={"total_messages": 0, "uncompacted_messages": 0, "uncompacted_chars": 0})
+            if "INSERT INTO messages" in sql:
+                return FakeScalarResult(one=str(uuid.uuid4()))
+            if "SELECT title FROM conversations" in sql:
+                return FakeScalarResult(mapping={"title": "Custom Title"})
+            return FakeScalarResult()
+
+        async def commit(self):
+            pass
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "BYOK answer.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "sub-1",
+                    }
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "custom/model"))
+    monkeypatch.setattr(agent, "compact_conversation", lambda *a, **kw: _async_val({"compacted": False}))
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", lambda *a, **kw: _async_val(set()))
+
+    await agent.run_agentic_turn(
+        session=RecordingSession(),  # type: ignore[arg-type]
+        project_uuid=str(uuid.uuid4()),
+        user_uuid=str(uuid.uuid4()),
+        convo_uuid=str(uuid.uuid4()),
+        query="Hello",
+        mode="byok",
+        byok_api_key=secret_key,
+    )
+
+    assert executed_params
+    for params in executed_params:
+        assert secret_key not in json.dumps(params, default=str)
+    clear_redacted_secrets_for_tests()
+
+
+async def test_rate_limit_after_retries_refunds_quota(monkeypatch):
+    from src.kc.core import llm as llm_mod
+    from tests.unit.fakes import ScriptedChatModel
+
+    async def fast_sleep(_s):
+        return None
+
+    monkeypatch.setattr(llm_mod.asyncio, "sleep", fast_sleep)
+
+    refunded: list[str] = []
+
+    async def fake_refund(session, event_uuid):
+        refunded.append(str(event_uuid))
+
+    monkeypatch.setattr(agent, "compute_source_scope", lambda *a, **kw: _async_val(([], [], {})))
+    monkeypatch.setattr(agent, "check_and_consume_quota", lambda *a, **kw: _async_val("ev-429-1"))
+    monkeypatch.setattr(agent, "refund_usage_event", fake_refund)
+
+    scripted = ScriptedChatModel(
+        responses=[
+            RuntimeError("429 Too Many Requests"),
+            RuntimeError("429 Too Many Requests"),
+            RuntimeError("429 Too Many Requests"),
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
+
+    with pytest.raises(RuntimeError, match="429"):
+        await agent.run_agentic_turn(
+            session=SimpleNamespace(),  # type: ignore[arg-type]
+            project_uuid="p1",
+            user_uuid="u1",
+            query="Hello",
+            mode="managed",
+            consume_quota=True,
+        )
+
+    assert refunded == ["ev-429-1"]
+    assert len(scripted.calls) == 3

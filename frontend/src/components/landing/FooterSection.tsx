@@ -76,7 +76,7 @@ export function FooterSection(): React.ReactElement {
               >
                 <BrandGlyph size={26} />
                 <span className="text-base font-semibold tracking-tight">
-                  Knowledge Cartographer
+                  CosmoGraph
                 </span>
               </Link>
               <p className="max-w-md text-sm text-muted-foreground">
@@ -84,8 +84,8 @@ export function FooterSection(): React.ReactElement {
                 questions across their files, verify exact page quotes, and keep
                 a shared map of decisions.
               </p>
-              <div className="mt-1 inline-flex w-fit max-w-full items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-1.5 font-mono text-xs text-muted-foreground">
-                <span className="truncate">
+              <div className="mt-1 inline-flex w-full min-w-0 max-w-full items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-1.5 font-mono text-xs text-muted-foreground sm:w-fit">
+                <span className="min-w-0 truncate">
                   git clone https://github.com/niranjan-op/The-Brain.git
                 </span>
                 <CopyButton
@@ -102,11 +102,11 @@ export function FooterSection(): React.ReactElement {
               <h3 className="text-xs font-semibold tracking-wide text-foreground">
                 Explore
               </h3>
-              <ul className="flex flex-col gap-2 list-none p-0 m-0 text-sm text-muted-foreground">
+              <ul className="flex flex-col gap-1 list-none p-0 m-0 text-sm text-muted-foreground sm:gap-2">
                 <li>
                   <a
                     href="#pipeline"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     How it works
                   </a>
@@ -114,7 +114,7 @@ export function FooterSection(): React.ReactElement {
                 <li>
                   <a
                     href="#intelligence"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Meet Rustin
                   </a>
@@ -122,7 +122,7 @@ export function FooterSection(): React.ReactElement {
                 <li>
                   <a
                     href="#walkthrough"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Tutorial
                   </a>
@@ -130,7 +130,7 @@ export function FooterSection(): React.ReactElement {
                 <li>
                   <a
                     href="#deep-research"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Deep Research
                   </a>
@@ -138,7 +138,7 @@ export function FooterSection(): React.ReactElement {
                 <li>
                   <a
                     href="#faq"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     FAQ
                   </a>
@@ -153,11 +153,11 @@ export function FooterSection(): React.ReactElement {
               <h3 className="text-xs font-semibold tracking-wide text-foreground">
                 Product
               </h3>
-              <ul className="flex flex-col gap-2 list-none p-0 m-0 text-sm text-muted-foreground">
+              <ul className="flex flex-col gap-1 list-none p-0 m-0 text-sm text-muted-foreground sm:gap-2">
                 <li>
                   <Link
                     to="/login"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Sign in
                   </Link>
@@ -165,7 +165,7 @@ export function FooterSection(): React.ReactElement {
                 <li>
                   <Link
                     to="/projects"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Projects Workspace
                   </Link>
@@ -175,7 +175,7 @@ export function FooterSection(): React.ReactElement {
                     href="https://github.com/niranjan-op/The-Brain"
                     target="_blank"
                     rel="noreferrer"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     GitHub Repository
                   </a>
@@ -185,7 +185,7 @@ export function FooterSection(): React.ReactElement {
                     href="https://github.com/niranjan-op/The-Brain/blob/main/LICENSE"
                     target="_blank"
                     rel="noreferrer"
-                    className="no-underline transition-colors hover:text-foreground"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     MIT License
                   </a>
@@ -196,7 +196,7 @@ export function FooterSection(): React.ReactElement {
 
           <Separator className="my-8 bg-border" />
 
-          <div className="flex flex-wrap items-center justify-between gap-3 font-mono text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
             <span>MIT License · &copy; 2026 Niranjan Gadgil</span>
             <div className="flex flex-wrap items-center gap-4">
               <LastUpdatedBadge />

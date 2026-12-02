@@ -1,22 +1,47 @@
 """Versioned workspace artifacts (architecture_plan, adr, prd, report, diagram, other) grounded in chunks & graph (T099)."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
 import hashlib
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from typing import Any, Literal
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
-from src.kc.core.llm import call_with_retries, scrub_secrets
-from src.kc.modules.chat.byok import get_turn_llm_client, resolve_model_name
+from src.kc.core.db import SessionLocal
+from src.kc.core.llm import scrub_secrets
+from src.kc.core.models import ainvoke_metered, chat_model_for_request, message_text
+from src.kc.modules.chat.conversations import compute_source_scope
 from src.kc.modules.graph.read_tools import invalidate_allowed_nodes_cache
 from src.kc.modules.ingestion.embedder import EMBED_DIMS
+from src.kc.modules.ingestion.parsers.parse import (
+    JobCancelledError,
+    is_cancel_requested,
+    set_job_stage,
+)
+from src.kc.modules.ingestion.parsers.parse import (
+    complete as complete_job,
+)
+from src.kc.modules.ingestion.parsers.parse import (
+    fail as fail_job,
+)
+from src.kc.modules.ingestion.parsers.parse import (
+    mark_cancelled as mark_job_cancelled,
+)
 from src.kc.modules.search import graph_rag
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    consume_global_resource,
+    usd_to_micros,
+)
 from src.kc.modules.usage.service import check_and_consume_quota
 
 logger = logging.getLogger(__name__)
@@ -29,15 +54,106 @@ ARTIFACT_TYPE_MAP: dict[str, str] = {
     "diagram": "diagram",
     "mermaid": "diagram",
     "markdown": "other",
+    "document": "other",
+    "doc": "other",
+    "file": "other",
+    "text": "other",
+    "txt": "other",
+    "md": "other",
+    "pdf": "other",
+    "docx": "other",
     "other": "other",
 }
 
+ARTIFACT_FORMAT_MAP: dict[str, Literal["txt", "md", "pdf", "docx"]] = {
+    "txt": "txt",
+    "text": "txt",
+    "plain": "txt",
+    "md": "md",
+    "markdown": "md",
+    "pdf": "pdf",
+    "docx": "docx",
+    "doc": "docx",
+    "word": "docx",
+}
 
-def normalize_artifact_type(artifact_type: str) -> str:
-    key = artifact_type.strip().lower()
+_TITLE_LEAD_IN_RE = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:create|generate|write|draft|build|make|prepare|produce|compile|export|save)\s+"
+    r"(?:me\s+)?(?:a|an|the)?\s*"
+    r"(?:(?:detailed|comprehensive|concise|brief|short|full|complete|new|downloadable)\s+)*"
+    r"(?:(?:txt|text|md|markdown|pdf|docx|word)\s+)?"
+    r"(?:document|doc|file|artifact|report|summary|guide|plan|spec|specification|brief|notes?)\s*"
+    r"(?:about|on|for|of|covering|regarding|summarizing|explaining|detailing)?\s*",
+    re.IGNORECASE,
+)
+
+_TITLE_FORMAT_TAIL_RE = re.compile(
+    r"\s+(?:as|in|to)\s+(?:a\s+|an\s+)?(?:\.?txt|\.?md|\.?pdf|\.?docx|text|plain\s+text|markdown|word(?:\s+doc(?:ument)?)?)(?:\s+format|\s+file)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def normalize_artifact_type(artifact_type: str | None) -> str:
+    key = (artifact_type or "document").strip().lower()
+    if not key:
+        return "other"
     if key not in ARTIFACT_TYPE_MAP:
         raise ValueError(f"Unsupported artifact_type: {artifact_type!r}")
     return ARTIFACT_TYPE_MAP[key]
+
+
+def normalize_artifact_format(preferred_format: str | None) -> Literal["txt", "md", "pdf", "docx"]:
+    key = (preferred_format or "md").strip().lstrip(".").lower()
+    if not key:
+        return "md"
+    if key not in ARTIFACT_FORMAT_MAP:
+        raise ValueError(f"Unsupported artifact format: {preferred_format!r}. Choose one of: txt, md, pdf, docx.")
+    return ARTIFACT_FORMAT_MAP[key]
+
+
+def derive_artifact_title(prompt: str, explicit_title: str | None = None) -> str:
+    """Return `explicit_title` when non-empty, otherwise derive a clean concise title from `prompt`."""
+    if explicit_title and explicit_title.strip():
+        return " ".join(explicit_title.strip().split())[:120]
+    cleaned = " ".join((prompt or "").strip().split())
+    if not cleaned:
+        return "Project Document"
+    first_line = cleaned.splitlines()[0].strip()
+    stripped = _TITLE_LEAD_IN_RE.sub("", first_line).strip()
+    stripped = _TITLE_FORMAT_TAIL_RE.sub("", stripped).strip()
+    candidate = stripped or first_line
+    candidate = re.sub(r"^[\"'`#*\-\s:]+|[\"'`\s.!?;:,]+$", "", candidate).strip()
+    words = candidate.split()
+    if len(words) > 8:
+        candidate = " ".join(words[:8])
+    if len(candidate) > 72:
+        candidate = candidate[:72].rsplit(" ", 1)[0].strip() or candidate[:72].strip()
+    if not candidate:
+        return "Project Document"
+    first_word = candidate.split()[0]
+    if any(ch.isupper() for ch in first_word):
+        return candidate
+    return candidate[0].upper() + candidate[1:]
+
+
+def _extract_preferred_format(source_refs: Any, fallback: str = "md") -> Literal["txt", "md", "pdf", "docx"]:
+    if isinstance(source_refs, str):
+        try:
+            source_refs = json.loads(source_refs)
+        except (ValueError, TypeError):
+            source_refs = {}
+    if isinstance(source_refs, dict):
+        raw = source_refs.get("preferred_format") or source_refs.get("format")
+        if raw:
+            try:
+                return normalize_artifact_format(str(raw))
+            except ValueError:
+                pass
+    try:
+        return normalize_artifact_format(fallback)
+    except ValueError:
+        return "md"
 
 
 async def generate_project_artifact(
@@ -45,93 +161,159 @@ async def generate_project_artifact(
     *,
     project_uuid: str,
     user_uuid: str,
-    artifact_type: str,
-    title: str,
+    artifact_type: str | None = "document",
+    title: str | None = None,
     instructions: str = "",
+    preferred_format: str | None = "md",
+    prewritten_content: str | None = None,
     convo_uuid: str | None = None,
     artifact_uuid: str | None = None,
     mode: Literal["managed", "byok"] = "managed",
     byok_api_key: str | None = None,
     base_url: str | None = None,
-    model: str | None = None,
+    model: BaseChatModel | str | None = None,
     consume_quota: bool = True,
+    excluded_docs: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Generate a structured Markdown artifact citing retrieved chunks and graph nodes,
+    """Generate a structured document artifact citing retrieved chunks and graph nodes,
     and persist it as v1 or the next incremented version in `artifacts` + `artifact_versions`."""
     norm_type = normalize_artifact_type(artifact_type)
-    clean_title = title.strip()
-    if not clean_title:
-        raise ValueError("Artifact title must not be empty")
+    norm_format = normalize_artifact_format(preferred_format)
+    clean_instructions = (instructions or "").strip()
+    explicit_title = (title or "").strip()
+    if not explicit_title and not clean_instructions and not (prewritten_content or "").strip():
+        raise ValueError("Provide a prompt or title to generate a document")
+    clean_title = derive_artifact_title(clean_instructions or (prewritten_content or ""), explicit_title)
+    assert_not_shutdown_sync()
 
-    llm_client = get_turn_llm_client(mode=mode, byok_api_key=byok_api_key, base_url=base_url)
-    resolved_model = resolve_model_name(model)
-
-    if consume_quota and mode == "managed":
-        await check_and_consume_quota(
-            session,
-            user_uuid=str(user_uuid),
-            project_uuid=str(project_uuid),
-            kind="llm_call",
-            amount=1,
-        )
-
-    search_q = f"{clean_title} {instructions}".strip()
-    ctx = await graph_rag.retrieve_context(
-        project_uuid=str(project_uuid),
-        query=search_q,
-        convo_uuid=str(convo_uuid) if convo_uuid else None,
-        k_chunks=10,
-        k_nodes=8,
-        search_mode="hybrid",
-        use_graph=True,
-    )
-    chunks = list(ctx.get("chunks") or [])
-    graph = dict(ctx.get("graph") or {})
-    chunk_ids = [str(c["chunk_id"]) for c in chunks if c.get("chunk_id")]
-    node_uuids = [str(n["node_uuid"]) for n in (graph.get("nodes") or []) if n.get("node_uuid")]
-
-    formatted_ctx = graph_rag.format_context_within_budget(chunks, graph)
-    prompt = (
-        f"Artifact Type: {norm_type}\nTitle: {clean_title}\n"
-        + (f"Instructions: {instructions.strip()}\n\n" if instructions.strip() else "\n")
-        + formatted_ctx
-    )
-
-    content = ""
-    try:
-        async def _call() -> Any:
-            return await llm_client.aio.interactions.create(
-                model=resolved_model,
-                system_instruction=(
-                    "Generate a crisp, comprehensive, production-grade Markdown technical artifact grounded "
-                    "strictly in the provided document chunks and architectural context. Reference source "
-                    "documents naturally with their section, page, and paragraph numbers (e.g., `(p. 2, ¶ 1)`) "
-                    "and never expose raw internal UUIDs or say 'Knowledge Graph'. Include a Mermaid diagram "
-                    "when appropriate for architecture_plan or diagram artifacts."
-                ),
-                input=[{"type": "text", "text": prompt}],
-                store=False,
-                stream=False,
-            )
-
-        interaction = await call_with_retries(_call)
-        content = (getattr(interaction, "output_text", "") or "").strip()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Artifact LLM call fell back to deterministic template: %s", scrub_secrets(str(exc)))
+    chunk_ids: list[str] = []
+    node_uuids: list[str] = []
+    content = (prewritten_content or "").strip()
+    resolved_model: str = model if isinstance(model, str) and model.strip() else settings.chat_model
 
     if not content:
-        node_lines = "\n".join(
-            f"- **{n.get('type')}: {n.get('name')}** ({n.get('status')}) — {n.get('summary') or ''}"
-            for n in (graph.get("nodes") or [])[:8]
+        if isinstance(model, BaseChatModel):
+            chat_model = model
+            resolved_model = getattr(model, "model_name", None) or getattr(model, "model", None) or settings.chat_model
+        else:
+            chat_model, resolved_model = chat_model_for_request(
+                mode=mode,
+                model=model,
+                byok_api_key=byok_api_key,
+                base_url=base_url,
+                tier="light",
+            )
+
+        quota_event_uuid: str | None = None
+        if mode == "managed":
+            if consume_quota:
+                quota_event_uuid = await check_and_consume_quota(
+                    session,
+                    user_uuid=str(user_uuid),
+                    project_uuid=str(project_uuid),
+                    kind="llm_call",
+                    amount=1,
+                )
+            else:
+                await consume_global_resource(
+                    session,
+                    kind="llm_call",
+                    amount=1,
+                    cap=settings.global_daily_llm_calls,
+                    cost_micros=usd_to_micros(settings.llm_min_cost_per_call_usd),
+                )
+            # Release row locks on `usage` immediately so the LLM call never holds an
+            # open transaction blocking global_daily_limit_middleware or other requests.
+            if hasattr(session, "commit"):
+                await session.commit()
+
+        # Source scope (D022/D023) is computed here, not trusted from callers, so every path
+        # (agent tool, API route, background job) honours unticked documents.
+        scope_excluded = list(excluded_docs or [])
+        if hasattr(session, "execute"):
+            _, scope_excluded, _ = await compute_source_scope(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(convo_uuid) if convo_uuid else None,
+                request_excluded_docs=scope_excluded or None,
+            )
+
+        search_q = f"{clean_title} {clean_instructions}".strip()
+        ctx = await graph_rag.retrieve_context(
+            project_uuid=str(project_uuid),
+            query=search_q,
+            convo_uuid=str(convo_uuid) if convo_uuid else None,
+            k_chunks=10,
+            k_nodes=8,
+            search_mode="hybrid",
+            use_graph=True,
+            excluded_docs=scope_excluded or None,
         )
-        content = (
-            f"# {clean_title}\n\n"
-            f"_Type: `{norm_type}`_\n\n"
-            + (f"## Context\n{instructions.strip()}\n\n" if instructions.strip() else "")
-            + f"## Grounded Graph Elements\n{node_lines or '- No graph nodes retrieved'}\n"
+        chunks = list(ctx.get("chunks") or [])
+        graph = dict(ctx.get("graph") or {})
+        chunk_ids = [str(c["chunk_id"]) for c in chunks if c.get("chunk_id")]
+        node_uuids = [str(n["node_uuid"]) for n in (graph.get("nodes") or []) if n.get("node_uuid")]
+
+        formatted_ctx = graph_rag.format_context_within_budget(chunks, graph)
+        prompt = (
+            f"Title: {clean_title}\n"
+            f"Target Export Format: .{norm_format}\n"
+            + (f"Prompt / Instructions: {clean_instructions}\n\n" if clean_instructions else "\n")
+            + formatted_ctx
         )
 
-    source_refs = {"chunk_ids": chunk_ids, "node_uuids": node_uuids}
+        try:
+            art_sys = (
+                "You are Rustin AI, a sharp, warm, technically rigorous thinking partner and document author. "
+                "Write a clean, well-structured Markdown document grounded strictly in the provided project "
+                "passages and context (and clearly noting any gaps when information is unavailable). "
+                "Always name the exact technical terms, acronyms, and mechanisms first, then clarify them "
+                "in plain language using concise, accurate analogies—never dilute technical concepts into "
+                "vague layman-only prose. Reference source documents naturally with their section, page, "
+                "and paragraph numbers (e.g., `(design.pdf, p. 2, ¶ 1)`), never expose raw internal UUIDs or "
+                "CosmoGraph's underlying database, vector, or graph infrastructure vendor names, "
+                "use clean headings, bullet lists, and tables that render cleanly to .txt, .md, .pdf, and .docx, "
+                "and close with a `## Breaking Down Every Point in Detail` section when covering complex technical topics."
+            )
+            msg = await ainvoke_metered(
+                chat_model,
+                [
+                    SystemMessage(content=art_sys),
+                    HumanMessage(content=prompt),
+                ],
+                session=None,
+            )
+            content = message_text(msg).strip()
+        except (asyncio.CancelledError, AppShutdownError):
+            if quota_event_uuid is not None:
+                try:
+                    from src.kc.modules.usage.service import refund_usage_event
+
+                    await refund_usage_event(session, quota_event_uuid)
+                    if hasattr(session, "commit"):
+                        await session.commit()
+                except Exception as refund_exc:  # noqa: BLE001
+                    logger.warning("Artifact quota refund failed: %s", scrub_secrets(str(refund_exc)))
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Artifact LLM call fell back to deterministic template: %s", scrub_secrets(str(exc)))
+
+        if not content:
+            node_lines = "\n".join(
+                f"- **{n.get('type')}: {n.get('name')}** ({n.get('status')}) — {n.get('summary') or ''}"
+                for n in (graph.get("nodes") or [])[:8]
+            )
+            content = (
+                f"# {clean_title}\n\n"
+                + (f"## Overview\n{clean_instructions}\n\n" if clean_instructions else "")
+                + f"## Grounded Project Elements\n{node_lines or '- No project elements retrieved'}\n"
+            )
+
+    source_refs: dict[str, Any] = {
+        "chunk_ids": chunk_ids,
+        "node_uuids": node_uuids,
+        "preferred_format": norm_format,
+    }
 
     if artifact_uuid is None:
         art_row = (
@@ -192,19 +374,26 @@ async def generate_project_artifact(
         },
     )
 
+    created_at_val = art_row.get("created_at")
+    updated_at_val = art_row.get("updated_at")
     return {
         "artifact_uuid": resolved_art_uuid,
         "project_uuid": str(art_row["project_uuid"]),
         "convo_uuid": str(art_row["convo_uuid"]) if art_row.get("convo_uuid") else None,
+        "created_by": str(user_uuid),
         "type": art_row["type"],
         "title": art_row["title"],
         "status": art_row["status"],
+        "format": norm_format,
+        "preferred_format": norm_format,
         "version": version,
         "current_version": int(art_row["current_version"]),
         "content": content,
         "source_refs": source_refs,
         "model": resolved_model,
         "mode": mode,
+        "created_at": created_at_val.isoformat() if hasattr(created_at_val, "isoformat") else None,
+        "updated_at": updated_at_val.isoformat() if hasattr(updated_at_val, "isoformat") else None,
     }
 
 
@@ -213,31 +402,43 @@ async def list_project_artifacts(session: AsyncSession, *, project_uuid: str) ->
         await session.execute(
             text(
                 """
-                SELECT artifact_uuid, project_uuid, convo_uuid, created_by, type, title,
-                       status, current_version, created_at, updated_at
-                FROM artifacts
-                WHERE project_uuid = :p AND deleted_at IS NULL
-                ORDER BY updated_at DESC
+                SELECT a.artifact_uuid, a.project_uuid, a.convo_uuid, a.created_by, a.type, a.title,
+                       a.status, a.current_version, a.created_at, a.updated_at,
+                       (
+                           SELECT av.source_refs->>'preferred_format'
+                           FROM artifact_versions av
+                           WHERE av.artifact_uuid = a.artifact_uuid
+                           ORDER BY av.version DESC
+                           LIMIT 1
+                       ) AS preferred_format
+                FROM artifacts a
+                WHERE a.project_uuid = :p AND a.deleted_at IS NULL
+                ORDER BY a.updated_at DESC
                 """
             ),
             {"p": str(project_uuid)},
         )
     ).mappings().all()
-    return [
-        {
-            "artifact_uuid": str(r["artifact_uuid"]),
-            "project_uuid": str(r["project_uuid"]),
-            "convo_uuid": str(r["convo_uuid"]) if r["convo_uuid"] else None,
-            "created_by": str(r["created_by"]),
-            "type": r["type"],
-            "title": r["title"],
-            "status": r["status"],
-            "current_version": int(r["current_version"]),
-            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
-            "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        pref_fmt = _extract_preferred_format({"preferred_format": r.get("preferred_format")})
+        out.append(
+            {
+                "artifact_uuid": str(r["artifact_uuid"]),
+                "project_uuid": str(r["project_uuid"]),
+                "convo_uuid": str(r["convo_uuid"]) if r["convo_uuid"] else None,
+                "created_by": str(r["created_by"]),
+                "type": r["type"],
+                "title": r["title"],
+                "status": r["status"],
+                "format": pref_fmt,
+                "preferred_format": pref_fmt,
+                "current_version": int(r["current_version"]),
+                "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
+            }
+        )
+    return out
 
 
 async def get_artifact_detail(
@@ -276,6 +477,7 @@ async def get_artifact_detail(
         )
     ).mappings().all()
 
+    pref_fmt = _extract_preferred_format(ver_rows[0]["source_refs"] if ver_rows else None)
     return {
         "artifact_uuid": str(art["artifact_uuid"]),
         "project_uuid": str(art["project_uuid"]),
@@ -283,6 +485,8 @@ async def get_artifact_detail(
         "type": art["type"],
         "title": art["title"],
         "status": art["status"],
+        "format": pref_fmt,
+        "preferred_format": pref_fmt,
         "current_version": int(art["current_version"]),
         "versions": [
             {
@@ -334,9 +538,10 @@ def build_artifact_export(detail: dict[str, Any]) -> Any:
     content = str(latest.get("content") or "").strip()
     title = str(detail.get("title") or "Project Artifact")
     art_type = str(detail.get("type") or "other")
+    type_label = "Document" if art_type in ("other", "document") else f"Artifact ({art_type})"
     ver_num = int(latest.get("version") or detail.get("current_version") or 1)
     exported = datetime.now(UTC).strftime("%d %b %Y")
-    meta = f"Artifact ({art_type}) · v{ver_num} · Exported {exported} · Model: {latest.get('model') or 'managed'}"
+    meta = f"{type_label} · v{ver_num} · Exported {exported} · Model: {latest.get('model') or 'managed'}"
     return ExportDocument(
         title=title,
         meta=meta,
@@ -476,3 +681,129 @@ async def add_artifact_to_knowledge_base(
         "created_at": created_at_val.isoformat() if hasattr(created_at_val, "isoformat") else None,
         "chunks_indexed": len(chunks),
     }
+
+
+# ---------------------------------------------------------------------------
+# Durable Background Artifact Jobs (Queue Worker + Detached BYOK Runner)
+# ---------------------------------------------------------------------------
+
+
+class _ArtifactTaskRegistry:
+    def __init__(self) -> None:
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def start(self, job_id: str, coro) -> asyncio.Task[None]:
+        key = str(job_id)
+        task = asyncio.create_task(coro)
+        self._tasks[key] = task
+
+        def _cleanup(_t: asyncio.Task[None]) -> None:
+            if self._tasks.get(key) is _t:
+                self._tasks.pop(key, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    def cancel(self, job_id: str) -> bool:
+        task = self._tasks.get(str(job_id))
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def shutdown(self) -> None:
+        active = [t for t in self._tasks.values() if not t.done()]
+        for t in active:
+            t.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+
+
+artifact_task_registry = _ArtifactTaskRegistry()
+
+
+async def run_artifact_job(job: dict[str, Any]) -> None:
+    """Postgres worker handler (`HANDLERS['artifact']`) for durable managed artifact generation."""
+    job_id = str(job.get("job_id")) if job.get("job_id") else None
+    if job_id and await is_cancel_requested(job_id):
+        raise JobCancelledError("Artifact generation cancelled by user.")
+    payload = job.get("payload") or {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    if job_id:
+        await set_job_stage(job_id, "synthesizing")
+    async with SessionLocal() as session:
+        await generate_project_artifact(
+            session,
+            project_uuid=str(job["project_uuid"]),
+            user_uuid=str(job["user_uuid"]),
+            artifact_type=str(payload.get("artifact_type") or "document"),
+            title=payload.get("title"),
+            instructions=str(payload.get("prompt") or payload.get("instructions") or ""),
+            preferred_format=str(payload.get("format") or payload.get("preferred_format") or "md"),
+            convo_uuid=str(payload["convo_uuid"]) if payload.get("convo_uuid") else None,
+            artifact_uuid=str(payload["artifact_uuid"]) if payload.get("artifact_uuid") else None,
+            mode="managed",
+            base_url=payload.get("base_url"),
+            model=payload.get("model"),
+        )
+        if job_id and await is_cancel_requested(job_id):
+            await session.rollback()
+            raise JobCancelledError("Artifact generation cancelled by user.")
+        await session.commit()
+
+
+def launch_detached_artifact_job(
+    *,
+    job_id: str,
+    project_uuid: str,
+    user_uuid: str,
+    artifact_type: str | None = "document",
+    title: str | None = None,
+    instructions: str = "",
+    preferred_format: str | None = "md",
+    convo_uuid: str | None = None,
+    artifact_uuid: str | None = None,
+    mode: Literal["managed", "byok"] = "managed",
+    byok_api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> asyncio.Task[None]:
+    """Run an artifact synthesis task detached from the HTTP request (used for BYOK or local fallback)."""
+
+    async def _runner() -> None:
+        try:
+            await set_job_stage(job_id, "synthesizing")
+            async with SessionLocal() as session:
+                await generate_project_artifact(
+                    session,
+                    project_uuid=project_uuid,
+                    user_uuid=user_uuid,
+                    artifact_type=artifact_type,
+                    title=title,
+                    instructions=instructions,
+                    preferred_format=preferred_format,
+                    convo_uuid=convo_uuid,
+                    artifact_uuid=artifact_uuid,
+                    mode=mode,
+                    byok_api_key=byok_api_key,
+                    base_url=base_url,
+                    model=model,
+                )
+                if await is_cancel_requested(job_id):
+                    await session.rollback()
+                    raise JobCancelledError("Artifact generation cancelled by user.")
+                await session.commit()
+            await complete_job(job_id)
+        except (asyncio.CancelledError, JobCancelledError):
+            try:
+                await mark_job_cancelled(job_id, "Cancelled by user")
+            except Exception as cancel_exc:  # noqa: BLE001
+                logger.warning("Could not mark artifact job %s cancelled: %s", job_id, scrub_secrets(str(cancel_exc)))
+        except Exception as exc:  # noqa: BLE001
+            try:
+                await fail_job(job_id, scrub_secrets(str(exc)))
+            except Exception as fail_exc:  # noqa: BLE001
+                logger.warning("Could not mark artifact job %s failed: %s", job_id, scrub_secrets(str(fail_exc)))
+
+    return artifact_task_registry.start(job_id, _runner())

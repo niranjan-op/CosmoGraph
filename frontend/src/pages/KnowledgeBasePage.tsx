@@ -9,13 +9,14 @@ import {
   DownloadIcon,
   FileSpreadsheetIcon,
   FileTextIcon,
+  GitBranchIcon,
   ImageIcon,
   LayersIcon,
   MessageSquareIcon,
   MoonIcon,
+  NetworkIcon,
   PlusIcon,
   SearchIcon,
-  ShieldCheckIcon,
   SunIcon,
   Trash2Icon,
   UploadIcon,
@@ -29,7 +30,6 @@ import {
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
-import { useSiteSearch } from '../components/shared/SiteSearchModal'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import {
@@ -56,18 +56,24 @@ import { useAuth } from '../lib/auth'
 import {
   SUPPORTED_EXTENSIONS,
   addArtifactToKbApi,
+  cancelJobApi,
   checkDocumentConflictsApi,
   deleteDocumentApi,
   exportArtifactApi,
   fetchDocumentChunksApi,
+  fetchKnowledgeBaseStatsApi,
   fetchProjectArtifactsApi,
   fetchProjectDocumentsApi,
+  fetchProjectJobsApi,
   getEffectiveIdToken,
   type ArtifactExportFormat,
   type ArtifactRecord,
   type DocumentChunkRecord,
+  type JobStatusRecord,
+  type KnowledgeBaseStatsRecord,
 } from '../lib/api'
 import {
+  enqueueWorkspaceDocuments,
   loadWorkspaceState,
   mapApiDocumentToWorkspace,
   runThemeViewTransition,
@@ -76,7 +82,6 @@ import {
   subscribeAppTheme,
   syncProjectsWithBackend,
   syncProjectWorkspaceData,
-  uploadWorkspaceDocument,
   type WorkspaceDocument,
 } from '../lib/workspaceStore'
 import { cn } from '../lib/utils'
@@ -87,7 +92,6 @@ export function KnowledgeBasePage(): React.ReactElement {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
   const { user } = useAuth()
-  const { setOpen: setSiteSearchOpen } = useSiteSearch()
 
   const [store, setStore] = useState(() => loadWorkspaceState())
   const [loading, setLoading] = useState(true)
@@ -100,9 +104,11 @@ export function KnowledgeBasePage(): React.ReactElement {
   const [searchQuery, setSearchQuery] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<DocCategoryFilter>('all')
 
-  // Upload state
+  // Upload & background jobs state
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
 
   // Passage Inspector modal state
   const [inspectorOpen, setInspectorOpen] = useState(false)
@@ -132,6 +138,9 @@ export function KnowledgeBasePage(): React.ReactElement {
   // Project artifacts (can be promoted into Knowledge Base)
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([])
   const [promotingArtifactId, setPromotingArtifactId] = useState<string | null>(null)
+
+  // Real Knowledge Graph & corpus stats
+  const [kbStats, setKbStats] = useState<KnowledgeBaseStatsRecord | null>(null)
 
   const updateStore = (updater: (prev: typeof store) => typeof store): void => {
     setStore((prev) => {
@@ -221,14 +230,22 @@ export function KnowledgeBasePage(): React.ReactElement {
           return
         }
 
-        const [{ documents: mappedDocs, conversations: mappedConvos }, artList] =
-          await Promise.all([
-            syncProjectWorkspaceData(token, projectId),
-            fetchProjectArtifactsApi(token, projectId).catch(() => []),
-          ])
+        const [
+          { documents: mappedDocs, conversations: mappedConvos },
+          artList,
+          jobList,
+          statsData,
+        ] = await Promise.all([
+          syncProjectWorkspaceData(token, projectId),
+          fetchProjectArtifactsApi(token, projectId).catch(() => []),
+          fetchProjectJobsApi(token, projectId, true).catch(() => []),
+          fetchKnowledgeBaseStatsApi(token, projectId).catch(() => null),
+        ])
         if (cancelled) return
 
         setArtifacts(artList)
+        setActiveJobs(jobList)
+        setKbStats(statsData)
         updateStore((prev) => ({
           ...prev,
           documents: [
@@ -260,17 +277,25 @@ export function KnowledgeBasePage(): React.ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, user?.idToken])
 
-  // Poll while documents are processing
+  // Poll while documents or background jobs are active
   useEffect(() => {
-    if (!projectId || !hasInFlightDocs) return undefined
+    if (!projectId || (!hasInFlightDocs && activeJobs.length === 0)) {
+      return undefined
+    }
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) return undefined
     let cancelled = false
     const timer = window.setInterval(() => {
-      void fetchProjectDocumentsApi(token, projectId)
-        .then((apiDocs) => {
+      void Promise.all([
+        fetchProjectDocumentsApi(token, projectId),
+        fetchProjectJobsApi(token, projectId, true).catch(() => []),
+        fetchKnowledgeBaseStatsApi(token, projectId).catch(() => null),
+      ])
+        .then(([apiDocs, jobs, statsData]) => {
           if (cancelled) return
           const mapped = apiDocs.map(mapApiDocumentToWorkspace)
+          setActiveJobs(jobs)
+          if (statsData) setKbStats(statsData)
           updateStore((prev) => ({
             ...prev,
             documents: [
@@ -279,14 +304,14 @@ export function KnowledgeBasePage(): React.ReactElement {
             ],
           }))
         })
-        .catch(() => {})
+        .catch(() => { })
     }, 2500)
     return () => {
       cancelled = true
       window.clearInterval(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, hasInFlightDocs, user?.idToken])
+  }, [projectId, hasInFlightDocs, activeJobs.length, user?.idToken])
 
   const filteredDocuments = useMemo(() => {
     return allProjectDocuments.filter((doc) => {
@@ -341,32 +366,63 @@ export function KnowledgeBasePage(): React.ReactElement {
     setUploading(true)
     setStatusBanner(null)
     try {
-      const uploadedDocs: WorkspaceDocument[] = []
-      for (const file of Array.from(files)) {
-        const doc = await uploadWorkspaceDocument(
-          user?.idToken,
-          user?.uid || 'dev_user_1',
-          project.project_uuid,
-          file,
-          (statusText) => setStatusBanner({ kind: 'ok', text: statusText }),
-        )
-        uploadedDocs.push(doc)
+      const { uploaded, errors } = await enqueueWorkspaceDocuments(
+        user?.idToken,
+        project.project_uuid,
+        Array.from(files),
+        (statusText) => setStatusBanner({ kind: 'ok', text: statusText }),
+      )
+
+      const token = getEffectiveIdToken(user?.idToken)
+      if (token) {
+        const [apiDocs, jobs, statsData] = await Promise.all([
+          fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
+          fetchProjectJobsApi(token, project.project_uuid, true).catch(() => null),
+          fetchKnowledgeBaseStatsApi(token, project.project_uuid).catch(() => null),
+        ])
+        if (jobs) setActiveJobs(jobs)
+        if (statsData) setKbStats(statsData)
+        if (apiDocs) {
+          const mapped = apiDocs.map(mapApiDocumentToWorkspace)
+          updateStore((prev) => ({
+            ...prev,
+            documents: [
+              ...mapped,
+              ...prev.documents.filter(
+                (d) => d.project_uuid !== project.project_uuid,
+              ),
+            ],
+          }))
+        }
+      } else if (uploaded.length > 0) {
+        updateStore((prev) => ({
+          ...prev,
+          documents: [
+            ...uploaded,
+            ...prev.documents.filter(
+              (existing) =>
+                !uploaded.some((u) => u.doc_uuid === existing.doc_uuid),
+            ),
+          ],
+        }))
       }
 
-      updateStore((prev) => ({
-        ...prev,
-        documents: [
-          ...uploadedDocs,
-          ...prev.documents.filter(
-            (existing) => !uploadedDocs.some((u) => u.doc_uuid === existing.doc_uuid),
-          ),
-        ],
-      }))
-
-      setStatusBanner({
-        kind: 'ok',
-        text: `Indexed ${uploadedDocs.map((d) => d.filename).join(', ')} into Vector RAG and the Knowledge Graph.`,
-      })
+      if (errors.length > 0 && uploaded.length === 0) {
+        setStatusBanner({
+          kind: 'err',
+          text: errors.join(' '),
+        })
+      } else if (errors.length > 0) {
+        setStatusBanner({
+          kind: 'err',
+          text: `Queued ${uploaded.map((d) => d.filename).join(', ')}. Some files could not be uploaded: ${errors.join(' ')}`,
+        })
+      } else if (uploaded.length > 0) {
+        setStatusBanner({
+          kind: 'ok',
+          text: `Queued ${uploaded.map((d) => d.filename).join(', ')} for background indexing. Processing continues even if you refresh or leave this page.`,
+        })
+      }
     } catch (err) {
       setStatusBanner({
         kind: 'err',
@@ -374,6 +430,48 @@ export function KnowledgeBasePage(): React.ReactElement {
       })
     } finally {
       setUploading(false)
+    }
+  }
+
+  const handleCancelJob = async (jobId: string): Promise<void> => {
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token || !project) return
+    setCancellingJobId(jobId)
+    try {
+      await cancelJobApi(token, jobId)
+      const [apiDocs, jobs, statsData] = await Promise.all([
+        fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
+        fetchProjectJobsApi(token, project.project_uuid, true).catch(() => []),
+        fetchKnowledgeBaseStatsApi(token, project.project_uuid).catch(() => null),
+      ])
+      setActiveJobs(jobs)
+      if (statsData) setKbStats(statsData)
+      if (apiDocs) {
+        const mapped = apiDocs.map(mapApiDocumentToWorkspace)
+        updateStore((prev) => ({
+          ...prev,
+          documents: [
+            ...mapped,
+            ...prev.documents.filter(
+              (d) => d.project_uuid !== project.project_uuid,
+            ),
+          ],
+        }))
+      }
+      setStatusBanner({
+        kind: 'ok',
+        text: 'Cancellation requested for the background indexing job.',
+      })
+    } catch (err) {
+      setStatusBanner({
+        kind: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to cancel background job.',
+      })
+    } finally {
+      setCancellingJobId(null)
     }
   }
 
@@ -449,9 +547,12 @@ export function KnowledgeBasePage(): React.ReactElement {
         })),
       }))
       setDeleteTargetDoc(null)
+      void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
+        .then((statsData) => setKbStats(statsData))
+        .catch(() => {})
       setStatusBanner({
         kind: 'ok',
-        text: `Deleted "${target.filename}" and purged its passages and orphaned entities from Vector RAG and the Knowledge Graph.`,
+        text: `Deleted "${target.filename}" and purged its passages and orphaned entities from Semantic Search and the Knowledge Graph.`,
       })
     } catch (err) {
       setStatusBanner({
@@ -483,6 +584,9 @@ export function KnowledgeBasePage(): React.ReactElement {
           ...prev.documents.filter((d) => d.doc_uuid !== mapped.doc_uuid),
         ],
       }))
+      void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
+        .then((statsData) => setKbStats(statsData))
+        .catch(() => {})
       setStatusBanner({
         kind: 'ok',
         text: `Added artifact "${art.title}" (${mapped.filename}) to the Knowledge Base.`,
@@ -534,6 +638,28 @@ export function KnowledgeBasePage(): React.ReactElement {
     }
   }
 
+  const topNodeTypesLabel = useMemo(() => {
+    const entries = Object.entries(kbStats?.node_types ?? {})
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3)
+    if (entries.length === 0) return 'Entities extracted from project sources'
+    return entries.map(([label, count]) => `${label} (${count})`).join(' · ')
+  }, [kbStats])
+
+  const topRelTypesLabel = useMemo(() => {
+    const entries = Object.entries(kbStats?.relationship_types ?? {})
+      .filter(([, count]) => count > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+    if (entries.length === 0) {
+      return 'Deleting a source purges its passages & graph links'
+    }
+    return entries
+      .map(([label, count]) => `${label.replace(/_/g, ' ').toLowerCase()} (${count})`)
+      .join(' · ')
+  }, [kbStats])
+
   const filteredChunks = useMemo(() => {
     if (!chunkSearchQuery.trim()) return inspectedChunks
     const q = chunkSearchQuery.trim().toLowerCase()
@@ -566,7 +692,8 @@ export function KnowledgeBasePage(): React.ReactElement {
             className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 outline-none sm:px-6 sm:py-8"
           >
             <Skeleton className="h-10 w-72" />
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
@@ -619,40 +746,26 @@ export function KnowledgeBasePage(): React.ReactElement {
         >
           <Link
             to="/projects"
-            className="flex shrink-0 items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
+            className="flex shrink-0 items-center gap-1.5 text-foreground/75 transition-colors hover:text-foreground"
           >
             <BrandGlyph size={20} />
             <span className="font-medium">Workspaces</span>
           </Link>
-          <span className="text-muted-foreground/50 select-none">/</span>
+          <span className="hidden text-muted-foreground/60 select-none sm:inline">/</span>
           <Link
             to={`/projects/${project.project_uuid}`}
-            className="truncate font-medium text-muted-foreground transition-colors hover:text-foreground"
+            className="hidden max-w-44 truncate font-medium text-foreground/75 transition-colors hover:text-foreground md:inline"
           >
             {project.name}
           </Link>
-          <span className="text-muted-foreground/50 select-none">/</span>
-          <span className="flex items-center gap-1.5 font-semibold text-foreground">
-            <DatabaseIcon className="size-3.5 text-primary" />
-            <span>Knowledge Base</span>
+          <span className="hidden text-muted-foreground/60 select-none md:inline">/</span>
+          <span className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+            <DatabaseIcon className="size-4 shrink-0 text-primary" />
+            <span className="truncate">Knowledge Base</span>
           </span>
         </nav>
 
         <div className="flex shrink-0 items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setSiteSearchOpen(true)}
-            aria-label="Search site (Ctrl+K)"
-            className="hidden h-8 gap-1.5 text-xs text-muted-foreground hover:text-foreground md:inline-flex"
-          >
-            <SearchIcon data-icon="inline-start" aria-hidden="true" />
-            <kbd className="rounded border border-border bg-muted px-1 py-0.5 font-mono text-[10px]">
-              ⌘K
-            </kbd>
-          </Button>
-
           <Button
             type="button"
             variant="outline"
@@ -691,15 +804,23 @@ export function KnowledgeBasePage(): React.ReactElement {
           aria-labelledby="kb-page-heading"
           className="flex flex-col justify-between gap-4 border-b border-border pb-6 sm:flex-row sm:items-end"
         >
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <h1
               id="kb-page-heading"
               className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl"
             >
               Project Knowledge Base
             </h1>
-            <p className="max-w-2xl text-sm text-muted-foreground">
-              Manage all uploaded documents for <strong>{project.name}</strong>, inspect indexed page and paragraph passages (<code>p. X, ¶ Y</code>), and keep Vector RAG and the internal Knowledge Graph synchronized.
+            <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
+              Manage all uploaded documents for{' '}
+              <strong className="font-semibold text-foreground">
+                {project.name}
+              </strong>
+              , inspect indexed page and paragraph passages (
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[13px] font-medium text-foreground">
+                p. X, ¶ Y
+              </span>
+              ), and keep Semantic Search and the Knowledge Graph synchronized.
             </p>
             <LastUpdatedBadge date={latestDocUpdatedAt} label="Corpus updated" />
           </div>
@@ -741,13 +862,13 @@ export function KnowledgeBasePage(): React.ReactElement {
           <div
             role="status"
             className={cn(
-              'flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 font-mono text-xs',
+              'flex items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm leading-snug',
               statusBanner.kind === 'ok'
                 ? 'border-primary/40 bg-primary/10 text-foreground'
                 : 'border-destructive/40 bg-destructive/10 text-destructive',
             )}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               {statusBanner.kind === 'ok' ? (
                 <CheckCircle2Icon className="size-4 shrink-0 text-primary" />
               ) : (
@@ -758,7 +879,7 @@ export function KnowledgeBasePage(): React.ReactElement {
             <button
               type="button"
               onClick={() => setStatusBanner(null)}
-              className="shrink-0 text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-foreground/70 hover:text-foreground"
               aria-label="Dismiss notification"
             >
               <XIcon className="size-4" />
@@ -766,26 +887,28 @@ export function KnowledgeBasePage(): React.ReactElement {
           </div>
         )}
 
-        {/* Corpus Telemetry Strip */}
+        {/* Corpus & Knowledge Graph Telemetry Strip */}
         <section
           aria-label="Knowledge Base Telemetry"
-          className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
         >
-          <div className="flex flex-col justify-between gap-2 rounded-lg border border-border bg-card/90 p-4 shadow-2xs">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
               <span>Uploaded Documents</span>
               <FileTextIcon className="size-4 text-primary" />
             </div>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-2xl font-semibold text-foreground tabular-nums">
-                {readyDocuments.length}{' '}
-                <span className="text-sm font-normal text-muted-foreground">
+              <span className="text-2xl font-semibold tracking-tight text-foreground tabular-nums">
+                {kbStats ? kbStats.ready_documents : readyDocuments.length}{' '}
+                <span className="text-sm font-normal text-foreground/70">
                   / {project.max_docs}
                 </span>
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="text-xs font-medium text-foreground/75 tabular-nums">
                 {Math.round(
-                  (readyDocuments.length / Math.max(1, project.max_docs)) * 100,
+                  ((kbStats ? kbStats.ready_documents : readyDocuments.length) /
+                    Math.max(1, project.max_docs)) *
+                    100,
                 )}
                 % capacity
               </span>
@@ -794,48 +917,90 @@ export function KnowledgeBasePage(): React.ReactElement {
               value={Math.min(
                 100,
                 Math.round(
-                  (readyDocuments.length / Math.max(1, project.max_docs)) * 100,
+                  ((kbStats ? kbStats.ready_documents : readyDocuments.length) /
+                    Math.max(1, project.max_docs)) *
+                    100,
                 ),
               )}
             />
           </div>
 
-          <div className="flex flex-col justify-between gap-2 rounded-lg border border-border bg-card/90 p-4 shadow-2xs">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Indexed Pages &amp; Corpus Volume</span>
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
+              <span>Indexed Passages &amp; Pages</span>
               <BookOpenIcon className="size-4 text-primary" />
             </div>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-2xl font-semibold text-foreground tabular-nums">
-                {totalPagesIndexed}{' '}
-                <span className="text-sm font-normal text-muted-foreground">
-                  pages
+              <span
+                className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
+                data-testid="kc-kb-total-passages"
+              >
+                {kbStats ? kbStats.total_passages.toLocaleString() : totalPagesIndexed.toLocaleString()}{' '}
+                <span className="text-sm font-normal text-foreground/70">
+                  {kbStats ? 'passages' : 'pages'}
                 </span>
               </span>
-              <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                {(totalSizeBytes / 1024).toFixed(1)} KB total
+              <span className="text-xs font-medium text-foreground/75 tabular-nums">
+                {((kbStats ? kbStats.total_size_bytes : totalSizeBytes) / 1024).toFixed(1)} KB
               </span>
             </div>
-            <span className="font-mono text-[11px] text-muted-foreground">
-              Page &amp; paragraph coordinates (p. X, ¶ Y) active
+            <span className="text-[13px] leading-snug text-foreground/75 tabular-nums">
+              {kbStats ? kbStats.total_pages : totalPagesIndexed} pages · Page &amp; paragraph citations active
             </span>
           </div>
 
-          <div className="flex flex-col justify-between gap-2 rounded-lg border border-border bg-card/90 p-4 shadow-2xs">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>Vector RAG &amp; Graph Sync</span>
-              <ShieldCheckIcon className="size-4 text-primary" />
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
+              <span>Knowledge Graph Nodes</span>
+              <NetworkIcon className="size-4 text-primary" />
             </div>
             <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono text-lg font-semibold text-foreground">
-                Cascade Synced
+              <span
+                className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
+                data-testid="kc-kb-total-nodes"
+              >
+                {(kbStats?.total_nodes ?? 0).toLocaleString()}{' '}
+                <span className="text-sm font-normal text-foreground/70">
+                  nodes
+                </span>
               </span>
-              <Badge variant="secondary" className="font-mono text-[10px] uppercase">
-                pgvector + Neo4j
+              <Badge
+                variant="secondary"
+                className="border border-border/80 px-2 py-0.5 text-xs font-medium text-foreground/90 tabular-nums"
+              >
+                {kbStats?.node_types_count ?? 0}{' '}
+                {(kbStats?.node_types_count ?? 0) === 1 ? 'type' : 'types'}
               </Badge>
             </div>
-            <span className="font-mono text-[11px] text-muted-foreground">
-              Deleting a source purges its RAG chunks &amp; graph entities
+            <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
+              {topNodeTypesLabel}
+            </span>
+          </div>
+
+          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
+            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
+              <span>Graph Relationships</span>
+              <GitBranchIcon className="size-4 text-primary" />
+            </div>
+            <div className="flex items-baseline justify-between gap-2">
+              <span
+                className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
+                data-testid="kc-kb-total-relationships"
+              >
+                {(kbStats?.total_relationships ?? 0).toLocaleString()}{' '}
+                <span className="text-sm font-normal text-foreground/70">
+                  links
+                </span>
+              </span>
+              <Badge
+                variant="secondary"
+                className="border border-border/80 px-2 py-0.5 text-xs font-medium capitalize text-foreground/90"
+              >
+                {kbStats?.graph_status === 'synced' ? 'Synced' : 'Indexed Memory'}
+              </Badge>
+            </div>
+            <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
+              {topRelTypesLabel}
             </span>
           </div>
         </section>
@@ -849,21 +1014,21 @@ export function KnowledgeBasePage(): React.ReactElement {
             <label htmlFor="kb-doc-search" className="sr-only">
               Search uploaded documents
             </label>
-            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-foreground/65" />
             <Input
               id="kb-doc-search"
               type="search"
               placeholder="Filter by filename or summary..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="pl-9 text-xs"
+              className="h-10 pl-9 text-sm text-foreground placeholder:text-muted-foreground"
             />
           </div>
 
           <div
             role="group"
             aria-label="Filter documents by category"
-            className="flex flex-wrap items-center gap-1.5"
+            className="flex flex-wrap items-center gap-2"
           >
             {(
               [
@@ -877,9 +1042,9 @@ export function KnowledgeBasePage(): React.ReactElement {
                 key={tab.id}
                 type="button"
                 variant={categoryFilter === tab.id ? 'default' : 'outline'}
-                size="xs"
+                size="sm"
                 onClick={() => setCategoryFilter(tab.id)}
-                className="font-mono text-xs tabular-nums"
+                className="shrink-0 text-[13px] font-medium tabular-nums"
               >
                 {tab.label}
               </Button>
@@ -933,121 +1098,188 @@ export function KnowledgeBasePage(): React.ReactElement {
               </Empty>
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-border bg-card/95 shadow-2xs">
+            <div
+              role="region"
+              tabIndex={0}
+              aria-labelledby="kb-documents-table-heading"
+              className="kb-table-wrapper overflow-x-hidden rounded-xl border border-border bg-card shadow-2xs"
+            >
               <table
-                className="w-full border-collapse text-left text-xs"
+                className="kb-responsive-table w-full border-collapse text-left text-sm"
                 data-testid="kc-kb-documents-table"
               >
                 <caption className="sr-only">
                   Uploaded documents in {project.name}
                 </caption>
                 <thead>
-                  <tr className="border-b border-border bg-muted/40 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
-                    <th scope="col" className="px-4 py-3 font-medium">
+                  <tr className="border-b border-border bg-muted/50 text-xs font-semibold uppercase tracking-wide text-foreground/75">
+                    <th scope="col" className="px-4 py-3.5 font-semibold">
                       Document &amp; Summary
                     </th>
-                    <th scope="col" className="px-3 py-3 font-medium">
+                    <th scope="col" className="px-3.5 py-3.5 font-semibold">
                       Kind
                     </th>
-                    <th scope="col" className="px-3 py-3 font-medium">
+                    <th scope="col" className="px-3.5 py-3.5 font-semibold">
                       Pages
                     </th>
-                    <th scope="col" className="px-3 py-3 font-medium">
+                    <th scope="col" className="px-3.5 py-3.5 font-semibold">
                       Size
                     </th>
-                    <th scope="col" className="px-3 py-3 font-medium">
+                    <th scope="col" className="px-3.5 py-3.5 font-semibold">
                       Status
                     </th>
-                    <th scope="col" className="px-4 py-3 text-right font-medium">
+                    <th scope="col" className="px-4 py-3.5 text-right font-semibold">
                       Actions
                     </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border/70">
+                <tbody className="divide-y divide-border/80">
                   {filteredDocuments.map((doc) => {
                     const DocIcon =
                       doc.doc_kind === 'architecture_diagram' ||
-                      doc.doc_kind === 'photo' ||
-                      doc.doc_kind === 'screenshot'
+                        doc.doc_kind === 'photo' ||
+                        doc.doc_kind === 'screenshot'
                         ? ImageIcon
                         : doc.doc_kind === 'table'
                           ? FileSpreadsheetIcon
                           : FileTextIcon
+                    const matchingJob = activeJobs.find(
+                      (j) =>
+                        j.type === 'ingest' &&
+                        (j.doc_uuid === doc.doc_uuid ||
+                          j.payload?.doc_uuid === doc.doc_uuid),
+                    )
+                    const isInFlight = ['pending', 'uploaded', 'processing'].includes(
+                      String(doc.status),
+                    )
+                    const isCancelling = Boolean(
+                      matchingJob &&
+                      (cancellingJobId === matchingJob.job_id ||
+                        matchingJob.cancel_requested),
+                    )
+                    const statusLabel =
+                      doc.status === 'ready'
+                        ? 'Indexed & Synced'
+                        : isCancelling
+                          ? 'Cancelling...'
+                          : (
+                            matchingJob?.stage ||
+                            matchingJob?.status ||
+                            doc.status
+                          ).replace(/_/g, ' ')
 
                     return (
                       <tr
                         key={doc.doc_uuid}
-                        className="transition-colors hover:bg-muted/25"
+                        className="transition-colors hover:bg-muted/30"
                       >
-                        <td className="max-w-md px-4 py-3.5 align-top">
+                        <th
+                          scope="row"
+                          className="max-w-md px-4 py-4 align-top font-normal"
+                        >
                           <div className="flex items-start gap-2.5">
                             <DocIcon className="mt-0.5 size-4 shrink-0 text-primary" />
-                            <div className="flex min-w-0 flex-col gap-0.5">
+                            <div className="flex min-w-0 flex-col gap-1">
                               <button
                                 type="button"
+                                disabled={doc.status !== 'ready'}
                                 onClick={() => void handleOpenInspector(doc)}
-                                className="truncate text-left text-xs font-semibold text-foreground underline-offset-2 hover:text-primary hover:underline"
+                                title={doc.filename}
+                                className="line-clamp-2 text-left text-[14px] font-semibold leading-snug text-foreground underline-offset-2 [overflow-wrap:anywhere] hover:text-primary hover:underline disabled:cursor-default disabled:no-underline"
                               >
                                 {doc.filename}
                               </button>
-                              <p className="line-clamp-2 text-[11px] leading-relaxed text-muted-foreground">
+                              <span className="line-clamp-2 text-[13px] leading-relaxed text-foreground/75 [overflow-wrap:anywhere]">
                                 {doc.description || 'Indexed source document'}
-                              </p>
+                              </span>
                             </div>
                           </div>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-3.5 align-top font-mono text-[11px] text-muted-foreground">
+                        </th>
+                        <td
+                          data-label="Kind"
+                          className="whitespace-nowrap px-3.5 py-4 align-top text-[13.5px] capitalize text-foreground/80"
+                        >
                           {doc.doc_kind.replace(/_/g, ' ')}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3.5 align-top font-mono text-[11px] text-foreground tabular-nums">
+                        <td
+                          data-label="Pages"
+                          className="whitespace-nowrap px-3.5 py-4 align-top text-[13.5px] font-medium text-foreground tabular-nums"
+                        >
                           {doc.page_count ? `pp. 1–${doc.page_count}` : 'p. 1'}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3.5 align-top font-mono text-[11px] text-muted-foreground tabular-nums">
+                        <td
+                          data-label="Size"
+                          className="whitespace-nowrap px-3.5 py-4 align-top text-[13.5px] text-foreground/80 tabular-nums"
+                        >
                           {(doc.size_bytes / 1024).toFixed(1)} KB
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3.5 align-top">
+                        <td
+                          data-label="Status"
+                          className="whitespace-nowrap px-3.5 py-4 align-top"
+                        >
                           <Badge
                             variant={
                               doc.status === 'ready' ? 'secondary' : 'outline'
                             }
-                            className="font-mono text-[10px] uppercase"
+                            className="inline-flex items-center gap-1.5 border border-border/80 px-2.5 py-1 text-xs font-medium capitalize text-foreground/95"
                           >
-                            {doc.status === 'ready'
-                              ? 'RAG + Graph Ready'
-                              : doc.status}
+                            {isInFlight && <Spinner className="size-3" />}
+                            <span>{statusLabel}</span>
                           </Badge>
                         </td>
-                        <td className="whitespace-nowrap px-4 py-3.5 text-right align-top">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() => void handleOpenInspector(doc)}
-                              className="font-mono text-[11px]"
-                              title="Inspect indexed passages with page and paragraph numbers"
-                            >
-                              <BookOpenIcon data-icon="inline-start" />
-                              Passages
-                            </Button>
+                        <td
+                          data-actions="true"
+                          className="whitespace-nowrap px-4 py-4 text-right align-top"
+                        >
+                          <div className="flex items-center justify-end gap-2">
+                            {isInFlight && matchingJob ? (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={isCancelling}
+                                onClick={() =>
+                                  void handleCancelJob(matchingJob.job_id)
+                                }
+                                className="h-8 px-2.5 text-[13px] font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              >
+                                {isCancelling ? 'Cancelling...' : 'Cancel Job'}
+                              </Button>
+                            ) : (
+                              <>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={doc.status !== 'ready'}
+                                  onClick={() => void handleOpenInspector(doc)}
+                                  className="h-8 px-2.5 text-[13px] font-medium"
+                                  title="Inspect indexed passages with page and paragraph numbers"
+                                >
+                                  <BookOpenIcon data-icon="inline-start" />
+                                  Passages
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  disabled={doc.status !== 'ready'}
+                                  onClick={() => void handleCheckConflicts(doc)}
+                                  className="h-8 px-2.5 text-[13px] font-medium text-foreground/85 hover:text-foreground"
+                                  title="Check for contradictions against existing project decisions"
+                                >
+                                  Conflicts
+                                </Button>
+                              </>
+                            )}
                             <Button
                               type="button"
                               variant="ghost"
-                              size="xs"
-                              onClick={() => void handleCheckConflicts(doc)}
-                              className="font-mono text-[11px]"
-                              title="Check for contradictions against existing project decisions"
-                            >
-                              Conflicts
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
+                              size="icon-sm"
                               onClick={() => setDeleteTargetDoc(doc)}
                               aria-label={`Delete ${doc.filename}`}
-                              title="Delete from Knowledge Base, Vector RAG, and Knowledge Graph"
-                              className="text-muted-foreground hover:text-destructive"
+                              title="Delete from Knowledge Base, Semantic Search, and Knowledge Graph"
+                              className="text-foreground/70 hover:text-destructive"
                             >
                               <Trash2Icon />
                             </Button>
@@ -1066,93 +1298,90 @@ export function KnowledgeBasePage(): React.ReactElement {
         {artifacts.length > 0 && (
           <section
             aria-labelledby="kb-artifacts-heading"
-            className="flex flex-col gap-3 border-t border-border pt-6"
+            className="flex flex-col gap-3.5 border-t border-border pt-6"
           >
             <div className="flex flex-col gap-1">
               <h2
                 id="kb-artifacts-heading"
-                className="flex items-center gap-2 text-base font-semibold text-foreground"
+                className="flex items-center gap-2 text-lg font-semibold text-foreground"
               >
                 <LayersIcon className="size-4 text-primary" />
                 <span>Synthesized Project Artifacts ({artifacts.length})</span>
               </h2>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-sm text-foreground/75">
                 Promote any generated artifact into the project Knowledge Base so future answers cite its sections and paragraphs, or install it locally.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {artifacts.map((art) => (
-                <div
-                  key={art.artifact_uuid}
-                  className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-card p-3.5 shadow-2xs"
-                >
-                  <div className="flex flex-col gap-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <Badge
-                        variant="secondary"
-                        className="font-mono text-[10px] uppercase"
-                      >
-                        {art.type.replace(/_/g, ' ')}
-                      </Badge>
-                      <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                        v{art.current_version}
-                      </span>
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+              {artifacts.map((art) => {
+                const preferredFmt = (art.preferred_format || art.format || '').toLowerCase()
+                return (
+                  <div
+                    key={art.artifact_uuid}
+                    className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 shadow-2xs"
+                  >
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        {preferredFmt ? (
+                          <Badge
+                            variant="secondary"
+                            className="border border-border/80 px-2 py-0.5 text-xs font-medium uppercase text-foreground/90"
+                          >
+                            .{preferredFmt}
+                          </Badge>
+                        ) : (
+                          <span className="text-xs font-medium text-foreground/70">
+                            Artifact
+                          </span>
+                        )}
+                        <span className="text-xs font-medium text-foreground/75 tabular-nums">
+                          v{art.current_version}
+                        </span>
+                      </div>
+                      <h3 className="line-clamp-2 text-[15px] font-semibold leading-snug text-foreground">
+                        {art.title}
+                      </h3>
                     </div>
-                    <h3 className="truncate text-xs font-semibold text-foreground">
-                      {art.title}
-                    </h3>
-                  </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="xs"
-                      disabled={promotingArtifactId === art.artifact_uuid}
-                      onClick={() => void handlePromoteArtifact(art)}
-                      className="font-mono text-[10px]"
-                    >
-                      <DatabaseIcon data-icon="inline-start" />
-                      Add to KB
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() =>
-                        void handleInstallArtifact(art.artifact_uuid, 'md')
-                      }
-                      className="font-mono text-[10px]"
-                    >
-                      <DownloadIcon data-icon="inline-start" />
-                      .MD
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() =>
-                        void handleInstallArtifact(art.artifact_uuid, 'pdf')
-                      }
-                      className="font-mono text-[10px]"
-                    >
-                      .PDF
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() =>
-                        void handleInstallArtifact(art.artifact_uuid, 'docx')
-                      }
-                      className="font-mono text-[10px]"
-                    >
-                      .DOCX
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-3">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="xs"
+                        disabled={promotingArtifactId === art.artifact_uuid}
+                        onClick={() => void handlePromoteArtifact(art)}
+                        className="h-7 px-2.5 text-xs font-medium"
+                      >
+                        <DatabaseIcon data-icon="inline-start" />
+                        Add to KB
+                      </Button>
+                      {(
+                        [
+                          { format: 'txt', label: '.TXT' },
+                          { format: 'md', label: 'MD' },
+                          { format: 'pdf', label: 'PDF' },
+                          { format: 'docx', label: 'DOCX' },
+                        ] as const
+                      ).map((opt, idx) => (
+                        <Button
+                          key={opt.format}
+                          type="button"
+                          variant={preferredFmt === opt.format ? 'secondary' : 'outline'}
+                          size="xs"
+                          onClick={() =>
+                            void handleInstallArtifact(art.artifact_uuid, opt.format)
+                          }
+                          className="h-7 px-2.5 text-xs font-medium"
+                        >
+                          {idx === 0 && <DownloadIcon data-icon="inline-start" />}
+                          {opt.label}
+                        </Button>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </section>
         )}
@@ -1165,14 +1394,18 @@ export function KnowledgeBasePage(): React.ReactElement {
           className="flex max-h-[88vh] flex-col sm:max-w-3xl"
         >
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-base font-semibold">
+            <DialogTitle className="flex items-center gap-2 text-base font-semibold text-foreground">
               <BookOpenIcon className="size-4 text-primary" />
               <span className="truncate">
                 {inspectedDoc?.filename || 'Document Passages'}
               </span>
             </DialogTitle>
-            <DialogDescription className="text-xs text-muted-foreground">
-              Every indexed passage is tagged with its exact page and paragraph coordinates (<code>p. X, ¶ Y</code>) for verifiable citations.
+            <DialogDescription className="text-sm text-foreground/75">
+              Every indexed passage is tagged with its exact page and paragraph coordinates (
+              <span className="rounded bg-muted px-1 py-0.5 text-xs font-medium text-foreground">
+                p. X, ¶ Y
+              </span>
+              ) for verifiable citations.
             </DialogDescription>
           </DialogHeader>
 
@@ -1180,18 +1413,18 @@ export function KnowledgeBasePage(): React.ReactElement {
             <label htmlFor="kb-chunk-filter" className="sr-only">
               Filter passages
             </label>
-            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <SearchIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-foreground/65" />
             <Input
               id="kb-chunk-filter"
               type="search"
               placeholder="Filter passages by text, section heading, or page (e.g. p. 2, ¶ 1)..."
               value={chunkSearchQuery}
               onChange={(e) => setChunkSearchQuery(e.target.value)}
-              className="h-8 pl-8 text-xs"
+              className="h-9 pl-9 text-sm text-foreground"
             />
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-card/40 p-3">
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-background/60 p-3">
             {loadingChunks ? (
               <div
                 role="status"
@@ -1201,7 +1434,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                 {[0, 1, 2].map((idx) => (
                   <div
                     key={idx}
-                    className="flex flex-col gap-2 rounded-lg border border-border/80 bg-card p-3"
+                    className="flex flex-col gap-2 rounded-lg border border-border/80 bg-card p-3.5"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <Skeleton className="h-4 w-44" />
@@ -1213,30 +1446,30 @@ export function KnowledgeBasePage(): React.ReactElement {
                 <span className="sr-only">Loading indexed passages...</span>
               </div>
             ) : filteredChunks.length === 0 ? (
-              <p className="py-8 text-center text-xs text-muted-foreground">
+              <p className="py-8 text-center text-sm text-foreground/75">
                 No passages match your filter.
               </p>
             ) : (
-              <div className="flex flex-col gap-2.5">
+              <div className="flex flex-col gap-3">
                 {filteredChunks.map((chunk) => (
                   <div
                     key={chunk.chunk_id}
-                    className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-card p-3 text-xs"
+                    className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                      <div className="flex items-center gap-2 text-xs">
                         <Badge
                           variant="secondary"
-                          className="font-mono text-[10px] tabular-nums"
+                          className="border border-border/80 px-2 py-0.5 text-xs font-medium text-foreground tabular-nums"
                         >
                           {chunk.page_label}
                         </Badge>
-                        <span className="font-medium text-foreground">
+                        <span className="font-semibold text-foreground">
                           {chunk.heading_path || 'Document Root'}
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                        <span className="text-xs text-foreground/70 tabular-nums">
                           Passage #{chunk.ordinal + 1} · {chunk.kind}
                         </span>
                         <CopyButton
@@ -1245,7 +1478,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                         />
                       </div>
                     </div>
-                    <p className="whitespace-pre-wrap leading-relaxed text-foreground">
+                    <p className="whitespace-pre-wrap text-[14.5px] leading-[1.65] text-foreground">
                       {chunk.text}
                     </p>
                   </div>
@@ -1282,12 +1515,12 @@ export function KnowledgeBasePage(): React.ReactElement {
 
           <div className="max-h-80 overflow-y-auto py-2">
             {checkingConflicts ? (
-              <div className="flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground">
+              <div className="flex items-center justify-center gap-2 py-10 text-sm text-foreground/75">
                 <Spinner className="size-4 text-primary" />
                 <span>Comparing passages against project decisions...</span>
               </div>
             ) : conflictItems.length === 0 ? (
-              <div className="flex items-center gap-2.5 rounded-lg border border-primary/30 bg-primary/10 p-4 text-xs text-foreground">
+              <div className="flex items-center gap-2.5 rounded-lg border border-primary/30 bg-primary/10 p-4 text-sm leading-relaxed text-foreground">
                 <CheckCircle2Icon className="size-4 shrink-0 text-primary" />
                 <span>
                   No contradictions detected between{' '}
@@ -1299,7 +1532,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                 {conflictItems.map((item, idx) => (
                   <div
                     key={idx}
-                    className="flex flex-col gap-1.5 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-xs"
+                    className="flex flex-col gap-1.5 rounded-lg border border-destructive/40 bg-destructive/5 p-3.5 text-sm"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-foreground">
@@ -1307,12 +1540,12 @@ export function KnowledgeBasePage(): React.ReactElement {
                       </span>
                       <Badge
                         variant="outline"
-                        className="font-mono text-[10px] uppercase text-destructive"
+                        className="text-xs font-medium capitalize text-destructive"
                       >
                         {item.severity}
                       </Badge>
                     </div>
-                    <p className="text-muted-foreground">{item.explanation}</p>
+                    <p className="leading-relaxed text-foreground/80">{item.explanation}</p>
                   </div>
                 ))}
               </div>
@@ -1341,10 +1574,10 @@ export function KnowledgeBasePage(): React.ReactElement {
         title="Delete Document from Knowledge Base"
         description={
           <>
-            Deleting <strong>{deleteTargetDoc?.filename}</strong> permanently removes its indexed passages from Vector/BM25 RAG and prunes its orphaned entities and relationships from the Knowledge Graph.
+            Deleting <strong>{deleteTargetDoc?.filename}</strong> permanently removes its indexed passages from Semantic Search and prunes its orphaned entities and relationships from the Knowledge Graph.
           </>
         }
-        confirmLabel="Delete from RAG & Graph"
+        confirmLabel="Delete from Knowledge Base"
         variant="destructive"
         loading={Boolean(deletingDocId)}
         theme={store.theme}

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.llm import call_with_retries, client as _managed_client, register_secret_for_redaction, scrub_secrets
+from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
 from src.kc.modules.usage.service import (
     QuotaExceededError,
     check_and_consume_quota,
@@ -227,6 +228,8 @@ async def route_and_execute_web_search(
             message=f"Deep research search budget exhausted ({run_searches_used}/{run_search_budget}).",
         )
 
+    assert_not_shutdown_sync()
+
     clean_serp = (serp_api_key or "").strip()
     if clean_serp:
         register_secret_for_redaction(clean_serp)
@@ -259,11 +262,15 @@ async def route_and_execute_web_search(
             amount=1,
             user_limit=int(limits["serp_per_day"]),
         )
+        if hasattr(session, "commit"):
+            await session.commit()
 
         try:
             results = await _execute_serpapi_http(norm_q, clean_serp, transport=transport)
         except Exception:
             await refund_usage_event(session, serp_event_uuid)
+            if hasattr(session, "commit"):
+                await session.commit()
             raise
 
         await store_cached_search(
@@ -303,8 +310,9 @@ async def route_and_execute_web_search(
         kind="web_search",
         amount=1,
         user_limit=settings.user_daily_web_searches,
-        global_limit=settings.global_daily_web_searches,
     )
+    if hasattr(session, "commit"):
+        await session.commit()
     results, actual_queries = await _execute_vertex_grounded_search(norm_q)
     extra_queries = max(0, actual_queries - 1)
     if extra_queries > 0:
@@ -316,9 +324,8 @@ async def route_and_execute_web_search(
                 kind="web_search",
                 amount=extra_queries,
                 user_limit=settings.user_daily_web_searches,
-                global_limit=settings.global_daily_web_searches,
             )
-        except QuotaExceededError:
+        except (QuotaExceededError, AppShutdownError):
             pass
 
     await store_cached_search(

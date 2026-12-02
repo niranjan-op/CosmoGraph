@@ -1,5 +1,5 @@
 :root {
-  /* Primary surfaces — Knowledge Cartographer Design System */
+  /* Primary surfaces — CosmoGraph Design System */
   --bg-void: #101116;
   --bg-obsidian: #15171E;
   --bg-slate: #1C2029;
@@ -36,10 +36,10 @@
   --border-strong: #475163;
   --border-focus: #38BDF8;
 
-  /* Typography */
-  --font-sans: 'Geologica Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --font-serif: 'Spectral', Georgia, 'Times New Roman', serif;
-  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* Typography — aligned with ui.shadcn.com (Geist + Geist Mono) */
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-serif: 'Geist Variable', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Spacing rhythm */
   --space-1: 0.25rem;

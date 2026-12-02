@@ -35,7 +35,7 @@ export function PasswordInput({
       )}
       <InputGroupInput
         type={visible ? 'text' : 'password'}
-        className={cn('h-10', className)}
+        className={cn('h-10 text-base sm:text-sm', className)}
         {...props}
       />
       <InputGroupAddon align="inline-end" className="pr-2">

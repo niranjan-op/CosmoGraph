@@ -9,7 +9,8 @@ from google import genai
 from google.genai import types as genai_types
 
 from src.kc.core.config import settings
-from src.kc.core.llm import client as _gemini_client, register_secret_for_redaction
+from src.kc.core.llm import client as _gemini_client
+from src.kc.core.llm import register_secret_for_redaction
 from src.kc.core.openrouter import OpenRouterClient
 
 ALLOWED_LLM_HOSTS: frozenset[str] = frozenset(

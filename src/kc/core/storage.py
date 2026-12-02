@@ -28,6 +28,21 @@ s3 = boto3.client(
 
 _BUCKET_READY = False
 
+# Keyless GCS: endpoint is GCS and no HMAC key configured -> native client on ADC.
+_USE_NATIVE_GCS = (
+    (urlparse(settings.s3_endpoint).hostname or "") == "storage.googleapis.com" and not settings.s3_access_key
+)
+_gcs_bucket = None
+
+
+def _gcs():
+    global _gcs_bucket
+    if _gcs_bucket is None:
+        from google.cloud import storage as gcs
+
+        _gcs_bucket = gcs.Client().bucket(settings.s3_bucket)
+    return _gcs_bucket
+
 
 def _is_localhost_endpoint() -> tuple[bool, str, int]:
     parsed = urlparse(settings.s3_endpoint)
@@ -50,7 +65,7 @@ def _local_s3_reachable() -> bool:
 def _local_path(path: str) -> Path:
     target = (LOCAL_STORAGE_ROOT / settings.s3_bucket / path).resolve()
     root = (LOCAL_STORAGE_ROOT / settings.s3_bucket).resolve()
-    if not str(target).startswith(str(root)):
+    if not target.is_relative_to(root):
         raise ValueError("Invalid storage path")
     return target
 
@@ -85,6 +100,10 @@ def _read_local(path: str) -> bytes:
 
 
 def _upload_sync(file_obj, content_type: str | None, path: str) -> None:
+    if _USE_NATIVE_GCS:
+        file_obj.seek(0)
+        _gcs().blob(path).upload_from_file(file_obj, content_type=content_type or "application/octet-stream")
+        return
     is_local, _, _ = _is_localhost_endpoint()
     if is_local and not _local_s3_reachable():
         _write_local(file_obj, path)
@@ -104,6 +123,8 @@ def _upload_sync(file_obj, content_type: str | None, path: str) -> None:
 
 
 def _download_sync(path: str) -> bytes:
+    if _USE_NATIVE_GCS:
+        return _gcs().blob(path).download_as_bytes()
     is_local, _, _ = _is_localhost_endpoint()
     if is_local and not _local_s3_reachable():
         return _read_local(path)

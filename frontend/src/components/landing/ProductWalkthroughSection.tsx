@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 
 interface WalkthroughStep {
@@ -17,7 +17,7 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
       'Spin up a dedicated workspace for each paper, course, or team initiative with isolated files and conversations.',
     imageSrc: '/screenshots/step-create-project.png',
     imageAlt:
-      'Knowledge Cartographer Project Workspaces dashboard showing active projects and the New Project Workspace button',
+      'CosmoGraph Project Workspaces dashboard showing active projects and the New Project Workspace button',
   },
   {
     id: 'upload-files',
@@ -26,7 +26,7 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
       'Drop in PDFs, Word docs, spreadsheets, or notes and tick the exact sources you want Rustin to ground answers in.',
     imageSrc: '/screenshots/step-upload-files.png',
     imageAlt:
-      'Knowledge Cartographer workspace with Rustin ready and the Sources panel for uploading and ticking project documents',
+      'CosmoGraph workspace with Rustin ready and the Sources panel for uploading and ticking project documents',
   },
   {
     id: 'ask-insights',
@@ -35,12 +35,13 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
       'Ask across your ticked files and get structured answers with clickable page and paragraph citations you can verify.',
     imageSrc: '/screenshots/step-ask-insights.png',
     imageAlt:
-      'Knowledge Cartographer workspace displaying a cited answer with clickable page and paragraph references',
+      'CosmoGraph workspace displaying a cited answer with clickable page and paragraph references',
   },
 ]
 
 export function ProductWalkthroughSection(): React.ReactElement {
   const [activeIndex, setActiveIndex] = useState<number>(0)
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null)
 
   const total = WALKTHROUGH_STEPS.length
   const prevIndex = (activeIndex - 1 + total) % total
@@ -53,6 +54,26 @@ export function ProductWalkthroughSection(): React.ReactElement {
 
   const goNext = (): void => {
     setActiveIndex((idx) => (idx + 1) % total)
+  }
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>): void => {
+    const touch = e.touches[0]
+    if (!touch) return
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY }
+  }
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>): void => {
+    const start = touchStartRef.current
+    touchStartRef.current = null
+    const touch = e.changedTouches[0]
+    if (!start || !touch) return
+    const dx = touch.clientX - start.x
+    const dy = touch.clientY - start.y
+    // Only navigate on deliberate horizontal swipe so vertical scrolling is never hijacked
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      if (dx < 0) goNext()
+      else goPrev()
+    }
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
@@ -70,7 +91,7 @@ export function ProductWalkthroughSection(): React.ReactElement {
       {/* Subsection A: NotebookLM-style Tutorial Carousel */}
       <section
         id="walkthrough"
-        aria-label="How to use Knowledge Cartographer"
+        aria-label="How to use CosmoGraph"
         className="overflow-hidden py-20 sm:py-28"
       >
         <div
@@ -105,15 +126,19 @@ export function ProductWalkthroughSection(): React.ReactElement {
             </button>
 
             {/* Center Active Slide */}
-            <div className="w-full max-w-4xl shrink-0 px-4 sm:px-6 lg:w-[68%] lg:px-0">
-              <div className="relative overflow-hidden rounded-[28px] border border-border/70 bg-muted/40 p-4 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.45)] backdrop-blur-xl sm:p-7 md:p-9">
+            <div
+              onTouchStart={handleTouchStart}
+              onTouchEnd={handleTouchEnd}
+              className="w-full max-w-4xl shrink-0 touch-pan-y px-3 sm:px-6 lg:w-[68%] lg:px-0"
+            >
+              <div className="relative overflow-hidden rounded-2xl border border-border/70 bg-muted/40 p-2.5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.45)] backdrop-blur-xl sm:rounded-[28px] sm:p-7 md:p-9">
                 {/* Subtle restrained top ambient halo */}
                 <div
                   aria-hidden="true"
-                  className="pointer-events-none absolute -top-24 left-1/2 h-48 w-3/4 -translate-x-1/2 rounded-full bg-gradient-to-r from-cyan-400/20 via-violet-500/20 to-sky-400/20 blur-3xl"
+                  className="pointer-events-none absolute -top-24 left-1/2 h-48 w-3/4 -translate-x-1/2 rounded-full bg-primary/10 blur-3xl"
                 />
 
-                <div className="relative overflow-hidden rounded-2xl border border-border/70 bg-[#090a0f] shadow-2xl">
+                <div className="relative overflow-hidden rounded-xl border border-border/70 bg-[#090a0f] shadow-2xl sm:rounded-2xl">
                   <img
                     src={activeStep.imageSrc}
                     alt={activeStep.imageAlt}
@@ -160,18 +185,18 @@ export function ProductWalkthroughSection(): React.ReactElement {
               </p>
             </div>
 
-            <div className="flex items-center gap-3 self-start md:self-center">
+            <div className="flex items-center gap-1.5 self-start sm:gap-2 md:self-center">
               <button
                 type="button"
                 onClick={goPrev}
                 aria-label="Previous tutorial step"
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-border/70 bg-card/70 text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                className="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border border-border/70 bg-card/70 text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground sm:size-9"
               >
                 <ChevronLeft className="size-4" />
               </button>
 
               <div
-                className="flex items-center gap-2"
+                className="flex items-center"
                 role="tablist"
                 aria-label="Select tutorial step"
               >
@@ -185,12 +210,17 @@ export function ProductWalkthroughSection(): React.ReactElement {
                       aria-selected={isActive}
                       aria-label={`Step ${idx + 1}: ${step.title}`}
                       onClick={() => setActiveIndex(idx)}
-                      className={`h-2 cursor-pointer rounded-full transition-all duration-300 ${
-                        isActive
-                          ? 'w-8 bg-foreground'
-                          : 'w-2 bg-muted-foreground/35 hover:bg-muted-foreground/65'
-                      }`}
-                    />
+                      className="inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`block h-2 rounded-full transition-all duration-300 ${
+                          isActive
+                            ? 'w-8 bg-foreground'
+                            : 'w-2.5 bg-muted-foreground/35 hover:bg-muted-foreground/65'
+                        }`}
+                      />
+                    </button>
                   )
                 })}
               </div>
@@ -199,7 +229,7 @@ export function ProductWalkthroughSection(): React.ReactElement {
                 type="button"
                 onClick={goNext}
                 aria-label="Next tutorial step"
-                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-border/70 bg-card/70 text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                className="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border border-border/70 bg-card/70 text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground sm:size-9"
               >
                 <ChevronRight className="size-4" />
               </button>
@@ -227,15 +257,15 @@ export function ProductWalkthroughSection(): React.ReactElement {
               </p>
             </div>
 
-            <div className="relative overflow-hidden rounded-[28px] border border-border/70 bg-muted/40 p-4 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.45)] backdrop-blur-xl sm:p-7 md:p-9">
+            <div className="relative overflow-hidden rounded-2xl border border-border/70 bg-muted/40 p-2.5 shadow-[0_24px_80px_-24px_rgba(0,0,0,0.45)] backdrop-blur-xl sm:rounded-[28px] sm:p-7 md:p-9">
               <div
                 aria-hidden="true"
-                className="pointer-events-none absolute -top-24 left-1/2 h-48 w-3/4 -translate-x-1/2 rounded-full bg-gradient-to-r from-violet-500/20 via-sky-400/20 to-cyan-400/20 blur-3xl"
+                className="pointer-events-none absolute -top-24 left-1/2 h-48 w-3/4 -translate-x-1/2 rounded-full bg-primary/10 blur-3xl"
               />
-              <div className="relative overflow-hidden rounded-2xl border border-border/70 bg-[#090a0f] shadow-2xl">
+              <div className="relative overflow-hidden rounded-xl border border-border/70 bg-[#090a0f] shadow-2xl sm:rounded-2xl">
                 <img
                   src="/screenshots/deep-research-workspace.png"
-                  alt="Knowledge Cartographer Deep Research workspace showing a cited multi-point analysis with clickable page and paragraph citations"
+                  alt="CosmoGraph Deep Research workspace showing a cited multi-point analysis with clickable page and paragraph citations"
                   width={1440}
                   height={900}
                   loading="lazy"

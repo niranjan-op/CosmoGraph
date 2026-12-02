@@ -93,7 +93,7 @@ class _KcPdf(FPDF):
         self.set_y(-12)
         self.set_font(self.body_family, "", 8)
         self.set_text_color(*_MUTED)
-        self.cell(0, 5, f"Knowledge Cartographer   {self.page_no()}", align="R")
+        self.cell(0, 5, f"CosmoGraph   {self.page_no()}", align="R")
 
 
 class _PdfRenderer:
@@ -110,7 +110,7 @@ class _PdfRenderer:
         else:
             self.body, self.mono, self.unicode = "helvetica", "courier", False
         pdf.body_family = self.body
-        pdf.set_title("Knowledge Cartographer answer")
+        pdf.set_title("CosmoGraph answer")
         pdf.add_page()
         self.pdf = pdf
         self.base_left = pdf.l_margin

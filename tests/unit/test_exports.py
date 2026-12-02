@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import uuid
+from typing import Any
 
 import pytest
 from docx import Document
@@ -195,6 +196,180 @@ async def test_openrouter_enforces_wall_clock_timeout(monkeypatch):
     assert closed
 
 
+async def test_openrouter_free_model_falls_back_on_429(monkeypatch):
+    from src.kc.core import openrouter
+
+    models_tried: list[str] = []
+
+    class Resp429:
+        status_code = 429
+        text = '{"error":{"code":429,"message":"rate-limited upstream"}}'
+
+        def json(self):
+            return {"error": {"code": 429, "message": "rate-limited upstream"}}
+
+    class RespOk:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "fallback ok"}}], "usage": {}}
+
+    class FallbackHttp:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, _url, headers=None, json=None):
+            requested = str((json or {}).get("model") or "")
+            models_tried.append(requested)
+            if requested == "baidu/ernie-5.5-flash-preview:free":
+                return Resp429()
+            return RespOk()
+
+    monkeypatch.setattr(openrouter.httpx, "AsyncClient", FallbackHttp)
+    client = openrouter.OpenRouterClient(
+        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-super-vl:free"
+    )
+    res = await client.aio.interactions.create(
+        model="baidu/ernie-5.5-flash-preview:free", input="hi"
+    )
+    assert models_tried == [
+        "baidu/ernie-5.5-flash-preview:free",
+        "nvidia/nemotron-3.5-lightning:free",
+    ]
+    assert res.output_text == "fallback ok"
+    assert res.model == "nvidia/nemotron-3.5-lightning:free"
+
+
+async def test_openrouter_429_exhausted_maps_to_http_429(monkeypatch):
+    from fastapi import HTTPException
+
+    import main
+    from src.kc.core import openrouter
+
+    class Always429Resp:
+        status_code = 429
+        text = '{"error":{"code":429,"message":"rate-limited upstream"}}'
+
+        def json(self):
+            return {"error": {"code": 429, "message": "rate-limited upstream"}}
+
+    class Always429Http:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, _url, headers=None, json=None):
+            return Always429Resp()
+
+    monkeypatch.setattr(openrouter.httpx, "AsyncClient", Always429Http)
+    client = openrouter.OpenRouterClient(
+        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-super-vl:free"
+    )
+    with pytest.raises(openrouter.OpenRouterError) as exc_info:
+        await client.aio.interactions.create(
+            model="baidu/ernie-5.5-flash-preview:free", input="hi"
+        )
+    exc = exc_info.value
+    assert exc.status_code == 429
+    assert exc.user_message and "rate-limited upstream" in exc.user_message
+
+    with pytest.raises(HTTPException) as http_exc:
+        main._raise_domain_http_error(exc)
+    assert http_exc.value.status_code == 429
+    detail: Any = http_exc.value.detail
+    assert isinstance(detail, dict)
+    assert detail["code"] == "UPSTREAM_RATE_LIMITED"
+
+
+async def test_openrouter_free_model_falls_back_on_timeout(monkeypatch):
+    from src.kc.core import openrouter
+
+    models_tried: list[str] = []
+    payloads_sent: list[dict] = []
+
+    class RespOk:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "lightning ok"}}], "usage": {}}
+
+    class TimeoutFallbackHttp:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, _url, headers=None, json=None):
+            payload = dict(json or {})
+            payloads_sent.append(payload)
+            requested = str(payload.get("model") or "")
+            models_tried.append(requested)
+            if requested == "nvidia/nemotron-3-ultra-550b-a55b:free":
+                raise TimeoutError("simulated upstream stall")
+            return RespOk()
+
+    monkeypatch.setattr(openrouter.httpx, "AsyncClient", TimeoutFallbackHttp)
+    client = openrouter.OpenRouterClient(
+        api_key="sk-or-test", default_model="nvidia/nemotron-3.5-lightning:free"
+    )
+    res = await client.aio.interactions.create(
+        model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        input="hi",
+        generation_config={"max_output_tokens": 40000, "reasoning_effort": "high"},
+    )
+    assert models_tried == [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+    ]
+    assert payloads_sent[0]["reasoning"] == {"effort": "medium", "exclude": True}
+    assert payloads_sent[1]["reasoning"] == {"enabled": False}
+    assert payloads_sent[1]["max_tokens"] <= 8192
+    assert res.output_text == "lightning ok"
+    assert res.model == "nvidia/nemotron-3.5-lightning:free"
+
+
+async def test_timeout_not_retried_and_maps_to_504():
+    from fastapi import HTTPException
+
+    import main
+    from src.kc.core import llm
+
+    attempts = 0
+
+    async def always_times_out():
+        nonlocal attempts
+        attempts += 1
+        raise TimeoutError("stalled")
+
+    with pytest.raises(TimeoutError):
+        await llm.call_with_retries(always_times_out, max_attempts=3)
+    assert attempts == 1
+
+    with pytest.raises(HTTPException) as http_exc:
+        main._raise_domain_http_error(TimeoutError("stalled"))
+    assert http_exc.value.status_code == 504
+    detail: Any = http_exc.value.detail
+    assert isinstance(detail, dict)
+    assert detail["code"] == "UPSTREAM_TIMEOUT"
+
+
 # --- markdown model ------------------------------------------------------------------------
 
 
@@ -360,3 +535,298 @@ def test_export_endpoint_errors(export_client):
 
     state["member"] = False
     assert client.get(_url()).status_code == 403
+
+
+async def test_agent_turn_emits_live_trace_events(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.kc.modules.chat import byok
+    from src.kc.modules.graph import read_tools
+    from src.kc.modules.search import graph_rag
+
+    async def fake_retrieve(**_kw):
+        return {
+            "chunks": [
+                {
+                    "chunk_id": "c1",
+                    "doc_uuid": "d1",
+                    "heading_path": "DB",
+                    "page_start": 1,
+                    "page_end": 1,
+                    "text": "Postgres stores source records.",
+                    "score": 0.9,
+                }
+            ],
+            "graph": {"nodes": [], "relationships": [], "evidence_by_node": {}, "graph_source": "neo4j"},
+            "embed_queries": 1,
+        }
+
+    async def fake_tool(_name, _args, **_kw):
+        return (
+            {
+                "nodes": [{"node_uuid": "n1", "name": "Cloud SQL"}],
+                "edges": [{"type": "READS"}],
+                "graph_source": "neo4j",
+            },
+            0,
+        )
+
+    async def empty_allowed(*_a, **_kw):
+        return set()
+
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "analyze_impact", "args": {"node_uuid": "n-cloud-sql"}, "id": "call-imp-1"}
+                ],
+                usage_metadata={"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "Cloud SQL holds core tables.",
+                            "cited_chunk_ids": [],
+                            "cited_node_uuids": [],
+                            "cited_urls": [],
+                            "uses_project_facts": False,
+                        },
+                        "id": "call-sub-1",
+                    }
+                ],
+                usage_metadata={"input_tokens": 40, "output_tokens": 15, "total_tokens": 55},
+            ),
+        ]
+    )
+
+    monkeypatch.setattr(graph_rag, "_execute_bound_tool", fake_tool)
+    monkeypatch.setattr(read_tools, "get_allowed_node_ids", empty_allowed)
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "nvidia/nemotron-3.5-lightning:free"))
+
+    emitted: list[dict] = []
+    res = await agent.run_agentic_turn(
+        project_uuid=str(uuid.uuid4()),
+        user_uuid=str(uuid.uuid4()),
+        query="What breaks if we change Cloud SQL?",
+        mode="managed",
+        use_tools=True,
+        on_trace=lambda step: emitted.append(step),
+    )
+
+    pairs = [(s["id"], s.get("status")) for s in emitted]
+    assert ("tr-plan-1", "running") in pairs
+    assert ("tr-plan-1", None) in pairs
+    assert ("tr-tool-1", "running") in pairs
+    assert ("tr-tool-1", None) in pairs
+    tool_done = next(s for s in emitted if s["id"] == "tr-tool-1" and s.get("status") is None)
+    assert "impact analysis" in tool_done["title"].lower()
+    assert "neo4j" not in tool_done["title"].lower()
+    assert "postgres" not in tool_done["title"].lower()
+    assert all(s.get("status") != "running" for s in res["trace_steps"])
+
+
+async def test_messages_stream_endpoint_emits_trace_and_done_events(monkeypatch):
+    import json
+
+    import httpx
+
+    import main
+    from src.kc.core.auth import get_current_user
+    from src.kc.core.db import get_session
+    from src.kc.core.openrouter import OpenRouterError
+
+    proj_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    class StreamFakeSession:
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    async def override_user():
+        return {"user_uuid": user_id, "email": "dev@example.com"}
+
+    async def override_sess():
+        yield StreamFakeSession()
+
+    async def fake_member(*_a, **_kw):
+        return "owner"
+
+    async def fake_convo(*_a, **_kw):
+        return {"convo_uuid": convo_id}
+
+    mode_flag = {"fail": False}
+
+    async def fake_turn(**kwargs):
+        cb = kwargs.get("on_trace")
+        if cb:
+            await cb({"id": "tr-hybrid", "kind": "rag_hybrid", "status": "running", "title": "Searching sources"})
+            await cb({"id": "tr-tool-1", "kind": "reasoning", "title": "Ran multi-hop impact analysis (neo4j)"})
+        if mode_flag["fail"]:
+            raise OpenRouterError("upstream 429", status_code=429, user_message="Model rate-limited")
+        return {
+            "answer": "Streamed answer.",
+            "trace_steps": [{"id": "tr-tool-1", "kind": "reasoning", "title": "Ran multi-hop impact analysis (neo4j)"}],
+            "citations": {"chunk_ids": [], "node_uuids": [], "urls": []},
+            "citation_details": [],
+        }
+
+    monkeypatch.setattr(main, "_ensure_member", fake_member)
+    monkeypatch.setattr(main, "get_accessible_conversation", fake_convo)
+    monkeypatch.setattr(main, "run_agentic_turn", fake_turn)
+    monkeypatch.setattr(main.query_rate_limiter, "allow", lambda _u: True)
+    main.app.dependency_overrides[get_current_user] = override_user
+    main.app.dependency_overrides[get_session] = override_sess
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as client:
+            resp = await client.post(
+                f"/projects/{proj_id}/conversations/{convo_id}/messages/stream",
+                json={"query": "Inspect blast radius", "mode": "managed"},
+            )
+            assert resp.status_code == 200
+            assert resp.headers["content-type"].startswith("text/event-stream")
+            assert "event: trace" in resp.text
+            assert "Ran multi-hop impact analysis (neo4j)" in resp.text
+            assert "event: done" in resp.text
+            done_line = next(
+                line for line in resp.text.splitlines() if line.startswith("data: ") and "Streamed answer." in line
+            )
+            assert json.loads(done_line[6:])["answer"] == "Streamed answer."
+
+            mode_flag["fail"] = True
+            err_resp = await client.post(
+                f"/projects/{proj_id}/conversations/{convo_id}/messages/stream",
+                json={"query": "Inspect blast radius", "mode": "managed"},
+            )
+            assert err_resp.status_code == 200
+            assert "event: error" in err_resp.text
+            err_line = next(
+                line for line in err_resp.text.splitlines() if line.startswith("data: ") and "UPSTREAM_RATE_LIMITED" in line
+            )
+            assert json.loads(err_line[6:])["status"] == 429
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+def test_humanize_answer_references_cleans_abbreviated_hex_and_duplicate_coords():
+    from src.kc.modules.chat.citations import humanize_answer_references
+
+    doc_id = "e69824e8-1111-4444-8888-000000000001"
+    chunk_a = "a7467fc4-2222-4444-8888-000000000002"
+    chunk_b = "7ecebfee-3333-4444-8888-000000000003"
+    hex32 = "2fefb439cb1a32d540f3d6112f8222f2"
+    shown_chunks = {
+        chunk_a: {"chunk_id": chunk_a, "doc_uuid": doc_id, "page_start": 10, "page_end": 10, "para_start": 2, "para_end": 2},
+        chunk_b: {"chunk_id": chunk_b, "doc_uuid": doc_id, "page_start": 12, "page_end": 12, "para_start": 5, "para_end": 5},
+    }
+    docs_meta = {doc_id: {"doc_uuid": doc_id, "filename": "final.pdf"}}
+
+    sample = (
+        "Platform (doc e69824e8, chunks a7467fc4, 7ecebfee). "
+        "Decision ((final.pdf, pp. 23–24, ¶ 40), pp. 23–24, ¶ 40). "
+        f"Gap [(source_chunk_id={hex32} (final.pdf))]. "
+        "Note (; final.pdf, p. 6, ¶ 55)."
+    )
+    cleaned = humanize_answer_references(sample, shown_chunks=shown_chunks, docs_meta=docs_meta)
+    assert "e69824e8" not in cleaned
+    assert "a7467fc4" not in cleaned
+    assert hex32 not in cleaned
+    assert "source_chunk_id" not in cleaned
+    assert "(final.pdf, p. 10, ¶ 2; final.pdf, p. 12, ¶ 5)" in cleaned
+    assert cleaned.count("pp. 23–24, ¶ 40") == 1
+    assert "(final.pdf)" in cleaned
+    assert "(; " not in cleaned
+
+
+async def test_research_report_synthesis_retries_and_humanizes(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.kc.core.openrouter import OpenRouterClient
+    from src.kc.modules.research import service as research_svc
+
+    doc_uuid = "d1111111-1111-4444-8888-000000000001"
+    chunk_uuid = "c2222222-2222-4444-8888-000000000002"
+    docs_meta = {doc_uuid: {"doc_uuid": doc_uuid, "filename": "architecture.pdf"}}
+    chunks = [
+        {
+            "chunk_id": chunk_uuid,
+            "doc_uuid": doc_uuid,
+            "heading_path": "Database",
+            "page_start": 4,
+            "page_end": 4,
+            "para_start": 3,
+            "para_end": 3,
+            "text": "Postgres replaces Redis for jobs.",
+        }
+    ]
+
+    or_client = OpenRouterClient(api_key="sk-or-test", default_model="nvidia/nemotron-3.5-lightning:free")
+    calls: list[dict] = []
+
+    async def fake_post(model: str, system_instruction: str | None = None, input=None, generation_config=None, **_kw):
+        calls.append({"model": model, "input": input, "generation_config": generation_config, "sys": system_instruction})
+        if len(calls) == 1:
+            return SimpleNamespace(output_text=f"Uses Postgres [chunk_id={chunk_uuid}].", usage=None)
+        if len(calls) == 2:
+            # First final report synthesis fails/empty -> triggers retry
+            return SimpleNamespace(output_text="", usage=None)
+        return SimpleNamespace(
+            output_text="## Executive Summary\nGrounded report (architecture.pdf, p. 4, ¶ 3).\n\n## Breaking Down Every Point in Detail\nAll points explained.",
+            usage=None,
+        )
+
+    monkeypatch.setattr(or_client.aio.interactions, "create", fake_post)
+
+    step_note = await research_svc._synthesize_step_summary(
+        llm_client=or_client,
+        model="nvidia/nemotron-3.5-lightning:free",
+        sub_question="What DB is used?",
+        chunks=chunks,
+        graph={"nodes": [], "relationships": [], "evidence_by_node": {}},
+        web_results=[],
+        docs_meta=docs_meta,
+    )
+    assert chunk_uuid not in step_note
+    assert "architecture.pdf, p. 4, ¶ 3" in step_note
+    assert "architecture.pdf" in str(calls[0]["input"])
+    assert calls[0]["generation_config"]["reasoning_effort"] == "none"
+
+    report_res = await research_svc._synthesize_final_report(
+        llm_client=or_client,
+        model="nvidia/nemotron-3.5-lightning:free",
+        question="# Audit Project\nLong multi-line prompt instructions...",
+        plan={"findings": [{"step_index": 0, "sub_question": "Q1", "summary": step_note}], "shown_chunks": {chunk_uuid: chunks[0]}, "shown_nodes": {}, "shown_urls": {}},
+        allowed_doc_set={doc_uuid},
+        excluded_docs=set(),
+        docs_meta=docs_meta,
+    )
+    assert len(calls) == 3
+    assert "## Executive Summary" in report_res["report"]
+
+    # When both primary and retry calls fail, heading uses short single line only
+    async def always_empty(**_kw):
+        return SimpleNamespace(output_text="", usage=None)
+
+    monkeypatch.setattr(or_client.aio.interactions, "create", always_empty)
+    fallback_res = await research_svc._synthesize_final_report(
+        llm_client=or_client,
+        model="nvidia/nemotron-3.5-lightning:free",
+        question="# Audit All Sources\nSecond line details",
+        plan={"findings": [{"step_index": 0, "sub_question": "Q1", "summary": step_note}], "shown_chunks": {chunk_uuid: chunks[0]}, "shown_nodes": {}, "shown_urls": {}},
+        allowed_doc_set={doc_uuid},
+        excluded_docs=set(),
+        docs_meta=docs_meta,
+    )
+    assert fallback_res["report"].startswith("# Audit All Sources\n\n### Step 1:")

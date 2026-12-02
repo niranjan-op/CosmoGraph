@@ -2,7 +2,6 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { Link, useNavigate, useParams } from 'react-router'
 import {
   ArrowLeftIcon,
-  ArrowUpIcon,
   BookOpenIcon,
   ChevronDownIcon,
   CpuIcon,
@@ -15,11 +14,12 @@ import {
   FolderKanbanIcon,
   GlobeIcon,
   ImageIcon,
-  KeyRoundIcon,
   LayersIcon,
   LockIcon,
+  MessageSquarePlusIcon,
   MoonIcon,
   MoreHorizontalIcon,
+  MoreVerticalIcon,
   PanelLeftCloseIcon,
   PanelLeftOpenIcon,
   PanelRightCloseIcon,
@@ -31,9 +31,9 @@ import {
   SettingsIcon,
   Share2Icon,
   SparklesIcon,
-  SquarePenIcon,
   SunIcon,
   Trash2Icon,
+  TriangleAlertIcon,
   UploadIcon,
   UserPlusIcon,
   UsersIcon,
@@ -46,13 +46,16 @@ import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
 import { PasswordInput } from '../components/shared/PasswordInput'
 import {
   Attachment,
-  AttachmentAction,
   AttachmentGroup,
   AttachmentMedia,
   AttachmentTitle,
 } from '../components/ui/attachment'
 import { AuraBlob } from '../components/ui/aura-blob'
 import { AgentMarkdown } from '../components/chat/AgentMarkdown'
+import {
+  ChatComposer,
+  type StagedAttachment,
+} from '../components/chat/ChatComposer'
 import { MessageActions } from '../components/chat/MessageActions'
 import { Orb } from '../components/ui/orb'
 import { Badge } from '../components/ui/badge'
@@ -79,12 +82,14 @@ import {
 import {
   DropdownMenu,
   DropdownMenuContent,
-  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '../components/ui/dropdown-menu'
 import {
@@ -100,7 +105,6 @@ import {
   FieldDescription,
   FieldGroup,
   FieldLabel,
-  FieldSet,
 } from '../components/ui/field'
 import {
   HoverCard,
@@ -108,12 +112,6 @@ import {
   HoverCardTrigger,
 } from '../components/ui/hover-card'
 import { Input } from '../components/ui/input'
-import {
-  InputGroup,
-  InputGroupAddon,
-  InputGroupButton,
-  InputGroupTextarea,
-} from '../components/ui/input-group'
 import {
   Message,
   MessageAvatar,
@@ -136,7 +134,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../components/ui/select'
+import {
+  Sheet,
+  SheetContent,
+  SheetTitle,
+} from '../components/ui/sheet'
 import { Spinner } from '../components/ui/spinner'
+import { useMediaQuery } from '../hooks/use-media-query'
 import {
   Tabs,
   TabsContent,
@@ -158,6 +162,9 @@ import { useAuth } from '../lib/auth'
 import {
   SUPPORTED_EXTENSIONS,
   addArtifactToKbApi,
+  cancelConversationMessageApi,
+  cancelJobApi,
+  compactConversationApi,
   createConversationApi,
   createProjectInviteApi,
   deleteArtifactApi,
@@ -165,15 +172,21 @@ import {
   deleteDocumentApi,
   deleteProjectApi,
   deleteProjectInviteApi,
+  enqueueArtifactGenerationApi,
   exportArtifactApi,
   fetchArtifactDetailApi,
   fetchConversationDetailApi,
+  fetchConversationsApi,
   fetchDocumentChunksApi,
   fetchProjectArtifactsApi,
   fetchProjectDocumentsApi,
+  fetchProjectJobsApi,
+  fetchProjectResearchRunsApi,
   fetchUsageSummaryApi,
-  generateArtifactApi,
   getEffectiveIdToken,
+  pauseResearchRunApi,
+  resumeConversationMessageStreamApi,
+  resumeResearchRunApi,
   updateConversationApi,
   updateExcludedSourcesApi,
   updateProjectApi,
@@ -182,18 +195,26 @@ import {
   type ArtifactExportFormat,
   type ArtifactRecord,
   type DocumentChunkRecord,
+  type JobStatusRecord,
+  type ResearchRunRecord,
   type UsageSummaryRecord,
 } from '../lib/api'
 import {
+  buildDeepResearchTraceSteps,
+  enqueueWorkspaceDocuments,
+  formatDeepResearchResult,
   getLlmByokKey,
   getSerpApiKey,
+  getTabRunnerId,
   setAgentOrbStyle,
   subscribeAgentOrbStyle,
   loadSearchLimits,
   loadWorkspaceState,
   MANAGED_SEARCHES_PER_USER_PER_DAY,
+  mapApiConversationToWorkspace,
   mapApiDocumentToWorkspace,
   mapApiMessageToWorkspace,
+  pollResearchRunToCompletion,
   queryWorkspaceAgent,
   removeProjectFromState,
   runThemeViewTransition,
@@ -208,7 +229,6 @@ import {
   subscribeAppTheme,
   syncProjectsWithBackend,
   syncProjectWorkspaceData,
-  uploadWorkspaceDocument,
   validateSearchLimits,
   type AgentOrbStyle,
   type AgentQueryMode,
@@ -219,45 +239,24 @@ import {
   type MessageTraceStep,
   type SearchLimits,
   type WorkspaceConversation,
-  type WorkspaceDocument,
   type WorkspaceMessage,
 } from '../lib/workspaceStore'
+import {
+  MODELS,
+  getResearchSuiteById,
+  type ModelSuiteId,
+} from '../lib/modelCatalog'
 import { cn } from '../lib/utils'
 
-const MODELS = [
-  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', label: 'Nemotron 3 Ultra' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
-] as const
-
-const EFFORTS: { id: EffortLevel; label: string }[] = [
-  { id: 'low', label: 'Low' },
-  { id: 'medium', label: 'Medium' },
-  { id: 'high', label: 'High' },
-]
-
-const STARTER_PROMPTS = [
-  'Summarize the active documents and key architectural decisions',
-  'How does unticking a source in the sidebar filter RAG and Neo4j queries?',
-  'Which earlier decisions were superseded and why?',
-]
-
-const JARVIS_GREETINGS = [
-  (name: string) => `Ready when you are${name ? `, ${name}` : ''}.`,
-  (name: string) => `${name || 'Chief'} returns. All diagnostics operational.`,
-  (name: string) => `Standing by for your instructions${name ? `, ${name}` : ''}.`,
-  (name: string) => `At your service${name ? `, ${name}` : ''}. Where shall we begin?`,
-  (name: string) => `Systems calibrated and ready for your command${name ? `, ${name}` : ''}.`,
-  (name: string) => `All neural matrices online. What's on your mind${name ? `, ${name}` : ''}?`,
-  (name: string) => `Awaiting your query${name ? `, ${name}` : ''}. Power levels at optimum.`,
-  (name: string) => `How may I assist you today${name ? `, ${name}` : ''}?`,
-  (name: string) => `Cognitive synthesis engaged. Ready when you are${name ? `, ${name}` : ''}.`,
-  (name: string) => `Good to have you back${name ? `, ${name}` : ''}. The knowledge graph is primed.`,
-  (name: string) => `Protocols initiated. What are we exploring today${name ? `, ${name}` : ''}?`,
-  (name: string) => `Sensors and retrieval engines at your disposal${name ? `, ${name}` : ''}.`,
-  (name: string) => `Always a pleasure${name ? `, ${name}` : ''}. How can I assist?`,
-  (name: string) => `Running telemetry checks${name ? `, ${name}` : ''}. All systems green.`,
-  (name: string) => `Thought synthesis online. The floor is yours${name ? `, ${name}` : ''}.`,
+const WELCOME_GREETINGS = [
+  (name: string) => `Hi${name ? `, ${name}` : ''} — I'm Rustin AI. What's on your mind?`,
+  (name: string) => `Ready when you are${name ? `, ${name}` : ''}. Chat freely or explore your documents with Rustin AI.`,
+  (name: string) => `Good to see you${name ? `, ${name}` : ''}. Want to think through an idea or dissect your sources?`,
+  (name: string) => `Rustin AI is standing by${name ? `, ${name}` : ''}. Where shall we begin?`,
+  () => `Ask anything, brainstorm freely, or trace connections across your workspace.`,
+  (name: string) => `Welcome back${name ? `, ${name}` : ''}. Let's connect the dots together.`,
+  (name: string) => `How can Rustin AI help you think, draft, or analyze today${name ? `, ${name}` : ''}?`,
+  (name: string) => `Your workspace is ready${name ? `, ${name}` : ''}. Talk through a problem or dive into your files.`,
 ]
 
 interface AgentOrbProps {
@@ -380,8 +379,8 @@ function AgentResponseOrbAvatar({
       className="relative size-8 will-change-transform"
       title={
         thinking
-          ? 'Knowledge Cartographer is thinking...'
-          : 'Knowledge Cartographer Agent'
+          ? 'Rustin AI is thinking...'
+          : 'Rustin AI'
       }
       data-testid={thinking ? 'kc-agent-orb-thinking' : 'kc-agent-orb-avatar'}
       data-agent-state={thinking ? 'thinking' : 'idle'}
@@ -402,6 +401,91 @@ function AgentResponseOrbAvatar({
   )
 }
 
+function ResponsiveSidePanel({
+  side,
+  isDesktop,
+  desktopOpen,
+  mobileOpen,
+  onMobileOpenChange,
+  title,
+  theme,
+  asideClassName,
+  children,
+}: {
+  side: 'left' | 'right'
+  isDesktop: boolean
+  desktopOpen: boolean
+  mobileOpen: boolean
+  onMobileOpenChange: (open: boolean) => void
+  title: string
+  theme: 'dark' | 'light'
+  asideClassName: string
+  children: React.ReactNode
+}): React.ReactElement | null {
+  if (isDesktop) {
+    if (!desktopOpen) return null
+    return (
+      <aside aria-label={title} className={asideClassName}>
+        {children}
+      </aside>
+    )
+  }
+  return (
+    <Sheet open={mobileOpen} onOpenChange={onMobileOpenChange}>
+      <SheetContent
+        side={side}
+        data-workspace-theme={theme}
+        className="flex w-[min(21rem,90dvw)] max-w-[90dvw] flex-col gap-0 border-border bg-sidebar p-0 text-sidebar-foreground"
+      >
+        <SheetTitle className="sr-only">{title}</SheetTitle>
+        <div className="pb-safe flex min-h-0 flex-1 flex-col pt-10">
+          {children}
+        </div>
+      </SheetContent>
+    </Sheet>
+  )
+}
+
+function formatCompactNumber(value: number): string {
+  if (!Number.isFinite(value)) return '0'
+  if (Math.abs(value) >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1)}M`
+  }
+  if (Math.abs(value) >= 10_000) {
+    return `${(value / 1_000).toFixed(1)}k`
+  }
+  return value.toLocaleString()
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+}
+
+function formatUsageWindowLabel(windowName: string): string {
+  switch (windowName) {
+    case 'daily':
+      return 'Daily'
+    case 'hourly':
+      return 'Hourly'
+    case 'monthly':
+      return 'Monthly'
+    case 'concurrent':
+      return 'Active'
+    case 'total':
+      return 'All-time'
+    default:
+      return windowName
+  }
+}
+
 export function ProjectWorkspacePage(): React.ReactElement {
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
@@ -413,23 +497,42 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [usageSummary, setUsageSummary] = useState<UsageSummaryRecord | null>(null)
   const [pendingTraceSteps, setPendingTraceSteps] = useState<MessageTraceStep[]>([])
 
-  // Sidebar visibility states
+  // Sidebar visibility states (inline rails on >= 1280px, slide-over Sheets below 1280px)
+  const isDesktopLayout = useMediaQuery('(min-width: 1280px)')
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true)
   const [rightSidebarOpen, setRightSidebarOpen] = useState(true)
+  const [mobileLeftOpen, setMobileLeftOpen] = useState(false)
+  const [mobileRightOpen, setMobileRightOpen] = useState(false)
   const [rightSidebarTab, setRightSidebarTab] = useState<'sources' | 'artifacts'>('sources')
+
+  const isLeftPanelOpen = isDesktopLayout ? leftSidebarOpen : mobileLeftOpen
+  const isRightPanelOpen = isDesktopLayout ? rightSidebarOpen : mobileRightOpen
+  const handleToggleLeftPanel = (): void => {
+    if (isDesktopLayout) {
+      setLeftSidebarOpen((prev) => !prev)
+    } else {
+      setMobileLeftOpen((prev) => !prev)
+    }
+  }
+  const handleToggleRightPanel = (): void => {
+    if (isDesktopLayout) {
+      setRightSidebarOpen((prev) => !prev)
+    } else {
+      setMobileRightOpen((prev) => !prev)
+    }
+  }
 
   // Artifacts state
   const [projectArtifacts, setProjectArtifacts] = useState<ArtifactRecord[]>([])
   const [artifactBanner, setArtifactBanner] = useState<{
     kind: 'ok' | 'err'
     text: string
+    artifact?: { uuid: string; title: string; format: ArtifactExportFormat }
   } | null>(null)
   const [createArtifactDialogOpen, setCreateArtifactDialogOpen] = useState(false)
-  const [artifactTypeDraft, setArtifactTypeDraft] = useState<
-    'architecture_plan' | 'adr' | 'prd' | 'tech_report' | 'diagram'
-  >('architecture_plan')
-  const [artifactTitleDraft, setArtifactTitleDraft] = useState('')
-  const [artifactInstructionsDraft, setArtifactInstructionsDraft] = useState('')
+  const [artifactPromptDraft, setArtifactPromptDraft] = useState('')
+  const [artifactFormatDraft, setArtifactFormatDraft] =
+    useState<ArtifactExportFormat>('md')
   const [generatingArtifact, setGeneratingArtifact] = useState(false)
   const [selectedArtifactDetail, setSelectedArtifactDetail] =
     useState<ArtifactDetailRecord | null>(null)
@@ -467,41 +570,81 @@ export function ProjectWorkspacePage(): React.ReactElement {
   )
 
   const [activeConvoUuid, setActiveConvoUuid] = useState<string>(() => {
+    if (projectId && typeof window !== 'undefined') {
+      try {
+        const saved = window.sessionStorage.getItem(`kc_active_convo:${projectId}`)
+        if (saved && saved !== 'draft') {
+          return saved
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
     const first = store.conversations.find((c) => c.project_uuid === projectId)
     return first?.convo_uuid || 'draft'
   })
 
   const [isDraftConvo, setIsDraftConvo] = useState<boolean>(() => {
+    if (projectId && typeof window !== 'undefined') {
+      try {
+        const saved = window.sessionStorage.getItem(`kc_active_convo:${projectId}`)
+        if (saved && saved !== 'draft') {
+          return false
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
     const first = store.conversations.find((c) => c.project_uuid === projectId)
     return !first
   })
 
+  useEffect(() => {
+    if (!projectId || typeof window === 'undefined') return
+    try {
+      if (!isDraftConvo && activeConvoUuid && activeConvoUuid !== 'draft') {
+        window.sessionStorage.setItem(`kc_active_convo:${projectId}`, activeConvoUuid)
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [projectId, activeConvoUuid, isDraftConvo])
+
   const [draftExcludedDocUuids, setDraftExcludedDocUuids] = useState<string[]>([])
   const [newConvoVisibility] = useState<ConversationVisibility>('shared')
   const [convoSearchQuery, setConvoSearchQuery] = useState('')
-  const [jarvisGreetingIndex, setJarvisGreetingIndex] = useState(0)
+  const [convoVisibilityFilter, setConvoVisibilityFilter] = useState<
+    'all' | 'shared' | 'private'
+  >('all')
+  const [welcomeGreetingIndex, setWelcomeGreetingIndex] = useState(() =>
+    Math.floor(Math.random() * WELCOME_GREETINGS.length),
+  )
 
   const userGreetingName = useMemo(() => {
     const raw = user?.displayName?.trim() || user?.email?.split('@')[0]?.trim() || ''
     if (!raw || raw.toLowerCase().startsWith('dev_user')) {
-      return 'Sir'
+      return ''
     }
-    return raw.charAt(0).toUpperCase() + raw.slice(1)
+    const firstWord = raw.split(/\s+/)[0] || raw
+    return firstWord.charAt(0).toUpperCase() + firstWord.slice(1)
   }, [user?.displayName, user?.email])
 
-  const currentJarvisGreeting = useMemo(() => {
+  const currentWelcomeGreeting = useMemo(() => {
     const template =
-      JARVIS_GREETINGS[jarvisGreetingIndex % JARVIS_GREETINGS.length]
+      WELCOME_GREETINGS[welcomeGreetingIndex % WELCOME_GREETINGS.length]
     return template(userGreetingName)
-  }, [jarvisGreetingIndex, userGreetingName])
+  }, [welcomeGreetingIndex, userGreetingName])
 
   const filteredConversations = useMemo(() => {
-    if (!convoSearchQuery.trim()) return projectConversations
     const q = convoSearchQuery.trim().toLowerCase()
-    return projectConversations.filter((c) =>
-      c.title.toLowerCase().includes(q),
-    )
-  }, [projectConversations, convoSearchQuery])
+    return projectConversations.filter((c) => {
+      if (convoVisibilityFilter !== 'all' && c.visibility !== convoVisibilityFilter) {
+        return false
+      }
+      if (!q) return true
+      return c.title.toLowerCase().includes(q)
+    })
+  }, [projectConversations, convoSearchQuery, convoVisibilityFilter])
 
   // Ensure activeConvoUuid stays valid when switching projects
   const activeConversation: WorkspaceConversation | undefined = useMemo(() => {
@@ -600,14 +743,66 @@ export function ProjectWorkspacePage(): React.ReactElement {
   // Prompt composer & AI Elements controls
   const [promptInput, setPromptInput] = useState('')
   const [selectedModel, setSelectedModel] = useState<string>(MODELS[0].id)
+  const [trainingWarningModel, setTrainingWarningModel] = useState<{
+    id: string
+    label: string
+  } | null>(null)
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
+
+  const handleSelectModel = (modelId: string): void => {
+    setSelectedModel(modelId)
+    const meta = MODELS.find((m) => m.id === modelId)
+    const usesTraining = meta?.usesDataForTraining ?? modelId.endsWith(':free')
+    if (usesTraining) {
+      setTrainingWarningModel({
+        id: modelId,
+        label: meta?.label ?? modelId,
+      })
+    } else {
+      setTrainingWarningModel(null)
+    }
+  }
+
+  useEffect(() => {
+    const meta = MODELS.find((m) => m.id === selectedModel)
+    const usesTraining = meta?.usesDataForTraining ?? selectedModel.endsWith(':free')
+    if (!usesTraining) return
+    try {
+      const ackKey = `kc_training_notice_ack:${selectedModel}`
+      if (window.sessionStorage.getItem(ackKey)) return
+      setTrainingWarningModel({
+        id: selectedModel,
+        label: meta?.label ?? selectedModel,
+      })
+    } catch {
+      setTrainingWarningModel({
+        id: selectedModel,
+        label: meta?.label ?? selectedModel,
+      })
+    }
+    // Only check once on initial workspace mount for the default configured model
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('managed')
   const [researchMode, setResearchMode] = useState<AgentQueryMode>('normal')
-  const [stagedAttachments, setStagedAttachments] = useState<
-    { id: string; name: string; size_bytes: number }[]
-  >([])
+  // D029 §5: Deep Research has no pre-selected default model suite.
+  const [selectedResearchSuite, setSelectedResearchSuite] =
+    useState<ModelSuiteId | null>(null)
+  const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([])
   const [sendingMessage, setSendingMessage] = useState(false)
+  const [stoppingMessage, setStoppingMessage] = useState(false)
+  const [compactingConvo, setCompactingConvo] = useState(false)
   const sendingMessageRef = useRef(false)
+  const activeAbortControllerRef = useRef<AbortController | null>(null)
+  const activeTurnRef = useRef<{
+    convoUuid: string
+    messageUuid: string | null
+    researchRunUuid: string | null
+  } | null>(null)
+  const [pausedResearchRun, setPausedResearchRun] = useState<ResearchRunRecord | null>(null)
+  const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
+  const prevArtifactJobCountRef = useRef(0)
+  const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
   const [pendingAiMessageId, setPendingAiMessageId] = useState<string | null>(
     null,
   )
@@ -620,6 +815,51 @@ export function ProjectWorkspacePage(): React.ReactElement {
   useEffect(() => {
     setStreamingMessageUuid(null)
   }, [activeConvoUuid])
+
+  // Rotate welcome greeting gently on the empty chat landing screen (respecting prefers-reduced-motion)
+  const isEmptyLandingVisible =
+    !sendingMessage && conversationMessages.length === 0
+  const isTypingOnLanding = isEmptyLandingVisible && promptInput.length > 0
+  const [listeningDotTick, setListeningDotTick] = useState(0)
+
+  useEffect(() => {
+    if (!isEmptyLandingVisible || promptInput.length > 0) {
+      return undefined
+    }
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return undefined
+    }
+    const timer = window.setInterval(() => {
+      setWelcomeGreetingIndex((prev) => (prev + 1) % WELCOME_GREETINGS.length)
+    }, 9000)
+    return () => window.clearInterval(timer)
+  }, [isEmptyLandingVisible, promptInput])
+
+  // Progress "Listening..." dots smoothly as the user types (and gently cycle while composing)
+  useEffect(() => {
+    if (!isTypingOnLanding) {
+      setListeningDotTick(0)
+      return undefined
+    }
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      setListeningDotTick(2)
+      return undefined
+    }
+    const timer = window.setInterval(() => {
+      setListeningDotTick((prev) => (prev + 1) % 3)
+    }, 550)
+    return () => window.clearInterval(timer)
+  }, [isTypingOnLanding])
+
+  const listeningDotCount = isTypingOnLanding
+    ? ((promptInput.length + listeningDotTick) % 3) + 1
+    : 3
 
   // Right sidebar upload controls
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -640,10 +880,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [isEditingTitle, setIsEditingTitle] = useState(false)
   const [workspaceTitleDraft, setWorkspaceTitleDraft] = useState('')
 
-  // Workspace Settings dialog state (General, Memory, Quotas, SerpApi / BYOK, Delete)
+  // Workspace Settings dialog state (General, Quotas, Search & Keys)
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<
-    'general' | 'appearance' | 'quotas' | 'keys' | 'danger'
+    'general' | 'quotas' | 'keys'
   >('general')
   const [settingsNameDraft, setSettingsNameDraft] = useState('')
   const [settingsDescDraft, setSettingsDescDraft] = useState('')
@@ -678,7 +918,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const webSearchConfigured = savedSerpKeyPresent || vertexSearchEnabled
 
   const openSettingsDialog = (
-    tab: 'general' | 'appearance' | 'quotas' | 'keys' | 'danger' = 'general',
+    tab: 'general' | 'quotas' | 'keys' = 'general',
   ): void => {
     setSettingsTab(tab)
     handleOpenSettingsDialog(true)
@@ -885,14 +1125,27 @@ export function ProjectWorkspacePage(): React.ReactElement {
           { documents: mappedDocs, conversations: mappedConvos },
           usage,
           artifacts,
+          jobs,
         ] = await Promise.all([
           syncProjectWorkspaceData(token, projectId),
           fetchUsageSummaryApi(token).catch(() => null),
           fetchProjectArtifactsApi(token, projectId).catch(() => []),
+          fetchProjectJobsApi(token, projectId, true).catch(() => []),
+          fetchProjectArtifactsApi(token, projectId).catch(() => null),
+          fetchProjectJobsApi(token, projectId, true).catch(() => null),
         ])
         if (cancelled) return
 
         setProjectArtifacts(artifacts)
+        setActiveJobs(jobs)
+        prevArtifactJobCountRef.current = jobs.filter((j) => j.type === 'artifact').length
+        if (artifacts !== null) {
+          setProjectArtifacts(artifacts)
+        }
+        if (jobs !== null) {
+          setActiveJobs(jobs)
+          prevArtifactJobCountRef.current = jobs.filter((j) => j.type === 'artifact').length
+        }
 
         updateStore((prev) => ({
           ...prev,
@@ -949,6 +1202,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
   }, [projectId, user?.idToken])
 
   // Hydrate full conversation messages + citations + exclusions when selecting a persisted conversation
+  // Also auto-reattach to any in-flight streaming chat turn or running Deep Research job after a page refresh!
   useEffect(() => {
     if (
       !projectId ||
@@ -961,19 +1215,31 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) return
-    const convoExists = store.conversations.some(
-      (c) => c.project_uuid === projectId && c.convo_uuid === activeConvoUuid,
-    )
-    if (!convoExists) return
 
     let cancelled = false
-    void fetchConversationDetailApi(token, projectId, activeConvoUuid)
-      .then((detail) => {
+    setPausedResearchRun(null)
+
+    void Promise.all([
+      fetchConversationDetailApi(token, projectId, activeConvoUuid),
+      fetchProjectResearchRunsApi(token, projectId, activeConvoUuid).catch(() => []),
+    ])
+      .then(([detail, researchRuns]) => {
         if (cancelled || sendingMessageRef.current) return
         const mappedMessages = (detail.messages || []).map(
           mapApiMessageToWorkspace,
         )
         const excluded = detail.excluded_doc_uuids || []
+        const inFlightAi = [...mappedMessages]
+          .reverse()
+          .find(
+            (m) =>
+              m.type === 'ai' &&
+              (m.status === 'streaming' || m.status === 'pending'),
+          )
+        const displayableMessages = inFlightAi
+          ? mappedMessages.filter((m) => m.message_uuid !== inFlightAi.message_uuid)
+          : mappedMessages
+
         updateStore((prev) => ({
           ...prev,
           conversations: prev.conversations.map((c) =>
@@ -983,18 +1249,38 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 title: detail.title || c.title,
                 visibility: detail.visibility || c.visibility,
                 excluded_doc_uuids: excluded,
+                summary: detail.summary ?? c.summary ?? null,
+                compacted_message_count:
+                  detail.compacted_message_count ?? c.compacted_message_count ?? 0,
+                compacted_at: detail.compacted_at ?? c.compacted_at ?? null,
+                message_count:
+                  detail.message_count ?? mappedMessages.length ?? c.message_count ?? 0,
+                max_messages: detail.max_messages ?? c.max_messages ?? 200,
                 updated_at: detail.updated_at || c.updated_at,
               }
               : c,
           ),
-          messages:
-            mappedMessages.length > 0
-              ? [
-                ...prev.messages.filter((m) => m.convo_uuid !== activeConvoUuid),
-                ...mappedMessages,
-              ]
-              : prev.messages,
+          messages: [
+            ...prev.messages.filter((m) => m.convo_uuid !== activeConvoUuid),
+            ...displayableMessages,
+          ],
         }))
+
+        if (inFlightAi) {
+          void reattachInFlightChatTurn(token, projectId, activeConvoUuid, inFlightAi)
+          return
+        }
+
+        const runningResearch = researchRuns.find(
+          (r) => r.status === 'running' || r.status === 'planned',
+        )
+        if (runningResearch) {
+          void reattachInFlightResearchRun(token, projectId, activeConvoUuid, runningResearch)
+          return
+        }
+
+        const pausedRun = researchRuns.find((r) => r.status === 'paused') ?? null
+        setPausedResearchRun(pausedRun)
       })
       .catch((err) => {
         if (!cancelled) {
@@ -1012,25 +1298,84 @@ export function ProjectWorkspacePage(): React.ReactElement {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, activeConvoUuid, isDraftConvo, user?.idToken])
 
-  // Poll backend documents while any upload is still processing/pending ingestion
+  // Poll backend documents, active jobs, & active conversation turns while anything is in flight
+  const hasActiveJobs = activeJobs.length > 0
+  const hasActiveConvoTurns = projectConversations.some((c) => Boolean(c.has_active_turn))
   useEffect(() => {
-    if (!projectId || !hasInFlightDocs) return undefined
+    if (!projectId || (!hasInFlightDocs && !hasActiveJobs && !hasActiveConvoTurns)) {
+      return undefined
+    }
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) return undefined
 
     let cancelled = false
     const timer = window.setInterval(() => {
-      void fetchProjectDocumentsApi(token, projectId)
-        .then((apiDocs) => {
+      void Promise.all([
+        hasInFlightDocs || hasActiveJobs
+          ? fetchProjectDocumentsApi(token, projectId).catch(() => null)
+          : Promise.resolve(null),
+        hasInFlightDocs || hasActiveJobs
+          ? fetchProjectJobsApi(token, projectId, true).catch(() => null)
+          : Promise.resolve(null),
+        hasActiveConvoTurns || hasActiveJobs
+          ? fetchConversationsApi(token, projectId).catch(() => null)
+          : Promise.resolve(null),
+      ])
+        .then(([apiDocs, jobs, apiConvos]) => {
           if (cancelled) return
-          const mapped = apiDocs.map(mapApiDocumentToWorkspace)
-          updateStore((prev) => ({
-            ...prev,
-            documents: [
-              ...mapped,
-              ...prev.documents.filter((d) => d.project_uuid !== projectId),
-            ],
-          }))
+          if (apiDocs !== null || apiConvos !== null) {
+            updateStore((prev) => ({
+              ...prev,
+              ...(apiDocs !== null
+                ? {
+                    documents: [
+                      ...apiDocs.map(mapApiDocumentToWorkspace),
+                      ...prev.documents.filter((d) => d.project_uuid !== projectId),
+                    ],
+                  }
+                : {}),
+              ...(apiConvos !== null
+                ? {
+                    conversations: [
+                      ...apiConvos.map(mapApiConversationToWorkspace),
+                      ...prev.conversations.filter((c) => c.project_uuid !== projectId),
+                    ],
+                  }
+                : {}),
+            }))
+          }
+          if (jobs !== null) {
+            const nextArtifactCount = jobs.filter((j) => j.type === 'artifact').length
+            if (prevArtifactJobCountRef.current > nextArtifactCount) {
+              void fetchProjectArtifactsApi(token, projectId)
+                .then((arts) => {
+                  if (!cancelled) {
+                    setProjectArtifacts(arts)
+                    const newest = arts[0]
+                    if (newest) {
+                      const fmt = (newest.preferred_format || newest.format || 'md') as ArtifactExportFormat
+                      setArtifactBanner({
+                        kind: 'ok',
+                        text: `Document "${newest.title}" (.${fmt}) is ready.`,
+                        artifact: {
+                          uuid: newest.artifact_uuid,
+                          title: newest.title,
+                          format: fmt,
+                        },
+                      })
+                    } else {
+                      setArtifactBanner({
+                        kind: 'ok',
+                        text: 'Background document generation completed.',
+                      })
+                    }
+                  }
+                })
+                .catch(() => {})
+            }
+            prevArtifactJobCountRef.current = nextArtifactCount
+            setActiveJobs(jobs)
+          }
         })
         .catch(() => {
           // Transient polling errors are retried automatically on the next tick
@@ -1042,7 +1387,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       window.clearInterval(timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, hasInFlightDocs, user?.idToken])
+  }, [projectId, hasInFlightDocs, hasActiveJobs, hasActiveConvoTurns, user?.idToken])
 
   useEffect(() => {
     return subscribeAppTheme((nextTheme) => {
@@ -1111,12 +1456,139 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   // Start a new unlogged draft conversation in the workspace
   const handleStartNewConversation = (): void => {
-    setJarvisGreetingIndex((prev) => (prev + 1) % JARVIS_GREETINGS.length)
+    setWelcomeGreetingIndex((prev) => (prev + 1) % WELCOME_GREETINGS.length)
     setIsDraftConvo(true)
     setActiveConvoUuid('draft')
     setDraftExcludedDocUuids([])
     setPromptInput('')
     setStagedAttachments([])
+    if (projectId && typeof window !== 'undefined') {
+      try {
+        window.sessionStorage.removeItem(`kc_active_convo:${projectId}`)
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  const handleCompactConversation = async (): Promise<void> => {
+    if (
+      !project ||
+      !activeConversation ||
+      isDraftConvo ||
+      activeConversation.convo_uuid === 'draft' ||
+      compactingConvo
+    ) {
+      return
+    }
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      setWorkspaceError('Authentication required to compact conversation.')
+      return
+    }
+    setWorkspaceError(null)
+    setCompactingConvo(true)
+    try {
+      const res = await compactConversationApi(
+        token,
+        project.project_uuid,
+        activeConversation.convo_uuid,
+        {
+          mode: executionMode,
+          model: selectedModel,
+          force: true,
+          byokKey: executionMode === 'byok' ? getLlmByokKey() : undefined,
+        },
+      )
+      updateStore((prev) => ({
+        ...prev,
+        conversations: prev.conversations.map((c) =>
+          c.convo_uuid === activeConversation.convo_uuid
+            ? {
+                ...c,
+                summary: res.summary ?? c.summary ?? null,
+                compacted_message_count: res.compacted_message_count,
+                compacted_at: res.compacted_at ?? c.compacted_at ?? null,
+              }
+            : c,
+        ),
+      }))
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Unable to compact conversation.',
+      )
+    } finally {
+      setCompactingConvo(false)
+    }
+  }
+
+  const handleStartFreshChatWithMemory = async (): Promise<void> => {
+    if (
+      !project ||
+      !activeConversation ||
+      isDraftConvo ||
+      activeConversation.convo_uuid === 'draft' ||
+      compactingConvo
+    ) {
+      handleStartNewConversation()
+      return
+    }
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      setWorkspaceError('Authentication required to start a new conversation.')
+      return
+    }
+    setWorkspaceError(null)
+    setCompactingConvo(true)
+    try {
+      const created = await createConversationApi(token, project.project_uuid, {
+        title: `${activeConversation.title} (cont.)`,
+        visibility: activeConversation.visibility,
+        carry_over_from_convo_uuid: activeConversation.convo_uuid,
+        byokKey: executionMode === 'byok' ? getLlmByokKey() : undefined,
+      })
+      const mapped: WorkspaceConversation = {
+        convo_uuid: created.convo_uuid,
+        project_uuid: created.project_uuid || project.project_uuid,
+        created_by: created.created_by || user?.uid || 'dev_user_1',
+        title: created.title || `${activeConversation.title} (cont.)`,
+        visibility: created.visibility || activeConversation.visibility,
+        excluded_doc_uuids: [...(activeConversation.excluded_doc_uuids || [])],
+        summary: created.summary ?? null,
+        compacted_message_count: created.compacted_message_count ?? 0,
+        compacted_at: created.compacted_at ?? null,
+        message_count: 0,
+        max_messages: created.max_messages ?? 200,
+        created_at: created.created_at || new Date().toISOString(),
+        updated_at: created.updated_at || new Date().toISOString(),
+      }
+      if (mapped.excluded_doc_uuids.length > 0) {
+        await updateExcludedSourcesApi(
+          token,
+          project.project_uuid,
+          mapped.convo_uuid,
+          mapped.excluded_doc_uuids,
+        ).catch(() => {
+          // Non-fatal exclusion copy
+        })
+      }
+      updateStore((prev) => ({
+        ...prev,
+        conversations: [mapped, ...prev.conversations],
+      }))
+      setIsDraftConvo(false)
+      setActiveConvoUuid(mapped.convo_uuid)
+      setPromptInput('')
+      setStagedAttachments([])
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start fresh chat with summary.',
+      )
+    } finally {
+      setCompactingConvo(false)
+    }
   }
 
   const handleDeleteConversation = async (convoUuid: string): Promise<void> => {
@@ -1155,12 +1627,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  const handleToggleConversationVisibility = async (
+  const handleSetConversationVisibility = async (
     convo: WorkspaceConversation,
+    nextVis: ConversationVisibility,
   ): Promise<void> => {
-    if (!project) return
-    const nextVis: ConversationVisibility =
-      convo.visibility === 'shared' ? 'private' : 'shared'
+    if (!project || convo.visibility === nextVis) return
     const prevVis = convo.visibility
     updateStore((prev) => ({
       ...prev,
@@ -1192,10 +1663,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
   }
 
   const [isRenamingConvo, setIsRenamingConvo] = useState(false)
+  const [renamingSidebarConvoUuid, setRenamingSidebarConvoUuid] = useState<string | null>(null)
   const [convoTitleDraft, setConvoTitleDraft] = useState('')
 
   const handleSaveConvoTitle = async (convoUuid: string): Promise<void> => {
     setIsRenamingConvo(false)
+    setRenamingSidebarConvoUuid(null)
     if (!project) return
     const clean = convoTitleDraft.trim()
     if (!clean) return
@@ -1343,7 +1816,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
     void persistExcludedSources(activeConversation.convo_uuid, allIds)
   }
 
-  // Upload document (`POST /upload` + wait for preprocessing & chunking end-to-end)
+  // Upload documents (`POST /upload` enqueues ALL files immediately onto Postgres jobs queue so refresh never drops files)
   const handleUploadFiles = async (
     files: FileList | null,
     attachToComposer = false,
@@ -1353,33 +1826,43 @@ export function ProjectWorkspacePage(): React.ReactElement {
     setUploadBanner(null)
 
     try {
-      const uploadedDocs: WorkspaceDocument[] = []
-      for (const file of Array.from(files)) {
-        const doc = await uploadWorkspaceDocument(
-          user?.idToken,
-          user?.uid || 'dev_user_1',
-          project.project_uuid,
-          file,
-          (statusText) => setUploadBanner({ kind: 'ok', text: statusText }),
-        )
-        uploadedDocs.push(doc)
+      const { uploaded, errors } = await enqueueWorkspaceDocuments(
+        user?.idToken,
+        project.project_uuid,
+        Array.from(files),
+        (statusText) => setUploadBanner({ kind: 'ok', text: statusText }),
+      )
+
+      const token = getEffectiveIdToken(user?.idToken)
+      if (token) {
+        const [allDocs, jobs] = await Promise.all([
+          fetchProjectDocumentsApi(token, project.project_uuid),
+          fetchProjectJobsApi(token, project.project_uuid, true).catch(() => []),
+        ])
+        setActiveJobs(jobs)
+        updateStore((prev) => ({
+          ...prev,
+          documents: [
+            ...allDocs.map(mapApiDocumentToWorkspace),
+            ...prev.documents.filter((d) => d.project_uuid !== project.project_uuid),
+          ],
+        }))
+      } else if (uploaded.length > 0) {
+        updateStore((prev) => ({
+          ...prev,
+          documents: [
+            ...uploaded,
+            ...prev.documents.filter(
+              (existing) => !uploaded.some((u) => u.doc_uuid === existing.doc_uuid),
+            ),
+          ],
+        }))
       }
 
-      // Per D022: new uploads are NOT in conversation_excluded_sources, so they are ticked by default
-      updateStore((prev) => ({
-        ...prev,
-        documents: [
-          ...uploadedDocs,
-          ...prev.documents.filter(
-            (existing) => !uploadedDocs.some((u) => u.doc_uuid === existing.doc_uuid),
-          ),
-        ],
-      }))
-
-      if (attachToComposer) {
+      if (attachToComposer && uploaded.length > 0) {
         setStagedAttachments((prev) => [
           ...prev,
-          ...uploadedDocs.map((d) => ({
+          ...uploaded.map((d) => ({
             id: d.doc_uuid,
             name: d.filename,
             size_bytes: d.size_bytes,
@@ -1387,15 +1870,52 @@ export function ProjectWorkspacePage(): React.ReactElement {
         ])
       }
 
-      setUploadBanner({
-        kind: 'ok',
-        text: `Uploaded ${uploadedDocs.map((d) => d.filename).join(', ')} — preprocessing & chunking complete.`,
-      })
+      if (errors.length > 0) {
+        setUploadBanner({ kind: 'err', text: errors.join(' ') })
+      } else if (uploaded.length > 0) {
+        const allReady = uploaded.every((d) => d.status === 'ready')
+        setUploadBanner({
+          kind: 'ok',
+          text: allReady
+            ? `Uploaded ${uploaded.map((d) => d.filename).join(', ')} — ready for retrieval.`
+            : `Queued ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} for background processing. Safe to refresh or navigate away.`,
+        })
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed'
       setUploadBanner({ kind: 'err', text: msg })
     } finally {
       setUploadingDoc(false)
+    }
+  }
+
+  const handleCancelBackgroundJob = async (jobId: string): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) return
+    setCancellingJobId(jobId)
+    try {
+      await cancelJobApi(token, jobId)
+      const [docs, jobs] = await Promise.all([
+        fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
+        fetchProjectJobsApi(token, project.project_uuid, true).catch(() => []),
+      ])
+      setActiveJobs(jobs)
+      if (docs) {
+        updateStore((prev) => ({
+          ...prev,
+          documents: [
+            ...docs.map(mapApiDocumentToWorkspace),
+            ...prev.documents.filter((d) => d.project_uuid !== project.project_uuid),
+          ],
+        }))
+      }
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Unable to cancel background job.',
+      )
+    } finally {
+      setCancellingJobId(null)
     }
   }
 
@@ -1423,10 +1943,426 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
+  const handleStopResponse = async (): Promise<void> => {
+    if (!sendingMessageRef.current || stoppingMessage || !project) return
+    setStoppingMessage(true)
+    const turn = activeTurnRef.current
+    activeAbortControllerRef.current?.abort()
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token || !turn) {
+      return
+    }
+    try {
+      if (turn.researchRunUuid) {
+        const paused = await pauseResearchRunApi(token, project.project_uuid, turn.researchRunUuid)
+        setPausedResearchRun(paused)
+      } else if (turn.messageUuid && turn.convoUuid && turn.convoUuid !== 'draft') {
+        await cancelConversationMessageApi(
+          token,
+          project.project_uuid,
+          turn.convoUuid,
+          turn.messageUuid,
+        )
+      }
+    } catch {
+      // Best-effort server cancel; abort already stopped the client stream
+    } finally {
+      setStoppingMessage(false)
+    }
+  }
+
+  const reattachInFlightChatTurn = async (
+    token: string,
+    targetProjectUuid: string,
+    targetConvoUuid: string,
+    inFlightMsg: WorkspaceMessage,
+  ): Promise<void> => {
+    if (sendingMessageRef.current) return
+    sendingMessageRef.current = true
+    setSendingMessage(true)
+    setStoppingMessage(false)
+    setPendingAiMessageId(inFlightMsg.message_uuid)
+    setPendingTraceSteps([
+      {
+        id: 'tr-reattach',
+        kind: 'reasoning',
+        title: 'Reconnected to active response after refresh...',
+        status: 'running',
+      },
+    ])
+    const controller = new AbortController()
+    activeAbortControllerRef.current = controller
+    activeTurnRef.current = {
+      convoUuid: targetConvoUuid,
+      messageUuid: inFlightMsg.message_uuid,
+      researchRunUuid: null,
+    }
+
+    let liveSteps: MessageTraceStep[] = []
+    const onTrace = (step: MessageTraceStep) => {
+      const idx = liveSteps.findIndex((s) => s.id === step.id)
+      if (idx >= 0) {
+        liveSteps = liveSteps.map((s, i) => (i === idx ? step : s))
+      } else {
+        liveSteps = [...liveSteps, step]
+      }
+      setPendingTraceSteps(liveSteps)
+    }
+
+    try {
+      let data: Awaited<ReturnType<typeof resumeConversationMessageStreamApi>> | null = null
+      try {
+        data = await resumeConversationMessageStreamApi(
+          token,
+          targetProjectUuid,
+          targetConvoUuid,
+          inFlightMsg.message_uuid,
+          onTrace,
+          { signal: controller.signal },
+        )
+      } catch (streamErr) {
+        if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
+          throw streamErr
+        }
+        // Fallback to DB polling so transient SSE drops on page refresh never abandon an active server turn
+        for (let attempt = 0; attempt < 90; attempt += 1) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError')
+          }
+          await new Promise<void>((resolve) => {
+            const t = window.setTimeout(resolve, 2000)
+            controller.signal.addEventListener(
+              'abort',
+              () => {
+                window.clearTimeout(t)
+                resolve()
+              },
+              { once: true },
+            )
+          })
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError')
+          }
+          const detail = await fetchConversationDetailApi(
+            token,
+            targetProjectUuid,
+            targetConvoUuid,
+          )
+          const matched = (detail.messages || []).find(
+            (m) => m.message_uuid === inFlightMsg.message_uuid,
+          )
+          if (!matched) break
+          if (matched.status === 'answered') {
+            const mappedMsg = mapApiMessageToWorkspace(matched)
+            setStreamingMessageUuid(mappedMsg.message_uuid)
+            updateStore((prev) => ({
+              ...prev,
+              messages: [
+                ...prev.messages.filter((m) => m.message_uuid !== mappedMsg.message_uuid),
+                mappedMsg,
+              ],
+            }))
+            return
+          }
+          if (matched.status === 'cancelled') {
+            const mappedMsg = mapApiMessageToWorkspace(matched)
+            updateStore((prev) => ({
+              ...prev,
+              messages: [
+                ...prev.messages.filter((m) => m.message_uuid !== mappedMsg.message_uuid),
+                {
+                  ...mappedMsg,
+                  content: mappedMsg.content || 'Response stopped by user.',
+                  status: 'cancelled',
+                },
+              ],
+            }))
+            return
+          }
+          if (matched.status === 'failed') {
+            throw new Error(matched.error || 'Response generation failed.')
+          }
+        }
+        throw streamErr
+      }
+      if (!data) return
+      const citations = Array.isArray(data.citation_details)
+        ? data.citation_details.map((cit, idx) => ({
+            citation_id: cit.citation_id || `cit-${idx + 1}`,
+            source_kind: (cit.source_kind === 'node' ? 'chunk' : cit.source_kind) as 'chunk' | 'url',
+            source_id: cit.source_id,
+            doc_uuid: cit.doc_uuid ?? undefined,
+            filename: cit.filename || 'Document Source',
+            heading_path: cit.heading_path || 'Retrieved Section',
+            page_label: cit.page_label || 'p. 1, ¶ 1',
+            page_start: cit.page_start,
+            page_end: cit.page_end,
+            para_start: cit.para_start,
+            para_end: cit.para_end,
+            excerpt: cit.excerpt || '',
+            rank: cit.rank || idx + 1,
+            score: cit.score || 'Verified',
+          }))
+        : []
+      const aiMsg: WorkspaceMessage = {
+        ...inFlightMsg,
+        content: data.answer || (data.cancelled ? 'Response stopped by user.' : 'No response returned.'),
+        status: data.cancelled ? 'cancelled' : 'answered',
+        citations,
+        trace_steps:
+          Array.isArray(data.trace_steps) && data.trace_steps.length > 0
+            ? data.trace_steps
+            : liveSteps,
+        input_tokens: data.metrics?.input_tokens ?? inFlightMsg.input_tokens,
+        output_tokens: data.metrics?.output_tokens ?? inFlightMsg.output_tokens,
+      }
+      if (!data.cancelled) {
+        setStreamingMessageUuid(aiMsg.message_uuid)
+      }
+      const nextGeneratedTitle =
+        typeof data.conversation_title === 'string' && data.conversation_title.trim()
+          ? data.conversation_title.trim()
+          : null
+      updateStore((prev) => ({
+        ...prev,
+        conversations: nextGeneratedTitle
+          ? prev.conversations.map((c) =>
+              c.convo_uuid === targetConvoUuid
+                ? { ...c, title: nextGeneratedTitle, updated_at: new Date().toISOString() }
+                : c,
+            )
+          : prev.conversations,
+        messages: [
+          ...prev.messages.filter((m) => m.message_uuid !== aiMsg.message_uuid),
+          aiMsg,
+        ],
+      }))
+
+      const turnArtifacts = [
+        ...(data.created_artifacts || []),
+        ...(data.artifacts || []),
+      ]
+      if (turnArtifacts.length > 0) {
+        void fetchProjectArtifactsApi(token, targetProjectUuid)
+          .then((fresh) => setProjectArtifacts(fresh))
+          .catch(() => {
+            setProjectArtifacts((prev) => {
+              const newItems = turnArtifacts.filter(
+                (a) => !prev.some((existing) => existing.artifact_uuid === a.artifact_uuid),
+              )
+              return [...newItems, ...prev]
+            })
+          })
+        const firstArt = turnArtifacts[0]
+        const fmt = (firstArt.preferred_format || firstArt.format || 'md') as ArtifactExportFormat
+        setRightSidebarTab('artifacts')
+        setArtifactBanner({
+          kind: 'ok',
+          text: `Created document: "${firstArt.title}"`,
+          artifact: { uuid: firstArt.artifact_uuid, title: firstArt.title, format: fmt },
+        })
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        updateStore((prev) => ({
+          ...prev,
+          messages: [
+            ...prev.messages.filter((m) => m.message_uuid !== inFlightMsg.message_uuid),
+            {
+              ...inFlightMsg,
+              content: 'Response stopped by user.',
+              status: 'cancelled',
+              trace_steps: liveSteps,
+            },
+          ],
+        }))
+      } else {
+        setWorkspaceError(
+          err instanceof Error ? err.message : 'Unable to reconnect to active response.',
+        )
+      }
+    } finally {
+      const finishedConvoUuid = activeTurnRef.current?.convoUuid
+      if (finishedConvoUuid) {
+        updateStore((prev) => ({
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.convo_uuid === finishedConvoUuid ? { ...c, has_active_turn: false } : c,
+          ),
+        }))
+      }
+      activeAbortControllerRef.current = null
+      activeTurnRef.current = null
+      sendingMessageRef.current = false
+      setSendingMessage(false)
+      setStoppingMessage(false)
+      setPendingAiMessageId(null)
+      setPendingTraceSteps([])
+    }
+  }
+
+  const reattachInFlightResearchRun = async (
+    token: string,
+    targetProjectUuid: string,
+    targetConvoUuid: string,
+    initialRun: ResearchRunRecord,
+  ): Promise<void> => {
+    if (sendingMessageRef.current) return
+    sendingMessageRef.current = true
+    setSendingMessage(true)
+    setStoppingMessage(false)
+    setPausedResearchRun(null)
+    const placeholderId = `dr-pending-${initialRun.run_uuid}`
+    setPendingAiMessageId(placeholderId)
+    setPendingTraceSteps(buildDeepResearchTraceSteps(initialRun))
+
+    const controller = new AbortController()
+    activeAbortControllerRef.current = controller
+    activeTurnRef.current = {
+      convoUuid: targetConvoUuid,
+      messageUuid: null,
+      researchRunUuid: initialRun.run_uuid,
+    }
+
+    try {
+      const finalRun = await pollResearchRunToCompletion({
+        idToken: token,
+        projectUuid: targetProjectUuid,
+        runUuid: initialRun.run_uuid,
+        initialRun,
+        signal: controller.signal,
+        onTraceUpdate: (steps) => setPendingTraceSteps(steps),
+      })
+      if (finalRun.status === 'paused') {
+        setPausedResearchRun(finalRun)
+      }
+      const formatted = formatDeepResearchResult(finalRun)
+      if (finalRun.status === 'completed') {
+        const detail = await fetchConversationDetailApi(token, targetProjectUuid, targetConvoUuid)
+        const mapped = (detail.messages || []).map(mapApiMessageToWorkspace)
+        updateStore((prev) => ({
+          ...prev,
+          messages: [
+            ...prev.messages.filter((m) => m.convo_uuid !== targetConvoUuid),
+            ...mapped,
+          ],
+        }))
+      } else {
+        updateStore((prev) => ({
+          ...prev,
+          messages: [
+            ...prev.messages,
+            {
+              message_uuid: formatted.aiMessageUuid || crypto.randomUUID(),
+              local_only: !formatted.aiMessageUuid,
+              convo_uuid: targetConvoUuid,
+              user_uuid: null,
+              content: formatted.content,
+              type: 'ai',
+              status: formatted.cancelled ? 'cancelled' : 'answered',
+              mode: finalRun.mode,
+              model: selectedModel,
+              effort: selectedEffort,
+              research_mode: 'deep_research',
+              input_tokens: formatted.inputTokens,
+              output_tokens: formatted.outputTokens,
+              source_scope: includedDocuments.map((d) => d.doc_uuid),
+              citations: formatted.citations,
+              trace_steps: formatted.traceSteps,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        }))
+      }
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setWorkspaceError(
+          err instanceof Error ? err.message : 'Unable to track deep research progress.',
+        )
+      }
+    } finally {
+      const finishedConvoUuid = activeTurnRef.current?.convoUuid
+      if (finishedConvoUuid) {
+        updateStore((prev) => ({
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.convo_uuid === finishedConvoUuid ? { ...c, has_active_turn: false } : c,
+          ),
+        }))
+      }
+      activeAbortControllerRef.current = null
+      activeTurnRef.current = null
+      sendingMessageRef.current = false
+      setSendingMessage(false)
+      setStoppingMessage(false)
+      setPendingAiMessageId(null)
+      setPendingTraceSteps([])
+    }
+  }
+
+  const handleResumePausedResearch = async (): Promise<void> => {
+    if (!project || !pausedResearchRun || sendingMessageRef.current) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) return
+    setWorkspaceError(null)
+    try {
+      const resumed = await resumeResearchRunApi(
+        token,
+        project.project_uuid,
+        pausedResearchRun.run_uuid,
+        getTabRunnerId(),
+        {
+          auto_run: true,
+          byokKey: executionMode === 'byok' ? getLlmByokKey() : null,
+          serpKey: getSerpApiKey(),
+          search_limits: loadSearchLimits() as unknown as Record<string, number>,
+        },
+      )
+      setPausedResearchRun(null)
+      void reattachInFlightResearchRun(
+        token,
+        project.project_uuid,
+        resumed.convo_uuid || activeConvoUuid,
+        resumed,
+      )
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Unable to resume deep research run.',
+      )
+    }
+  }
+
   // Send message to agent
   const handleSendMessage = async (overridePrompt?: string): Promise<void> => {
     const text = (overridePrompt ?? promptInput).trim()
     if (!text || sendingMessage || !project) return
+    if (text.length > 8000) {
+      setWorkspaceError(
+        `Message is too long (${text.length.toLocaleString()} / 8,000 characters). Please shorten it before sending.`,
+      )
+      return
+    }
+    if (isConvoWindowFull) {
+      setWorkspaceError(
+        `This conversation reached its ${maxConvoMessages}-message window limit. Start a new chat with your compacted summary to continue.`,
+      )
+      return
+    }
+    if (
+      researchMode === 'deep_research' &&
+      executionMode === 'managed' &&
+      !selectedResearchSuite
+    ) {
+      setWorkspaceError(
+        'Choose a model suite (NVIDIA Suite or Gemini Suite) before starting Deep Research.',
+      )
+      return
+    }
+
+    const effectiveModel =
+      researchMode === 'deep_research' && executionMode === 'managed'
+        ? (getResearchSuiteById(selectedResearchSuite)?.primaryModelId ?? selectedModel)
+        : selectedModel
 
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) {
@@ -1435,6 +2371,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
 
     setWorkspaceError(null)
+    setPausedResearchRun(null)
     let activeConvoId = activeConvoUuid
     let targetConvoTitle = activeConversation?.title || 'New research conversation'
     const nowIso = new Date().toISOString()
@@ -1448,7 +2385,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
     sendingMessageRef.current = true
     setSendingMessage(true)
+    setStoppingMessage(false)
     setPendingTraceSteps([])
+    const abortController = new AbortController()
+    activeAbortControllerRef.current = abortController
 
     let draftConvoToSave: WorkspaceConversation | null = null
     try {
@@ -1478,6 +2418,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
         }
         activeConvoId = createdConvo.convo_uuid
         targetConvoTitle = draftConvoToSave.title
+        try {
+          window.sessionStorage.setItem(
+            `kc_active_convo:${project.project_uuid}`,
+            createdConvo.convo_uuid,
+          )
+        } catch {
+          // ignore storage errors
+        }
         setActiveConvoUuid(createdConvo.convo_uuid)
         setIsDraftConvo(false)
         setDraftExcludedDocUuids([])
@@ -1486,6 +2434,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
       const currentAllowedDocUuids = includedDocuments.map((d) => d.doc_uuid)
       const nextAiMessageUuid = crypto.randomUUID()
       const optimisticHumanUuid = crypto.randomUUID()
+
+      activeTurnRef.current = {
+        convoUuid: activeConvoId,
+        messageUuid: null,
+        researchRunUuid: null,
+      }
 
       if (emptyOrbRef.current) {
         orbOriginRectRef.current = emptyOrbRef.current.getBoundingClientRect()
@@ -1499,7 +2453,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         type: 'human',
         status: 'answered',
         mode: executionMode,
-        model: selectedModel,
+        model: effectiveModel,
         effort: selectedEffort,
         research_mode: researchMode,
         input_tokens: Math.max(12, Math.ceil(text.length / 4)),
@@ -1515,20 +2469,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
       setStagedAttachments([])
       setPendingAiMessageId(nextAiMessageUuid)
 
-      const shouldRenameTitle =
+      const shouldTemporaryRename =
         !draftConvoToSave &&
         conversationMessages.length === 0 &&
         (targetConvoTitle === 'New research conversation' ||
           targetConvoTitle === 'Architecture & document overview' ||
           targetConvoTitle === 'New conversation')
-      const renamedTitle = text.slice(0, 52)
-      if (shouldRenameTitle) {
-        void updateConversationApi(token, project.project_uuid, activeConvoId, {
-          title: renamedTitle,
-        }).catch(() => {
-          // Non-fatal auto-title update
-        })
-      }
+      const temporaryTitle = text.slice(0, 52)
 
       updateStore((prev) => {
         let nextConversations = prev.conversations
@@ -1537,12 +2484,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
             draftConvoToSave,
             ...prev.conversations.filter((c) => c.convo_uuid !== 'draft'),
           ]
-        } else if (shouldRenameTitle) {
+        } else if (shouldTemporaryRename) {
           nextConversations = prev.conversations.map((c) =>
             c.convo_uuid === activeConvoId
               ? {
                 ...c,
-                title: renamedTitle,
+                title: temporaryTitle,
                 updated_at: nowIso,
               }
               : c,
@@ -1564,11 +2511,27 @@ export function ProjectWorkspacePage(): React.ReactElement {
         includedDocs: includedDocuments,
         excludedDocUuids,
         mode: executionMode,
-        model: selectedModel,
+        model: effectiveModel,
         effort: selectedEffort,
         researchMode,
+        signal: abortController.signal,
+        onInit: (init) => {
+          activeTurnRef.current = {
+            convoUuid: activeConvoId,
+            messageUuid: init.message_uuid ?? activeTurnRef.current?.messageUuid ?? null,
+            researchRunUuid:
+              init.research_run_uuid ?? activeTurnRef.current?.researchRunUuid ?? null,
+          }
+          if (init.message_uuid) {
+            setPendingAiMessageId(init.message_uuid)
+          }
+        },
         onTraceUpdate: (steps) => setPendingTraceSteps(steps),
       })
+
+      if (response.researchRun?.status === 'paused') {
+        setPausedResearchRun(response.researchRun)
+      }
 
       const aiMessage: WorkspaceMessage = {
         message_uuid: response.aiMessageUuid || nextAiMessageUuid,
@@ -1578,9 +2541,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
         user_uuid: null,
         content: response.content,
         type: 'ai',
-        status: 'answered',
+        status: response.cancelled ? 'cancelled' : 'answered',
         mode: executionMode,
-        model: selectedModel,
+        model: effectiveModel,
         effort: selectedEffort,
         research_mode: researchMode,
         input_tokens: response.inputTokens,
@@ -1591,10 +2554,43 @@ export function ProjectWorkspacePage(): React.ReactElement {
         created_at: new Date().toISOString(),
       }
 
-      setStreamingMessageUuid(aiMessage.message_uuid)
+      if (!response.cancelled) {
+        setStreamingMessageUuid(aiMessage.message_uuid)
+      }
+
+      const generatedTitle =
+        typeof response.conversationTitle === 'string' &&
+        response.conversationTitle.trim()
+          ? response.conversationTitle.trim()
+          : null
 
       updateStore((prev) => ({
         ...prev,
+        conversations: prev.conversations.map((c) =>
+          c.convo_uuid === activeConvoId
+            ? {
+                ...c,
+                title: generatedTitle || c.title,
+                summary:
+                  response.compaction?.summary !== undefined
+                    ? response.compaction.summary
+                    : c.summary,
+                compacted_message_count:
+                  response.window?.compacted_message_count ??
+                  response.compaction?.compacted_message_count ??
+                  c.compacted_message_count ??
+                  0,
+                compacted_at:
+                  response.compaction?.compacted_at ?? c.compacted_at ?? null,
+                message_count:
+                  response.window?.message_count ??
+                  (c.message_count ?? conversationMessages.length) + 2,
+                max_messages:
+                  response.window?.max_messages ?? c.max_messages ?? 200,
+                updated_at: new Date().toISOString(),
+              }
+            : c,
+        ),
         messages: [
           ...prev.messages.map((m) =>
             m.message_uuid === optimisticHumanUuid && response.humanMessageUuid
@@ -1606,17 +2602,33 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }))
 
       if (response.artifacts && response.artifacts.length > 0) {
+        const createdList = response.artifacts
+        const firstArt = createdList[0]
+        const fmt = (firstArt.preferred_format || firstArt.format || 'md') as ArtifactExportFormat
         setProjectArtifacts((prev) => {
-          const newItems = response.artifacts!.filter(
+          const newItems = createdList.filter(
             (a) => !prev.some((existing) => existing.artifact_uuid === a.artifact_uuid),
           )
           return [...newItems, ...prev]
         })
+        void fetchProjectArtifactsApi(token, project.project_uuid)
+          .then((fresh) => setProjectArtifacts(fresh))
+          .catch(() => {
+            // Keep optimistic list
+          })
         setRightSidebarOpen(true)
         setRightSidebarTab('artifacts')
         setArtifactBanner({
           kind: 'ok',
-          text: `Generated artifact: "${response.artifacts[0].title}"`,
+          text:
+            createdList.length === 1
+              ? `Created document: "${firstArt.title}"`
+              : `Created ${createdList.length} documents (latest: "${firstArt.title}")`,
+          artifact: {
+            uuid: firstArt.artifact_uuid,
+            title: firstArt.title,
+            format: fmt,
+          },
         })
       }
 
@@ -1641,7 +2653,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
               type: 'ai',
               status: 'failed',
               mode: executionMode,
-              model: selectedModel,
+              model: effectiveModel,
               effort: selectedEffort,
               research_mode: researchMode,
               input_tokens: 0,
@@ -1656,8 +2668,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
         }))
       }
     } finally {
+      const finishedConvoUuid = activeTurnRef.current?.convoUuid
+      if (finishedConvoUuid) {
+        updateStore((prev) => ({
+          ...prev,
+          conversations: prev.conversations.map((c) =>
+            c.convo_uuid === finishedConvoUuid ? { ...c, has_active_turn: false } : c,
+          ),
+        }))
+      }
+      activeAbortControllerRef.current = null
+      activeTurnRef.current = null
       sendingMessageRef.current = false
       setSendingMessage(false)
+      setStoppingMessage(false)
       setPendingAiMessageId(null)
       setPendingTraceSteps([])
     }
@@ -1781,45 +2805,81 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  // Generate Project Artifact
+  // Queue Project Artifact generation as a background task so the user can keep working uninterrupted
   const handleGenerateArtifact = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
     if (!project || generatingArtifact) return
-    const cleanTitle =
-      artifactTitleDraft.trim() ||
-      `Project ${artifactTypeDraft.replace(/_/g, ' ').toUpperCase()}`
+    const cleanPrompt = artifactPromptDraft.trim()
+    if (!cleanPrompt) return
+    const chosenFormat = artifactFormatDraft
     setGeneratingArtifact(true)
     setArtifactBanner(null)
     try {
       const token = getEffectiveIdToken(user?.idToken)
-      if (!token) throw new Error('Authentication required to generate artifact.')
-      const created = await generateArtifactApi(token, project.project_uuid, {
-        artifact_type: artifactTypeDraft,
-        title: cleanTitle,
-        instructions: artifactInstructionsDraft.trim() || undefined,
+      if (!token) throw new Error('Authentication required to generate document.')
+      const queued = await enqueueArtifactGenerationApi(token, project.project_uuid, {
+        prompt: cleanPrompt,
+        format: chosenFormat,
         convo_uuid:
           !isDraftConvo && activeConversation && activeConversation.convo_uuid !== 'draft'
             ? activeConversation.convo_uuid
             : undefined,
         mode: executionMode,
+        model: selectedModel,
         byokKey: executionMode === 'byok' ? getLlmByokKey() || null : null,
       })
-      setProjectArtifacts((prev) => [
-        created,
-        ...prev.filter((a) => a.artifact_uuid !== created.artifact_uuid),
-      ])
+
+      const optimisticJob: JobStatusRecord = {
+        job_id: queued.job_id || crypto.randomUUID(),
+        project_uuid: project.project_uuid,
+        doc_uuid: null,
+        type: 'artifact',
+        status: queued.status === 'queued' ? 'queued' : 'running',
+        stage: queued.status === 'queued' ? 'queued' : 'synthesizing',
+        cancel_requested: false,
+        attempts: 0,
+        max_attempts: 3,
+        error: null,
+        payload: {
+          title: queued.title,
+          format: queued.preferred_format ?? queued.format ?? chosenFormat,
+        },
+        created_at: new Date().toISOString(),
+        started_at: queued.status === 'queued' ? null : new Date().toISOString(),
+        finished_at: null,
+      }
+      setActiveJobs((prev) => {
+        const next = [
+          optimisticJob,
+          ...prev.filter((j) => j.job_id !== optimisticJob.job_id),
+        ]
+        prevArtifactJobCountRef.current = next.filter(
+          (j) => j.type === 'artifact',
+        ).length
+        return next
+      })
+
       setCreateArtifactDialogOpen(false)
-      setArtifactTitleDraft('')
-      setArtifactInstructionsDraft('')
+      setArtifactPromptDraft('')
+      setRightSidebarOpen(true)
+      setRightSidebarTab('artifacts')
       setArtifactBanner({
         kind: 'ok',
-        text: `Generated "${created.title}" (v${created.current_version}).`,
+        text: `Generating "${queued.title}" (.${chosenFormat}) in the background — you can continue chatting or switch tabs.`,
       })
-      void handlePreviewArtifact(created.artifact_uuid)
+
+      void fetchProjectJobsApi(token, project.project_uuid, true)
+        .then((jobs) => {
+          setActiveJobs(jobs)
+          prevArtifactJobCountRef.current = jobs.filter(
+            (j) => j.type === 'artifact',
+          ).length
+        })
+        .catch(() => {})
     } catch (err) {
       setArtifactBanner({
         kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to generate artifact.',
+        text: err instanceof Error ? err.message : 'Failed to start document generation.',
       })
     } finally {
       setGeneratingArtifact(false)
@@ -1907,7 +2967,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }))
       setArtifactBanner({
         kind: 'ok',
-        text: `Added "${mappedDoc.filename}" to Project Knowledge Base & Vector RAG.`,
+        text: `Added "${mappedDoc.filename}" to Project Knowledge Base.`,
       })
     } catch (err) {
       setArtifactBanner({
@@ -1967,7 +3027,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  // Context window estimate for `ai-elements/context` HoverCard
+  // Context & chat-window estimate for `ai-elements/context` HoverCard
   const totalConvoTokens = useMemo(() => {
     return conversationMessages.reduce(
       (sum, m) => sum + (m.input_tokens || 0) + (m.output_tokens || 0),
@@ -1978,13 +3038,27 @@ export function ProjectWorkspacePage(): React.ReactElement {
     100,
     Math.max(2, Math.round((totalConvoTokens / 128000) * 100)),
   )
+  const maxConvoMessages = activeConversation?.max_messages || 200
+  const convoMessageCount = Math.max(
+    conversationMessages.length,
+    activeConversation?.message_count || 0,
+  )
+  const compactedMsgCount = activeConversation?.compacted_message_count || 0
+  const convoWindowPercent = Math.min(
+    100,
+    Math.round((convoMessageCount / maxConvoMessages) * 100),
+  )
+  const isConvoWindowFull =
+    !isDraftConvo &&
+    activeConversation?.convo_uuid !== 'draft' &&
+    convoMessageCount >= maxConvoMessages
 
   if (!project) {
     if (workspaceLoading) {
       return (
         <div
           data-workspace-theme={store.theme}
-          className="flex min-h-screen flex-col items-center justify-center gap-3 bg-background p-6 text-foreground"
+          className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background p-6 text-foreground"
         >
           <Spinner className="size-6 text-primary" />
           <p className="text-xs font-medium text-muted-foreground">
@@ -1996,9 +3070,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
     return (
       <div
         data-workspace-theme={store.theme}
-        className="flex min-h-screen flex-col items-center justify-center bg-background p-6 text-foreground"
+        className="flex min-h-dvh flex-col items-center justify-center bg-background p-6 text-foreground"
       >
-        <Empty className="max-w-md border border-border bg-card p-8">
+        <Empty className="max-w-md border border-border bg-card p-6 sm:p-8">
           <EmptyHeader>
             <EmptyTitle>Project workspace not found</EmptyTitle>
             <EmptyDescription>
@@ -2019,9 +3093,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
   }
 
   const currentModelLabel =
-    MODELS.find((m) => m.id === selectedModel)?.label ?? selectedModel
-  const currentEffortLabel =
-    EFFORTS.find((e) => e.id === selectedEffort)?.label ?? selectedEffort
+    researchMode === 'deep_research'
+      ? executionMode === 'byok'
+        ? 'BYOK · All tiers'
+        : (getResearchSuiteById(selectedResearchSuite)?.label ?? 'Deep Research')
+      : (MODELS.find((m) => m.id === selectedModel)?.label ?? selectedModel)
 
   const auraPalette =
     store.theme === 'light'
@@ -2068,41 +3144,42 @@ export function ProjectWorkspacePage(): React.ReactElement {
   return (
     <div
       data-workspace-theme={store.theme}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-background text-foreground"
+      className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground"
     >
       {/* Top Workspace Header Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-gradient-to-r from-card via-card/95 to-card px-3 shadow-2xs backdrop-blur-sm sm:px-4">
-        <div className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+      <header className="pt-safe flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-gradient-to-r from-card via-card/95 to-card px-2.5 shadow-2xs backdrop-blur-sm sm:gap-3 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
           <Button
             type="button"
             variant="ghost"
             size="icon-sm"
-            onClick={() => setLeftSidebarOpen((prev) => !prev)}
+            onClick={handleToggleLeftPanel}
             aria-label={
-              leftSidebarOpen
+              isLeftPanelOpen
                 ? 'Hide conversations panel'
                 : 'Show conversations panel'
             }
             title={
-              leftSidebarOpen
+              isLeftPanelOpen
                 ? 'Hide conversations panel'
                 : 'Show conversations panel'
             }
           >
-            {leftSidebarOpen ? <PanelLeftCloseIcon /> : <PanelLeftOpenIcon />}
+            {isLeftPanelOpen ? <PanelLeftCloseIcon /> : <PanelLeftOpenIcon />}
           </Button>
 
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <Link
               to="/projects"
               className="flex shrink-0 items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
               title="Back to all workspaces"
+              aria-label="Back to all workspaces"
             >
               <BrandGlyph size={20} />
-              <span className="text-sm font-medium">Workspaces</span>
+              <span className="hidden text-sm font-medium md:inline">Workspaces</span>
             </Link>
 
-            <span className="text-sm text-muted-foreground/60 select-none">
+            <span className="hidden text-sm text-muted-foreground/60 select-none md:inline">
               /
             </span>
 
@@ -2124,18 +3201,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   e.currentTarget.blur()
                 }
               }}
-              className="field-sizing-content h-7 max-w-xs truncate rounded border border-transparent bg-transparent px-1 text-sm font-semibold tracking-tight text-foreground transition-colors hover:border-border hover:bg-muted/30 focus:border-input focus:bg-background focus:outline-none focus:ring-1 focus:ring-ring sm:max-w-md sm:text-base md:max-w-xl"
+              className="h-8 min-w-0 flex-1 truncate rounded border border-transparent bg-transparent px-1 text-base font-semibold tracking-tight text-foreground transition-colors hover:border-border hover:bg-muted/30 focus:border-input focus:bg-background focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:flex-initial sm:field-sizing-content sm:max-w-md sm:text-base md:max-w-xl"
               title="Click to rename workspace"
               aria-label="Workspace Name"
             />
-            <Badge variant="secondary" className="hidden shrink-0 font-mono text-[10px] uppercase sm:inline-flex">
+            <Badge variant="secondary" className="hidden shrink-0 font-mono text-[10px] uppercase lg:inline-flex">
               {project.role}
             </Badge>
           </div>
         </div>
 
         {/* Right Header Controls: Knowledge Base, Manage Access Dialog, Workspace Settings Dialog, Theme Toggle, Sources Sidebar Toggle */}
-        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
           <Button
             type="button"
             variant="outline"
@@ -2143,9 +3220,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
             onClick={() => navigate(`/projects/${project.project_uuid}/knowledge-base`)}
             title="Open dedicated Knowledge Base manager"
             data-testid="kc-open-kb-page-btn"
+            className="hidden md:inline-flex"
           >
             <DatabaseIcon data-icon="inline-start" />
-            <span className="hidden md:inline">Knowledge Base</span>
+            <span className="hidden lg:inline">Knowledge Base</span>
             <Badge
               variant="secondary"
               className="ml-0.5 px-1.5 py-0 font-mono text-[10px] tabular-nums"
@@ -2157,100 +3235,137 @@ export function ProjectWorkspacePage(): React.ReactElement {
           {/* Manage Access / Collaborators Dialog (`invites` & `project_members`) */}
           <Dialog open={collabDialogOpen} onOpenChange={setCollabDialogOpen}>
             <DialogTrigger asChild>
-              <Button variant="outline" size="sm">
+              <Button variant="outline" size="sm" className="hidden md:inline-flex">
                 <UsersIcon data-icon="inline-start" />
-                <span>Manage Access</span>
+                <span className="hidden lg:inline">Manage Access</span>
               </Button>
             </DialogTrigger>
-            <DialogContent data-workspace-theme={store.theme} className="sm:max-w-md">
-              <DialogHeader>
-                <DialogTitle>Workspace Collaborators</DialogTitle>
-                <DialogDescription>
-                  Manage team members and email invites for <strong>{project.name}</strong> (up to {project.max_members} members).
+            <DialogContent
+              data-workspace-theme={store.theme}
+              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-card font-sans text-foreground sm:max-w-lg"
+            >
+              <DialogHeader className="gap-1.5">
+                <DialogTitle className="text-lg font-semibold tracking-tight text-foreground">
+                  Manage Access
+                </DialogTitle>
+                <DialogDescription className="text-sm leading-relaxed text-foreground/80">
+                  Manage workspace creators, team members, and pending invites for{' '}
+                  <strong className="font-semibold text-foreground">{project.name}</strong>{' '}
+                  (up to {project.max_members} members).
                 </DialogDescription>
               </DialogHeader>
 
-              <form onSubmit={handleInviteCollaborator} className="flex flex-col gap-4">
+              <form onSubmit={handleInviteCollaborator} className="flex flex-col gap-5">
                 <FieldGroup>
-                  <Field>
-                    <FieldLabel htmlFor="workspace-invite-email">
-                      Invite by Email
+                  <Field className="gap-2">
+                    <FieldLabel
+                      htmlFor="workspace-invite-email"
+                      className="text-sm font-medium text-foreground"
+                    >
+                      Invite Collaborator by Email
                     </FieldLabel>
-                    <div className="flex gap-2">
+                    <div className="flex flex-col gap-2.5 sm:flex-row">
                       <Input
                         id="workspace-invite-email"
                         type="email"
-                        placeholder="researcher@team.dev"
+                        placeholder="teammate@company.com"
                         value={inviteEmail}
                         onChange={(e) => setInviteEmail(e.target.value)}
-                        className="flex-1"
+                        className="h-9 flex-1 text-sm text-foreground placeholder:text-foreground/50"
                       />
-                      <Select
-                        value={inviteRole}
-                        onValueChange={(v) => setInviteRole(v as InviteRole)}
-                      >
-                        <SelectTrigger className="w-28" aria-label="Role">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent data-workspace-theme={store.theme}>
-                          <SelectGroup>
-                            <SelectItem value="edit">Edit</SelectItem>
-                            <SelectItem value="view">View</SelectItem>
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                      <Button type="submit" size="sm">
-                        <UserPlusIcon data-icon="inline-start" />
-                        Invite
-                      </Button>
+                      <div className="flex items-center gap-2">
+                        <Select
+                          value={inviteRole}
+                          onValueChange={(v) => setInviteRole(v as InviteRole)}
+                        >
+                          <SelectTrigger
+                            className="h-9 w-full text-sm font-medium text-foreground sm:w-28"
+                            aria-label="Role"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent data-workspace-theme={store.theme}>
+                            <SelectGroup>
+                              <SelectItem value="edit">Editor</SelectItem>
+                              <SelectItem value="view">Viewer</SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                        <Button type="submit" size="sm" className="h-9 shrink-0 px-3.5 text-sm font-medium">
+                          <UserPlusIcon data-icon="inline-start" />
+                          Invite
+                        </Button>
+                      </div>
                     </div>
                     {inviteError && (
-                      <p className="text-xs text-destructive">{inviteError}</p>
+                      <p className="text-sm font-medium text-destructive">{inviteError}</p>
                     )}
                   </Field>
                 </FieldGroup>
 
-                <div className="flex flex-col gap-2">
-                  <span className="font-mono text-xs text-muted-foreground">
-                    MEMBERS &amp; PENDING INVITES ({1 + project.invites.length} / {project.max_members})
-                  </span>
-                  <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 p-2.5">
-                    <div className="flex items-center justify-between rounded-md bg-card px-2.5 py-1.5 text-xs font-normal">
-                      <span className="font-mono text-[11px] font-normal text-muted-foreground">
-                        {user?.email || 'dev_user_1@kc.local'} (You)
-                      </span>
-                      <Badge variant="secondary" className="font-mono text-[10px] font-normal uppercase">
-                        owner
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-foreground/80">
+                      Workspace Creators &amp; Members
+                    </span>
+                    <span className="text-xs font-medium text-foreground/75 tabular-nums">
+                      {1 + project.invites.length} of {project.max_members} seats
+                    </span>
+                  </div>
+                  <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/25 p-2.5">
+                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3.5 py-2.5">
+                      <div className="flex min-w-0 flex-col gap-0.5">
+                        <span className="truncate text-sm font-medium text-foreground">
+                          {user?.email || 'dev_user_1@kc.local'}
+                        </span>
+                        <span className="text-xs text-foreground/70">
+                          Workspace creator (You)
+                        </span>
+                      </div>
+                      <Badge
+                        variant="secondary"
+                        className="shrink-0 px-2.5 py-0.5 text-xs font-medium capitalize text-foreground"
+                      >
+                        Owner
                       </Badge>
                     </div>
                     {project.invites.map((inv) => (
                       <div
                         key={inv.invite_uuid}
-                        className="flex items-center justify-between gap-2 rounded-md bg-card px-2.5 py-1.5 text-xs font-normal"
+                        className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3.5 py-2.5"
                       >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="truncate text-sm font-medium text-foreground">
                             {inv.email}
                           </span>
-                          <Badge variant="outline" className="font-mono text-[10px] font-normal uppercase">
-                            {inv.role}
-                          </Badge>
+                          <span className="text-xs text-foreground/70">
+                            {inv.accepted_at ? 'Active member' : 'Pending invite'}
+                          </span>
                         </div>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          onClick={() =>
-                            setPendingDelete({
-                              kind: 'invite',
-                              id: inv.invite_uuid,
-                              label: inv.email,
-                            })
-                          }
-                          aria-label={`Remove ${inv.email}`}
-                        >
-                          <Trash2Icon />
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <Badge
+                            variant="outline"
+                            className="border-border px-2.5 py-0.5 text-xs font-medium capitalize text-foreground"
+                          >
+                            {inv.role === 'edit' ? 'Editor' : 'Viewer'}
+                          </Badge>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="text-foreground/75 hover:text-destructive"
+                            onClick={() =>
+                              setPendingDelete({
+                                kind: 'invite',
+                                id: inv.invite_uuid,
+                                label: inv.email,
+                              })
+                            }
+                            aria-label={`Remove ${inv.email}`}
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -2261,6 +3376,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     type="button"
                     variant="outline"
                     onClick={() => setCollabDialogOpen(false)}
+                    className="text-sm font-medium"
                   >
                     Done
                   </Button>
@@ -2269,90 +3385,74 @@ export function ProjectWorkspacePage(): React.ReactElement {
             </DialogContent>
           </Dialog>
 
-          {/* Workspace Settings Dialog (General, Memory, Quotas, SerpApi & BYOK, Delete Project) */}
+          {/* Workspace Settings Dialog (General + Appearance + Delete, Quotas, Search & Keys) */}
           <Dialog open={settingsDialogOpen} onOpenChange={handleOpenSettingsDialog}>
             <DialogTrigger asChild>
-              <Button variant="outline" size="sm" aria-label="Workspace Settings">
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label="Workspace Settings"
+                className="hidden md:inline-flex"
+              >
                 <SettingsIcon data-icon="inline-start" />
-                <span className="hidden sm:inline">Settings</span>
+                <span className="hidden lg:inline">Settings</span>
               </Button>
             </DialogTrigger>
             <DialogContent
               data-workspace-theme={store.theme}
-              className="max-h-[90vh] overflow-y-auto sm:max-w-xl"
+              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-card font-sans text-foreground sm:max-w-2xl"
             >
-              <DialogHeader>
-                <DialogTitle className="text-lg font-medium tracking-tight text-foreground sm:text-xl">
+              <DialogHeader className="gap-1.5">
+                <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
                   Workspace Settings
                 </DialogTitle>
-                <DialogDescription className="text-xs font-normal text-muted-foreground">
-                  Configure project details, standing memory, search &amp; API keys, quotas, or delete this workspace.
+                <DialogDescription className="text-sm leading-relaxed text-foreground/80">
+                  Manage workspace details, sharing, appearance, live usage quotas, and API keys.
                 </DialogDescription>
               </DialogHeader>
 
               <Tabs
                 value={settingsTab}
                 onValueChange={(val) =>
-                  setSettingsTab(
-                    val as 'general' | 'appearance' | 'quotas' | 'keys' | 'danger',
-                  )
+                  setSettingsTab(val as 'general' | 'quotas' | 'keys')
                 }
                 className="w-full"
               >
-                <TabsList className="grid w-full grid-cols-5">
-                  <TabsTrigger value="general" className="text-xs">
+                <TabsList className="grid w-full grid-cols-3 bg-muted/60 p-1">
+                  <TabsTrigger
+                    value="general"
+                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                  >
                     General
                   </TabsTrigger>
-                  <TabsTrigger value="appearance" className="text-xs">
-                    Appearance
-                  </TabsTrigger>
-                  <TabsTrigger value="quotas" className="text-xs">
+                  <TabsTrigger
+                    value="quotas"
+                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                  >
                     Quotas
                   </TabsTrigger>
-                  <TabsTrigger value="keys" className="text-xs">
+                  <TabsTrigger
+                    value="keys"
+                    className="text-sm font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground"
+                  >
                     Search &amp; Keys
-                  </TabsTrigger>
-                  <TabsTrigger value="danger" className="text-xs">
-                    Delete
                   </TabsTrigger>
                 </TabsList>
 
-                {/* TAB 1: General Details & Project Memory */}
-                <TabsContent value="general" className="mt-4">
+                {/* TAB 1: General (Details, Sharing, Appearance, Delete Workspace) */}
+                <TabsContent value="general" className="mt-5 flex flex-col gap-6">
+                  {/* Section 1: Workspace Details */}
                   <form
                     onSubmit={handleSaveGeneralAndMemory}
                     className="flex flex-col gap-4"
                   >
-                    <FieldGroup className="gap-3.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
-                        <span className="truncate font-mono text-muted-foreground">
-                          ID: {project.project_uuid}
-                        </span>
-                        <div className="flex items-center gap-1">
-                          <CopyButton
-                            value={project.project_uuid}
-                            label="Copy ID"
-                            copiedLabel="Copied"
-                            showLabel
-                          />
-                          <CopyButton
-                            value={
-                              typeof window !== 'undefined'
-                                ? `${window.location.origin}/projects/${project.project_uuid}`
-                                : `/projects/${project.project_uuid}`
-                            }
-                            label="Copy link"
-                            copiedLabel="Copied"
-                            showLabel
-                          />
-                        </div>
-                      </div>
-                      <Field>
+                    <FieldGroup className="gap-4">
+                      <Field className="gap-1.5">
                         <FieldLabel
                           htmlFor="settings-project-name"
                           className="text-sm font-medium text-foreground"
                         >
-                          Project Name
+                          Workspace Name
                         </FieldLabel>
                         <Input
                           id="settings-project-name"
@@ -2362,10 +3462,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             setSettingsNameDraft(e.target.value)
                             setGeneralSavedNote(null)
                           }}
+                          className="text-sm text-foreground"
                         />
                       </Field>
 
-                      <Field>
+                      <Field className="gap-1.5">
                         <FieldLabel
                           htmlFor="settings-project-desc"
                           className="text-sm font-medium text-foreground"
@@ -2380,16 +3481,17 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             setSettingsDescDraft(e.target.value)
                             setGeneralSavedNote(null)
                           }}
+                          className="text-sm text-foreground"
                         />
                       </Field>
 
-                      <Field>
+                      <Field className="gap-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <FieldLabel
                             htmlFor="settings-project-memory"
                             className="text-sm font-medium text-foreground"
                           >
-                            Project Memory
+                            Workspace Notes
                           </FieldLabel>
                           <div className="flex items-center gap-2">
                             <Checkbox
@@ -2402,412 +3504,619 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             />
                             <FieldLabel
                               htmlFor="settings-memory-enabled"
-                              className="cursor-pointer text-xs font-normal text-muted-foreground"
+                              className="cursor-pointer text-xs font-medium text-foreground/80"
                             >
-                              Active across conversations
+                              Enabled
                             </FieldLabel>
                           </div>
                         </div>
                         <Textarea
                           id="settings-project-memory"
-                          rows={4}
+                          rows={3}
                           disabled={!settingsMemoryEnabled}
-                          placeholder="Standing instructions, domain terminology, or architectural conventions the agent should remember across all conversations in this project..."
+                          placeholder="Standing notes, domain terminology, or conventions for this workspace..."
                           value={settingsMemoryDraft}
                           onChange={(e) => {
                             setSettingsMemoryDraft(e.target.value)
                             setGeneralSavedNote(null)
                           }}
+                          className="text-sm text-foreground"
                         />
-                        <FieldDescription className="text-[11px] font-normal text-muted-foreground/80">
-                          Injected into the agent context for every conversation in this workspace when enabled.
-                        </FieldDescription>
-                      </Field>
-
-                      <Field>
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel className="text-sm font-medium text-foreground">
-                            Agent Orb Style
-                          </FieldLabel>
-                          <div className="flex items-center gap-1 rounded-lg border border-border bg-muted/40 p-1">
-                            <button
-                              type="button"
-                              onClick={() => handleSelectOrbStyle('sphere')}
-                              className={cn(
-                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                                currentOrbStyle === 'sphere'
-                                  ? 'bg-card text-foreground shadow-2xs font-semibold'
-                                  : 'text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              ✦ Celestial Sphere
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleSelectOrbStyle('ring')}
-                              className={cn(
-                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                                currentOrbStyle === 'ring'
-                                  ? 'bg-card text-foreground shadow-2xs font-semibold'
-                                  : 'text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              🌀 Fluid Ring
-                            </button>
-                          </div>
-                        </div>
-                        <FieldDescription className="text-[11px] font-normal text-muted-foreground/80">
-                          Toggle between the celestial gaseous sphere and the fluid chromatic ring orb. Also preview both side-by-side in the Appearance tab.
-                        </FieldDescription>
                       </Field>
                     </FieldGroup>
 
-                    {generalSavedNote && (
-                      <p className="text-xs font-normal text-primary">
-                        {generalSavedNote}
-                      </p>
-                    )}
-
-                    <DialogFooter>
-                      <Button type="submit" size="sm">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      {generalSavedNote ? (
+                        <p className="text-sm font-medium text-primary">
+                          {generalSavedNote}
+                        </p>
+                      ) : (
+                        <span />
+                      )}
+                      <Button type="submit" size="sm" className="text-sm font-medium">
                         Save Changes
                       </Button>
-                    </DialogFooter>
+                    </div>
                   </form>
-                </TabsContent>
 
-                {/* TAB 2: Appearance & Agent Orb Selection */}
-                <TabsContent value="appearance" className="mt-4 flex flex-col gap-5">
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center gap-2">
-                      <SparklesIcon className="size-4 text-primary" />
-                      <h3 className="text-sm font-semibold tracking-tight text-foreground">
-                        Agent Orb Visual Identity
-                      </h3>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Choose which visual representation to use for the Knowledge Cartographer agent across the empty-state hero, subheader, and chat response avatars.
-                    </p>
-                  </div>
-
-                  <div
-                    className="grid grid-cols-1 gap-3.5 sm:grid-cols-2"
-                    role="radiogroup"
-                    aria-label="Agent Orb Style Selection"
-                  >
-                    {/* Option 1: Celestial Gaseous Sphere */}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={currentOrbStyle === 'sphere'}
-                      onClick={() => handleSelectOrbStyle('sphere')}
-                      className={cn(
-                        'group relative flex flex-col items-start gap-3 rounded-xl border p-4 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                        currentOrbStyle === 'sphere'
-                          ? 'border-primary bg-primary/5 ring-1 ring-primary/40 shadow-xs'
-                          : 'border-border/70 bg-card/60 hover:border-border hover:bg-card',
-                      )}
-                    >
-                      <div className="flex w-full items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={cn(
-                              'flex size-4 items-center justify-center rounded-full border transition-colors',
-                              currentOrbStyle === 'sphere'
-                                ? 'border-primary bg-primary text-primary-foreground'
-                                : 'border-muted-foreground/40',
-                            )}
-                          >
-                            {currentOrbStyle === 'sphere' && (
-                              <span className="size-1.5 rounded-full bg-white" />
-                            )}
-                          </span>
-                          <span className="text-xs font-semibold text-foreground">
-                            Celestial Gaseous Sphere
-                          </span>
-                        </div>
-                        {currentOrbStyle === 'sphere' && (
-                          <Badge
-                            variant="secondary"
-                            className="font-mono text-[10px] uppercase text-primary"
-                          >
-                            Active
-                          </Badge>
-                        )}
-                      </div>
-
-                      {/* Live preview */}
-                      <div className="relative mx-auto flex h-24 w-24 items-center justify-center">
-                        <AuraBlob
-                          variant="hero"
-                          color={auraPalette.color}
-                          midColor={auraPalette.midColor}
-                          deepColor={auraPalette.deepColor}
-                          backgroundColor="transparent"
-                          cursorInteraction
-                          className="size-full"
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1 text-left">
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          Soft glowing aura blob with shifting gaseous plasma. Stationary on hover with an ambient luminous boost.
-                        </p>
-                        <span className="font-mono text-[10px] text-muted-foreground/75">
-                          React Bits Pro · Raymarched Multi-Shell
-                        </span>
-                      </div>
-                    </button>
-
-                    {/* Option 2: Fluid Chromatic Ring */}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={currentOrbStyle === 'ring'}
-                      onClick={() => handleSelectOrbStyle('ring')}
-                      className={cn(
-                        'group relative flex flex-col items-start gap-3 rounded-xl border p-4 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                        currentOrbStyle === 'ring'
-                          ? 'border-primary bg-primary/5 ring-1 ring-primary/40 shadow-xs'
-                          : 'border-border/70 bg-card/60 hover:border-border hover:bg-card',
-                      )}
-                    >
-                      <div className="flex w-full items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={cn(
-                              'flex size-4 items-center justify-center rounded-full border transition-colors',
-                              currentOrbStyle === 'ring'
-                                ? 'border-primary bg-primary text-primary-foreground'
-                                : 'border-muted-foreground/40',
-                            )}
-                          >
-                            {currentOrbStyle === 'ring' && (
-                              <span className="size-1.5 rounded-full bg-white" />
-                            )}
-                          </span>
-                          <span className="text-xs font-semibold text-foreground">
-                            Fluid Chromatic Ring
-                          </span>
-                        </div>
-                        {currentOrbStyle === 'ring' && (
-                          <Badge
-                            variant="secondary"
-                            className="font-mono text-[10px] uppercase text-primary"
-                          >
-                            Active
-                          </Badge>
-                        )}
-                      </div>
-
-                      {/* Live preview */}
-                      <div className="relative mx-auto flex h-24 w-24 items-center justify-center">
-                        <Orb
-                          variant="hero"
-                          colors={[
-                            auraPalette.color,
-                            auraPalette.midColor,
-                            auraPalette.deepColor,
-                          ]}
-                          backgroundColor="transparent"
-                          rotateOnHover
-                          followCursor
-                          intro={false}
-                          className="size-full"
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1 text-left">
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          Dynamic organic fluid ring with wobbling light trails, simplex noise deformation, and kinetic swirl.
-                        </p>
-                        <span className="font-mono text-[10px] text-muted-foreground/75">
-                          Original React Bits · Simplex 3D Noise Ring
-                        </span>
-                      </div>
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between rounded-lg border border-border bg-card/50 p-3">
+                  {/* Section 2: Sharing (Workspace ID removed — clean sharing controls only) */}
+                  <div className="flex flex-col gap-3 border-t border-border pt-5">
                     <div className="flex flex-col gap-0.5">
-                      <span className="text-xs font-medium text-foreground">
-                        Workspace Theme
-                      </span>
-                      <span className="text-[11px] text-muted-foreground">
-                        Currently using {store.theme} mode
-                      </span>
+                      <h3 className="text-sm font-semibold text-foreground">
+                        Sharing
+                      </h3>
+                      <p className="text-[13px] leading-relaxed text-foreground/75">
+                        Share this workspace link or invite collaborators ({1 + project.invites.length} of {project.max_members} seats used).
+                      </p>
                     </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={toggleTheme}
-                      className="text-xs"
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3">
+                      <div className="flex items-center gap-2.5">
+                        <Share2Icon className="size-4 shrink-0 text-primary" />
+                        <span className="text-sm font-medium text-foreground">
+                          Workspace link &amp; collaborators
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <CopyButton
+                          value={
+                            typeof window !== 'undefined'
+                              ? `${window.location.origin}/projects/${project.project_uuid}`
+                              : `/projects/${project.project_uuid}`
+                          }
+                          label="Copy share link"
+                          copiedLabel="Link copied"
+                          showLabel
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setSettingsDialogOpen(false)
+                            setCollabDialogOpen(true)
+                          }}
+                          className="text-xs font-medium"
+                        >
+                          <UsersIcon data-icon="inline-start" />
+                          Manage Access
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Section 3: Appearance (Integrated Theme + Agent Orb Style) */}
+                  <div className="flex flex-col gap-4 border-t border-border pt-5">
+                    <div className="flex flex-col gap-0.5">
+                      <h3 className="text-sm font-semibold text-foreground">
+                        Appearance
+                      </h3>
+                      <p className="text-[13px] leading-relaxed text-foreground/75">
+                        Customize workspace theme and the visual orb used for your assistant.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3">
+                      <div className="flex flex-col gap-0.5">
+                        <span className="text-sm font-medium text-foreground">
+                          Color Theme
+                        </span>
+                        <span className="text-xs text-foreground/75">
+                          Currently using {store.theme === 'dark' ? 'Dark' : 'Light'} mode
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={toggleTheme}
+                        className="text-xs font-medium"
+                      >
+                        {store.theme === 'dark' ? (
+                          <>
+                            <SunIcon data-icon="inline-start" />
+                            Switch to Light
+                          </>
+                        ) : (
+                          <>
+                            <MoonIcon data-icon="inline-start" />
+                            Switch to Dark
+                          </>
+                        )}
+                      </Button>
+                    </div>
+
+                    <div
+                      className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+                      role="radiogroup"
+                      aria-label="Agent Orb Style Selection"
                     >
-                      {store.theme === 'dark' ? (
-                        <>
-                          <SunIcon data-icon="inline-start" />
-                          Switch to Light
-                        </>
-                      ) : (
-                        <>
-                          <MoonIcon data-icon="inline-start" />
-                          Switch to Dark
-                        </>
-                      )}
-                    </Button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={currentOrbStyle === 'sphere'}
+                        onClick={() => handleSelectOrbStyle('sphere')}
+                        className={cn(
+                          'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          currentOrbStyle === 'sphere'
+                            ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
+                            : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
+                        )}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={cn(
+                                'flex size-4 items-center justify-center rounded-full border transition-colors',
+                                currentOrbStyle === 'sphere'
+                                  ? 'border-primary bg-primary text-primary-foreground'
+                                  : 'border-foreground/40',
+                              )}
+                            >
+                              {currentOrbStyle === 'sphere' && (
+                                <span className="size-1.5 rounded-full bg-primary-foreground" />
+                              )}
+                            </span>
+                            <span className="text-sm font-semibold text-foreground">
+                              Celestial Sphere
+                            </span>
+                          </div>
+                          {currentOrbStyle === 'sphere' && (
+                            <Badge
+                              variant="secondary"
+                              className="px-2 py-0.5 text-xs font-medium text-primary"
+                            >
+                              Active
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+                          <AuraBlob
+                            variant="hero"
+                            color={auraPalette.color}
+                            midColor={auraPalette.midColor}
+                            deepColor={auraPalette.deepColor}
+                            backgroundColor="transparent"
+                            cursorInteraction
+                            className="size-full"
+                          />
+                        </div>
+                        <p className="text-xs leading-relaxed text-foreground/75">
+                          Luminous gaseous sphere with subtle ambient glow.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={currentOrbStyle === 'ring'}
+                        onClick={() => handleSelectOrbStyle('ring')}
+                        className={cn(
+                          'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          currentOrbStyle === 'ring'
+                            ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
+                            : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
+                        )}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={cn(
+                                'flex size-4 items-center justify-center rounded-full border transition-colors',
+                                currentOrbStyle === 'ring'
+                                  ? 'border-primary bg-primary text-primary-foreground'
+                                  : 'border-foreground/40',
+                              )}
+                            >
+                              {currentOrbStyle === 'ring' && (
+                                <span className="size-1.5 rounded-full bg-primary-foreground" />
+                              )}
+                            </span>
+                            <span className="text-sm font-semibold text-foreground">
+                              Fluid Ring
+                            </span>
+                          </div>
+                          {currentOrbStyle === 'ring' && (
+                            <Badge
+                              variant="secondary"
+                              className="px-2 py-0.5 text-xs font-medium text-primary"
+                            >
+                              Active
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+                          <Orb
+                            variant="hero"
+                            colors={[
+                              auraPalette.color,
+                              auraPalette.midColor,
+                              auraPalette.deepColor,
+                            ]}
+                            backgroundColor="transparent"
+                            rotateOnHover
+                            followCursor
+                            intro={false}
+                            className="size-full"
+                          />
+                        </div>
+                        <p className="text-xs leading-relaxed text-foreground/75">
+                          Organic chromatic ring with kinetic light trails.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Section 4: Delete Workspace (Integrated into General) */}
+                  <div className="flex flex-col gap-3.5 border-t border-border pt-5">
+                    <div className="flex flex-col gap-4 rounded-xl border border-destructive/45 bg-destructive/8 p-4">
+                      <div className="flex flex-col gap-1">
+                        <h3 className="text-sm font-semibold text-destructive">
+                          Delete Workspace
+                        </h3>
+                        <p className="text-[13px] leading-relaxed text-foreground/80">
+                          Deleting <strong className="font-semibold text-foreground">&quot;{project.name}&quot;</strong> permanently removes its uploaded documents, indexed passages, knowledge graph entities, and conversation history.
+                        </p>
+                      </div>
+
+                      <Field className="gap-1.5">
+                        <FieldLabel
+                          htmlFor="delete-project-confirm-input"
+                          className="text-sm font-medium text-foreground"
+                        >
+                          Type <span className="font-semibold text-foreground">&quot;{project.name}&quot;</span> to confirm deletion
+                        </FieldLabel>
+                        <Input
+                          id="delete-project-confirm-input"
+                          type="text"
+                          placeholder={project.name}
+                          value={deleteConfirmInput}
+                          onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                          className="text-sm text-foreground placeholder:text-foreground/45"
+                        />
+                      </Field>
+
+                      <div className="flex justify-end">
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="sm"
+                          disabled={!isDeleteConfirmMatch}
+                          onClick={handleDeleteProjectWorkspace}
+                          className="text-sm font-medium"
+                        >
+                          <Trash2Icon data-icon="inline-start" />
+                          Delete Workspace
+                        </Button>
+                      </div>
+                    </div>
                   </div>
                 </TabsContent>
 
-                {/* TAB 2: Workspace & Personal Quotas */}
-                <TabsContent value="quotas" className="mt-4 flex flex-col gap-4">
-                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-medium text-foreground">
-                        Workspace Quotas
+                {/* TAB 2: Live Usage & Quotas */}
+                <TabsContent value="quotas" className="mt-5 flex flex-col gap-5">
+                  {/* Top Summary Header */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-col gap-0.5">
+                      <h3 className="text-base font-semibold tracking-tight text-foreground">
+                        Your Usage &amp; Limits
+                      </h3>
+                      <p className="text-[13px] text-foreground/75">
+                        Live tracked consumption across AI queries, tokens, search, research, and storage.
+                      </p>
+                    </div>
+                    <Badge
+                      variant="secondary"
+                      className="px-2.5 py-1 text-xs font-medium text-foreground"
+                    >
+                      {usageSummary?.day ? `UTC ${usageSummary.day}` : 'Daily UTC Reset'}
+                    </Badge>
+                  </div>
+
+                  {/* Key Totals Overview Grid */}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
+                      <span className="text-xs font-medium text-foreground/75">
+                        LLM Calls Today
                       </span>
-                      <Badge variant="secondary" className="font-mono text-[10px] font-normal uppercase">
+                      <span className="text-lg font-semibold tabular-nums text-foreground">
+                        {(usageSummary?.daily_used.llm_call ?? 0).toLocaleString()}
+                        <span className="text-xs font-normal text-foreground/65">
+                          {' '}/ {(usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls).toLocaleString()}
+                        </span>
+                      </span>
+                      <span className="text-xs text-foreground/65 tabular-nums">
+                        Total: {formatCompactNumber(usageSummary?.totals?.llm_calls ?? usageSummary?.daily_used.llm_call ?? 0)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
+                      <span className="text-xs font-medium text-foreground/75">
+                        LLM Tokens
+                      </span>
+                      <span className="text-lg font-semibold tabular-nums text-foreground">
+                        {formatCompactNumber(
+                          usageSummary?.totals?.llm_total_tokens ??
+                            usageSummary?.daily_used.llm_total_tokens ??
+                            0,
+                        )}
+                      </span>
+                      <span className="text-xs text-foreground/65 tabular-nums">
+                        Today: {formatCompactNumber(usageSummary?.daily_used.llm_total_tokens ?? 0)}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
+                      <span className="text-xs font-medium text-foreground/75">
+                        Web Searches
+                      </span>
+                      <span className="text-lg font-semibold tabular-nums text-foreground">
+                        {(
+                          (usageSummary?.daily_used.web_search ?? 0) +
+                          (usageSummary?.daily_used.serp_search ?? 0)
+                        ).toLocaleString()}
+                        <span className="text-xs font-normal text-foreground/65">
+                          {' '}/ {(
+                            (usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY) +
+                            (usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day)
+                          ).toLocaleString()}
+                        </span>
+                      </span>
+                      <span className="text-xs text-foreground/65 tabular-nums">
+                        Total: {formatCompactNumber(
+                          (usageSummary?.totals?.web_searches ?? 0) +
+                            (usageSummary?.totals?.serp_searches ?? 0),
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
+                      <span className="text-xs font-medium text-foreground/75">
+                        Deep Research
+                      </span>
+                      <span className="text-lg font-semibold tabular-nums text-foreground">
+                        {(usageSummary?.totals?.deep_research_runs ?? usageSummary?.daily_used.deep_research_runs ?? 0).toLocaleString()}
+                      </span>
+                      <span className="text-xs text-foreground/65 tabular-nums">
+                        Active: {usageSummary?.totals?.active_research_runs ?? 0} / {usageSummary?.daily_limits.active_research_runs ?? 2}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Detailed Per-Resource Tracked Usage & Limits */}
+                  <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/20 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground">
+                        Account Usage Breakdown
+                      </span>
+                      <span className="text-xs font-medium text-foreground/70">
+                        Actual usage vs. limit
+                      </span>
+                    </div>
+
+                    {usageSummary?.resources && usageSummary.resources.length > 0 ? (
+                      <div className="flex flex-col gap-3.5">
+                        {usageSummary.resources.map((res) => {
+                          const isBytes = res.unit === 'bytes'
+                          const usedText = isBytes
+                            ? formatByteSize(res.used)
+                            : res.used.toLocaleString()
+                          const limitText =
+                            res.limit !== null && res.limit !== undefined
+                              ? isBytes
+                                ? formatByteSize(res.limit)
+                                : res.limit.toLocaleString()
+                              : null
+                          const pct =
+                            res.limit && res.limit > 0
+                              ? Math.min(100, Math.round((res.used / res.limit) * 100))
+                              : null
+                          const secondaryBits: string[] = []
+                          if (res.total_used !== undefined && res.window !== 'total') {
+                            secondaryBits.push(
+                              `All-time: ${isBytes ? formatByteSize(res.total_used) : res.total_used.toLocaleString()}`,
+                            )
+                          }
+                          if (
+                            res.input_used !== undefined &&
+                            res.output_used !== undefined &&
+                            (res.input_used > 0 || res.output_used > 0)
+                          ) {
+                            secondaryBits.push(
+                              `In ${formatCompactNumber(res.input_used)} · Out ${formatCompactNumber(res.output_used)}`,
+                            )
+                          } else if (
+                            res.total_input_used !== undefined &&
+                            res.total_output_used !== undefined &&
+                            (res.total_input_used > 0 || res.total_output_used > 0)
+                          ) {
+                            secondaryBits.push(
+                              `In ${formatCompactNumber(res.total_input_used)} · Out ${formatCompactNumber(res.total_output_used)}`,
+                            )
+                          }
+                          if (res.today_used !== undefined && res.window === 'total') {
+                            secondaryBits.push(`Today: ${res.today_used.toLocaleString()}`)
+                          }
+                          if (res.max_file_bytes) {
+                            secondaryBits.push(`Max ${formatByteSize(res.max_file_bytes)}/file`)
+                          }
+                          if (res.max_per_conversation) {
+                            secondaryBits.push(`Max ${res.max_per_conversation}/chat`)
+                          }
+
+                          return (
+                            <div key={res.key} className="flex flex-col gap-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[13px] font-medium text-foreground">
+                                    {res.label}
+                                  </span>
+                                  <span className="rounded-md border border-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground/75">
+                                    {formatUsageWindowLabel(res.window)}
+                                  </span>
+                                </div>
+                                <span className="text-[13px] font-semibold tabular-nums text-foreground">
+                                  {usedText}
+                                  {limitText !== null ? (
+                                    <span className="font-normal text-foreground/70">
+                                      {' '}/ {limitText}
+                                      {!isBytes && res.unit ? ` ${res.unit}` : ''}
+                                    </span>
+                                  ) : (
+                                    !isBytes && res.unit ? (
+                                      <span className="font-normal text-foreground/70">
+                                        {' '}{res.unit}
+                                      </span>
+                                    ) : null
+                                  )}
+                                </span>
+                              </div>
+                              {pct !== null && <Progress value={pct} />}
+                              {secondaryBits.length > 0 && (
+                                <span className="text-xs text-foreground/65 tabular-nums">
+                                  {secondaryBits.join(' · ')}
+                                </span>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-3.5">
+                        {[
+                          {
+                            label: 'Daily AI Queries',
+                            used: usageSummary?.daily_used.llm_call ?? 0,
+                            limit: usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls,
+                            unit: 'calls',
+                          },
+                          {
+                            label: 'Daily Document Uploads',
+                            used: usageSummary?.daily_used.doc_upload ?? 0,
+                            limit: usageSummary?.daily_limits.doc_upload ?? project.daily_uploads,
+                            unit: 'uploads',
+                          },
+                          {
+                            label: 'Managed Web Searches',
+                            used: usageSummary?.daily_used.web_search ?? 0,
+                            limit: usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY,
+                            unit: 'searches',
+                          },
+                          {
+                            label: 'SerpApi Searches (Daily)',
+                            used: usageSummary?.daily_used.serp_search ?? 0,
+                            limit: usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day,
+                            unit: 'searches',
+                          },
+                        ].map((row) => (
+                          <div key={row.label} className="flex flex-col gap-1.5">
+                            <div className="flex items-center justify-between text-[13px]">
+                              <span className="font-medium text-foreground">{row.label}</span>
+                              <span className="font-semibold tabular-nums text-foreground">
+                                {row.used.toLocaleString()}{' '}
+                                <span className="font-normal text-foreground/70">
+                                  / {row.limit.toLocaleString()} {row.unit}
+                                </span>
+                              </span>
+                            </div>
+                            <Progress
+                              value={Math.min(
+                                100,
+                                Math.round((row.used / Math.max(1, row.limit)) * 100),
+                              )}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Current Workspace Capacity */}
+                  <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/20 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-foreground">
+                        This Workspace
+                      </span>
+                      <Badge
+                        variant="secondary"
+                        className="px-2 py-0.5 text-xs font-medium capitalize text-foreground"
+                      >
                         {project.role}
                       </Badge>
                     </div>
 
-                    <div className="flex flex-col gap-3 text-xs">
-                      <div className="flex flex-col gap-1">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-muted-foreground">Team Members</span>
-                          <span className="font-mono text-foreground">
-                            {1 + project.invites.length} / {project.max_members} members
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-[13px]">
+                          <span className="font-medium text-foreground/85">Team Members</span>
+                          <span className="font-semibold tabular-nums text-foreground">
+                            {1 + project.invites.length} / {project.max_members}
                           </span>
                         </div>
                         <Progress
                           value={Math.min(
                             100,
                             Math.round(
-                              ((1 + project.invites.length) /
-                                Math.max(1, project.max_members)) *
-                              100,
+                              ((1 + project.invites.length) / Math.max(1, project.max_members)) * 100,
                             ),
                           )}
                         />
                       </div>
 
-                      <div className="flex flex-col gap-1">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-muted-foreground">
-                            Uploaded Documents (5 MB max per file)
-                          </span>
-                          <span className="font-mono text-foreground">
-                            {projectDocuments.length} / {project.max_docs} docs
+                      <div className="flex flex-col gap-1.5">
+                        <div className="flex justify-between text-[13px]">
+                          <span className="font-medium text-foreground/85">Workspace Documents</span>
+                          <span className="font-semibold tabular-nums text-foreground">
+                            {projectDocuments.length} / {project.max_docs}
                           </span>
                         </div>
                         <Progress
                           value={Math.min(
                             100,
-                            Math.round(
-                              (projectDocuments.length /
-                                Math.max(1, project.max_docs)) *
-                              100,
-                            ),
-                          )}
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-muted-foreground">
-                            Daily Document Uploads
-                          </span>
-                          <span className="font-mono text-foreground">
-                            {usageSummary?.daily_used.doc_upload ?? projectDocuments.length} /{' '}
-                            {usageSummary?.daily_limits.doc_upload ?? project.daily_uploads} today
-                          </span>
-                        </div>
-                        <Progress
-                          value={Math.min(
-                            100,
-                            Math.round(
-                              ((usageSummary?.daily_used.doc_upload ?? projectDocuments.length) /
-                                Math.max(
-                                  1,
-                                  usageSummary?.daily_limits.doc_upload ?? project.daily_uploads,
-                                )) *
-                              100,
-                            ),
-                          )}
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1">
-                        <div className="flex justify-between text-[11px]">
-                          <span className="text-muted-foreground">
-                            Daily Managed AI Queries
-                          </span>
-                          <span className="font-mono text-foreground">
-                            {usageSummary?.daily_used.llm_call ??
-                              store.messages.filter(
-                                (m) =>
-                                  m.type === 'ai' &&
-                                  projectConversations.some(
-                                    (c) => c.convo_uuid === m.convo_uuid,
-                                  ),
-                              ).length}{' '}
-                            / {usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls} today
-                          </span>
-                        </div>
-                        <Progress
-                          value={Math.min(
-                            100,
-                            Math.round(
-                              ((usageSummary?.daily_used.llm_call ??
-                                store.messages.filter(
-                                  (m) =>
-                                    m.type === 'ai' &&
-                                    projectConversations.some(
-                                      (c) => c.convo_uuid === m.convo_uuid,
-                                    ),
-                                ).length) /
-                                Math.max(
-                                  1,
-                                  usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls,
-                                )) *
-                              100,
-                            ),
+                            Math.round((projectDocuments.length / Math.max(1, project.max_docs)) * 100),
                           )}
                         />
                       </div>
                     </div>
+
+                    <div className="flex flex-wrap items-center gap-4 border-t border-border/70 pt-2.5 text-xs font-medium text-foreground/75 tabular-nums">
+                      <span>{projectConversations.length} conversations</span>
+                      <span>{projectArtifacts.length} artifacts saved</span>
+                      {usageSummary?.totals?.storage_bytes !== undefined && (
+                        <span>{formatByteSize(usageSummary.totals.storage_bytes)} total uploaded</span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/30 p-3 text-[11px] leading-relaxed text-muted-foreground">
-                    <span className="text-xs font-medium text-foreground">
-                      Personal &amp; Shared Quota Rules
+                  <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/20 p-4 text-[13px] leading-relaxed text-foreground/80">
+                    <span className="text-sm font-semibold text-foreground">
+                      Quota Rules
                     </span>
-                    <ul className="flex flex-col gap-1 list-disc pl-4">
+                    <ul className="flex list-disc flex-col gap-1.5 pl-4">
                       <li>
-                        Every metered action checks your personal daily allowance first, then the workspace cap.
+                        Metered actions check your personal allowance first, then workspace limits.
                       </li>
                       <li>
                         {savedSerpKeyPresent
                           ? 'Your personal SerpApi key stored on this device powers Web Search and Deep Research.'
                           : vertexSearchEnabled
-                            ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded Google searches per user per day (~8 per deep research run). Save a personal SerpApi key below to route search through your own account.`
-                            : 'Enter your personal SerpApi key in Search & Keys below (stored locally on this device only) to enable live Web Search and Deep Research.'}
+                            ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded searches per user per day. Add a personal SerpApi key in Search & Keys to use your own quota.`
+                            : 'Add a personal SerpApi key in Search & Keys (stored locally on this device only) to enable live Web Search and Deep Research.'}
                       </li>
                       <li>
-                        Switch to <strong>BYOK</strong> with your own API key for unlimited interactive chat turns when managed quota is spent.
+                        Switch to <strong className="font-semibold text-foreground">BYOK</strong> with your own API key for unlimited interactive chat turns when managed quota is spent.
                       </li>
                     </ul>
                   </div>
                 </TabsContent>
 
                 {/* TAB 3: Web Search (SerpApi) & BYOK LLM Keys */}
-                <TabsContent value="keys" className="mt-4">
+                <TabsContent value="keys" className="mt-5">
                   <form
                     onSubmit={handleSaveSearchAndApiSettings}
-                    className="flex flex-col gap-4"
+                    className="flex flex-col gap-5"
                   >
-                    <FieldGroup className="gap-3.5">
-                      <Field>
+                    <FieldGroup className="gap-4">
+                      <Field className="gap-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <FieldLabel
                             htmlFor="settings-serp-key"
@@ -2823,13 +4132,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                   ? 'default'
                                   : 'outline'
                             }
-                            className="font-mono text-[10px] font-normal"
+                            className="px-2 py-0.5 text-xs font-medium"
                           >
                             {serpKeyDraft.trim() !== (getSerpApiKey() || '')
                               ? 'Unsaved — Click Save'
                               : savedSerpKeyPresent
                                 ? 'Saved On Device'
-                                : 'Not Saved On Device'}
+                                : 'Not Saved'}
                           </Badge>
                         </div>
                         <PasswordInput
@@ -2844,20 +4153,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             setSearchSettingsMessage(null)
                           }}
                         />
-                        <FieldDescription className="text-[11px] font-normal text-muted-foreground/80">
-                          Usable in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Stored locally on this device only (per site origin in browser storage — never stored in server .env) when you click Save Search &amp; API Settings.
+                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
+                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Stored locally in this browser only when you click Save.
                         </FieldDescription>
                       </Field>
 
-                      <Field>
+                      <Field className="gap-2">
                         <FieldLabel className="text-sm font-medium text-foreground">
                           SerpApi Per-User Rate Limits
                         </FieldLabel>
-                        <div className="grid grid-cols-3 gap-2.5">
-                          <div className="flex flex-col gap-1">
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="flex flex-col gap-1.5">
                             <FieldLabel
                               htmlFor="serp-limit-hour"
-                              className="text-[11px] font-normal text-muted-foreground"
+                              className="text-xs font-medium text-foreground/80"
                             >
                               Per Hour (max {SERP_MAX_PER_HOUR})
                             </FieldLabel>
@@ -2879,13 +4188,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 }))
                                 setSearchSettingsMessage(null)
                               }}
+                              className="text-sm text-foreground"
                             />
                           </div>
 
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-1.5">
                             <FieldLabel
                               htmlFor="serp-limit-day"
-                              className="text-[11px] font-normal text-muted-foreground"
+                              className="text-xs font-medium text-foreground/80"
                             >
                               Per Day
                             </FieldLabel>
@@ -2907,13 +4217,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 }))
                                 setSearchSettingsMessage(null)
                               }}
+                              className="text-sm text-foreground"
                             />
                           </div>
 
-                          <div className="flex flex-col gap-1">
+                          <div className="flex flex-col gap-1.5">
                             <FieldLabel
                               htmlFor="serp-limit-month"
-                              className="text-[11px] font-normal text-muted-foreground"
+                              className="text-xs font-medium text-foreground/80"
                             >
                               Per Month (max {SERP_MAX_PER_MONTH})
                             </FieldLabel>
@@ -2935,31 +4246,35 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 }))
                                 setSearchSettingsMessage(null)
                               }}
+                              className="text-sm text-foreground"
                             />
                           </div>
                         </div>
-                        <FieldDescription className="text-[11px] font-normal text-muted-foreground/80">
-                          Set your own hourly, daily, and monthly search thresholds (capped at {SERP_MAX_PER_HOUR}/hr and {SERP_MAX_PER_MONTH}/mo on the free plan). Normalized queries are cached for 24 hours.
+                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
+                          Set your hourly, daily, and monthly search caps (up to {SERP_MAX_PER_HOUR}/hr and {SERP_MAX_PER_MONTH}/mo). Repeated queries are cached for 24 hours.
                         </FieldDescription>
                       </Field>
 
-                      <Field>
-                        <div className="flex items-center justify-between">
+                      <Field className="gap-1.5">
+                        <div className="flex items-center justify-between gap-2">
                           <FieldLabel
                             htmlFor="settings-byok-key"
                             className="text-sm font-medium text-foreground"
                           >
                             Personal LLM API Key (BYOK)
                           </FieldLabel>
-                          <Badge variant="outline" className="font-mono text-[10px] font-normal">
+                          <Badge
+                            variant="outline"
+                            className="px-2 py-0.5 text-xs font-medium text-foreground/80"
+                          >
                             Stored Locally
                           </Badge>
                         </div>
                         <PasswordInput
                           id="settings-byok-key"
                           autoComplete="off"
-                          showLabel="Show Gemini API key"
-                          hideLabel="Hide Gemini API key"
+                          showLabel="Show API key"
+                          hideLabel="Hide API key"
                           placeholder="Paste your Gemini API key for unlimited chat..."
                           value={llmByokKeyDraft}
                           onChange={(e) => {
@@ -2967,8 +4282,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             setSearchSettingsMessage(null)
                           }}
                         />
-                        <FieldDescription className="text-[11px] font-normal text-muted-foreground/80">
-                          Used for interactive chat when your managed daily quota is spent or by choice. Background document ingestion stays on managed models.
+                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
+                          Used for interactive chat when your managed daily quota is spent or whenever BYOK mode is active.
                         </FieldDescription>
                       </Field>
                     </FieldGroup>
@@ -2976,7 +4291,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     {searchSettingsMessage && (
                       <p
                         className={cn(
-                          'text-xs font-normal',
+                          'text-sm font-medium',
                           searchSettingsMessage.kind === 'ok'
                             ? 'text-primary'
                             : 'text-destructive',
@@ -2987,60 +4302,17 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     )}
 
                     <DialogFooter>
-                      <Button type="submit" size="sm">
+                      <Button type="submit" size="sm" className="text-sm font-medium">
                         Save Search &amp; API Settings
                       </Button>
                     </DialogFooter>
                   </form>
                 </TabsContent>
-
-                {/* TAB 4: Danger Zone (Type Project Name to Delete) */}
-                <TabsContent value="danger" className="mt-4">
-                  <div className="flex flex-col gap-4 rounded-lg border border-destructive/40 bg-destructive/5 p-4">
-                    <div className="flex flex-col gap-1">
-                      <h3 className="text-sm font-medium text-destructive">
-                        Delete Project Workspace
-                      </h3>
-                      <p className="text-xs font-normal leading-relaxed text-muted-foreground">
-                        Deleting <strong>&quot;{project.name}&quot;</strong> permanently removes its uploaded documents, indexed passages, knowledge graph nodes, and conversation history.
-                      </p>
-                    </div>
-
-                    <Field>
-                      <FieldLabel
-                        htmlFor="delete-project-confirm-input"
-                        className="text-xs font-normal text-foreground"
-                      >
-                        Type <span className="font-mono font-medium text-foreground">&quot;{project.name}&quot;</span> to confirm deletion
-                      </FieldLabel>
-                      <Input
-                        id="delete-project-confirm-input"
-                        type="text"
-                        placeholder={project.name}
-                        value={deleteConfirmInput}
-                        onChange={(e) => setDeleteConfirmInput(e.target.value)}
-                      />
-                    </Field>
-
-                    <div className="flex justify-end">
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        size="sm"
-                        disabled={!isDeleteConfirmMatch}
-                        onClick={handleDeleteProjectWorkspace}
-                      >
-                        <Trash2Icon data-icon="inline-start" />
-                        Delete Project Workspace
-                      </Button>
-                    </div>
-                  </div>
-                </TabsContent>
               </Tabs>
             </DialogContent>
           </Dialog>
 
-          {/* Dark / Light Surface Theme Toggle */}
+          {/* Dark / Light Surface Theme Toggle (desktop/tablet) */}
           <Button
             type="button"
             variant="ghost"
@@ -3056,24 +4328,102 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 ? 'Switch workspace to light mode'
                 : 'Switch workspace to dark mode'
             }
+            className="hidden md:inline-flex"
           >
             {store.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
           </Button>
 
-          {/* Toggle Right Sources & Upload Sidebar */}
+          {/* Mobile Overflow Actions Menu (< 768px) */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="md:hidden"
+                aria-label="Workspace actions"
+                title="Workspace actions"
+                data-testid="kc-mobile-workspace-menu-btn"
+              >
+                <MoreVerticalIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              data-workspace-theme={store.theme}
+              align="end"
+              className="w-56"
+            >
+              <DropdownMenuLabel className="font-mono text-[11px] text-muted-foreground">
+                Workspace
+              </DropdownMenuLabel>
+              <DropdownMenuItem
+                onSelect={() =>
+                  navigate(`/projects/${project.project_uuid}/knowledge-base`)
+                }
+              >
+                <DatabaseIcon className="mr-2 size-4" />
+                <span>Knowledge Base ({projectDocuments.length})</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setCollabDialogOpen(true)}>
+                <UsersIcon className="mr-2 size-4" />
+                <span>Manage Access</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => openSettingsDialog('general')}>
+                <SettingsIcon className="mr-2 size-4" />
+                <span>Workspace Settings</span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  const nextTheme: 'dark' | 'light' =
+                    store.theme === 'dark' ? 'light' : 'dark'
+                  const next = { ...store, theme: nextTheme }
+                  setStore(next)
+                  saveWorkspaceState(next)
+                  setAppTheme(nextTheme)
+                }}
+              >
+                {store.theme === 'dark' ? (
+                  <SunIcon className="mr-2 size-4" />
+                ) : (
+                  <MoonIcon className="mr-2 size-4" />
+                )}
+                <span>
+                  {store.theme === 'dark'
+                    ? 'Switch to Light Mode'
+                    : 'Switch to Dark Mode'}
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          {/* Toggle Right Sources & Upload Sidebar / Drawer */}
           <Button
             type="button"
-            variant={rightSidebarOpen ? 'secondary' : 'outline'}
-            size="icon-sm"
-            onClick={() => setRightSidebarOpen((prev) => !prev)}
+            variant={isRightPanelOpen ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={handleToggleRightPanel}
             aria-label={
-              rightSidebarOpen ? 'Hide sources sidebar' : 'Show sources sidebar'
+              isRightPanelOpen
+                ? 'Hide sources and artifacts sidebar'
+                : 'Show sources and artifacts sidebar'
             }
             title={
-              rightSidebarOpen ? 'Hide sources sidebar' : 'Show sources sidebar'
+              isRightPanelOpen
+                ? 'Hide sources and artifacts sidebar'
+                : 'Show sources and artifacts sidebar'
             }
+            className="gap-1.5 px-2 xl:size-8 xl:px-0"
+            data-testid="kc-toggle-right-panel-btn"
           >
-            {rightSidebarOpen ? <PanelRightCloseIcon /> : <PanelRightOpenIcon />}
+            {isRightPanelOpen ? (
+              <PanelRightCloseIcon className="size-4" />
+            ) : (
+              <PanelRightOpenIcon className="size-4" />
+            )}
+            <span className="font-mono text-[11px] tabular-nums xl:hidden">
+              {includedDocuments.length}
+            </span>
           </Button>
         </div>
       </header>
@@ -3095,14 +4445,19 @@ export function ProjectWorkspacePage(): React.ReactElement {
         </div>
       )}
 
-      {/* 3-Pane Workspace Body */}
+      {/* 3-Pane Workspace Body (inline sidebars on xl+, slide-over Sheets below xl) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* LEFT PANEL: Conversations Sidebar (`conversations` table) */}
-        {leftSidebarOpen && (
-          <aside
-            aria-label="Project Conversations"
-            className="flex w-72 shrink-0 flex-col border-r border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs"
-          >
+        <ResponsiveSidePanel
+          side="left"
+          isDesktop={isDesktopLayout}
+          desktopOpen={leftSidebarOpen}
+          mobileOpen={mobileLeftOpen}
+          onMobileOpenChange={setMobileLeftOpen}
+          title="Project Conversations"
+          theme={store.theme}
+          asideClassName="flex w-72 shrink-0 flex-col border-r border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs"
+        >
             <div className="flex flex-col gap-2 border-b border-border bg-muted/30 p-3">
               {/* Search Bar with Search Icon */}
               <div className="relative">
@@ -3112,7 +4467,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   placeholder="Search conversations..."
                   value={convoSearchQuery}
                   onChange={(e) => setConvoSearchQuery(e.target.value)}
-                  className="h-8 pl-8 pr-7 text-xs bg-card/70 border-border/80 text-foreground placeholder:text-muted-foreground/70 focus-visible:bg-card focus-visible:border-primary/50"
+                  className="h-9 pl-8 pr-7 text-base sm:h-8 sm:text-xs bg-card/70 border-border/80 text-foreground placeholder:text-muted-foreground/70 focus-visible:bg-card focus-visible:border-primary/50"
                 />
                 {convoSearchQuery && (
                   <button
@@ -3126,118 +4481,243 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 )}
               </div>
 
-              {/* New chat button (matches Image 1: SquarePenIcon + "New chat", no blue background) */}
+              {/* Visibility Filter (All / Shared / Private) */}
+              <div
+                role="tablist"
+                aria-label="Filter conversations by visibility"
+                className="grid grid-cols-3 gap-0.5 rounded-lg border border-border/80 bg-card/50 p-0.5"
+              >
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'shared', label: 'Shared' },
+                    { id: 'private', label: 'Private' },
+                  ] as const
+                ).map((tab) => {
+                  const isActive = convoVisibilityFilter === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      data-compact-target="true"
+                      data-testid={`kc-convo-filter-${tab.id}`}
+                      onClick={() => setConvoVisibilityFilter(tab.id)}
+                      className={cn(
+                        'rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        isActive
+                          ? 'bg-secondary text-foreground shadow-2xs'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {tab.label}
+                    </button>
+                  )
+                })}
+              </div>
+
+              {/* New chat button */}
               <button
                 type="button"
-                onClick={handleStartNewConversation}
-                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-normal text-foreground transition-colors hover:bg-sidebar-accent/80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                onClick={() => {
+                  handleStartNewConversation()
+                  if (!isDesktopLayout) setMobileLeftOpen(false)
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg border border-border/90 bg-card/80 px-3 py-2 text-left font-sans text-[13.5px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label="New chat"
                 title="New chat"
+                data-testid="kc-new-chat-btn"
               >
-                <SquarePenIcon className="size-4 shrink-0 text-foreground" />
+                <MessageSquarePlusIcon className="size-4 shrink-0 text-primary" />
                 <span>New chat</span>
               </button>
             </div>
 
             {/* Conversation Thread List */}
-            <div className="flex-1 overflow-y-auto p-2">
+            <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-2">
               {filteredConversations.length === 0 ? (
                 <div className="px-3 py-8 text-center text-xs text-muted-foreground">
                   {convoSearchQuery.trim()
                     ? `No conversations match "${convoSearchQuery}".`
-                    : 'No conversations yet. Start a new chat above.'}
+                    : convoVisibilityFilter === 'private'
+                      ? 'No private conversations yet.'
+                      : convoVisibilityFilter === 'shared'
+                        ? 'No shared conversations yet.'
+                        : 'No conversations yet. Start a new chat above.'}
                 </div>
               ) : (
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-0.5">
                   {filteredConversations.map((convo) => {
                     const isSelected =
                       !isDraftConvo && convo.convo_uuid === activeConversation?.convo_uuid
-                    const excludedCount = convo.excluded_doc_uuids.length
-                    const activeCount = Math.max(
-                      0,
-                      projectDocuments.length - excludedCount,
-                    )
+                    const isRenamingRow = renamingSidebarConvoUuid === convo.convo_uuid
+                    const isWorking =
+                      (sendingMessage &&
+                        (activeTurnRef.current?.convoUuid === convo.convo_uuid ||
+                          activeConvoUuid === convo.convo_uuid)) ||
+                      Boolean(convo.has_active_turn) ||
+                      activeJobs.some(
+                        (j) =>
+                          (j.type === 'research' || j.type === 'artifact') &&
+                          j.payload?.convo_uuid === convo.convo_uuid,
+                      )
 
                     return (
                       <div
                         key={convo.convo_uuid}
+                        data-working={isWorking ? 'true' : undefined}
                         className={cn(
-                          'group relative flex flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors',
+                          'group relative flex items-center rounded-lg border px-2.5 py-2 text-left transition-colors',
                           isSelected
                             ? 'border-primary/50 bg-secondary text-foreground shadow-xs'
                             : 'border-transparent hover:bg-sidebar-accent/70 text-muted-foreground hover:text-foreground',
                         )}
                       >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsDraftConvo(false)
-                            setActiveConvoUuid(convo.convo_uuid)
-                          }}
-                          className="flex w-full flex-col gap-1 text-left focus-visible:outline-none"
-                        >
-                          <span className="line-clamp-1 pr-6 text-xs font-medium text-foreground">
-                            {convo.title}
-                          </span>
-                          <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
-                            <span className="inline-flex items-center gap-1">
-                              {convo.visibility === 'private' ? (
-                                <LockIcon className="size-3" />
-                              ) : (
-                                <GlobeIcon className="size-3" />
-                              )}
-                              {convo.visibility}
-                            </span>
-                            <span>·</span>
-                            <span>
-                              {activeCount}/{projectDocuments.length} docs
-                            </span>
-                          </div>
-                        </button>
+                        {isRenamingRow ? (
+                          <input
+                            type="text"
+                            value={convoTitleDraft}
+                            onChange={(e) => setConvoTitleDraft(e.target.value)}
+                            onBlur={() => void handleSaveConvoTitle(convo.convo_uuid)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                void handleSaveConvoTitle(convo.convo_uuid)
+                              } else if (e.key === 'Escape') {
+                                setRenamingSidebarConvoUuid(null)
+                              }
+                            }}
+                            autoFocus
+                            aria-label="Rename conversation"
+                            className="h-7 min-w-0 flex-1 rounded border border-border bg-card px-2 font-sans text-[13px] font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                          />
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsDraftConvo(false)
+                                setActiveConvoUuid(convo.convo_uuid)
+                                if (!isDesktopLayout) setMobileLeftOpen(false)
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-2 pr-8 text-left focus-visible:outline-none"
+                            >
+                              {isWorking ? (
+                                <Spinner
+                                  className="size-3.5 shrink-0 text-primary"
+                                  aria-label="Generating response"
+                                />
+                              ) : convo.visibility === 'private' ? (
+                                <LockIcon
+                                  className="size-3.5 shrink-0 text-foreground/65"
+                                  aria-label="Private conversation"
+                                />
+                              ) : null}
+                              <span className="flex min-w-0 flex-1 flex-col">
+                                <span className="truncate font-sans text-[13px] font-medium leading-snug text-foreground">
+                                  {convo.title}
+                                </span>
+                                {isWorking && (
+                                  <span className="text-[11px] leading-tight text-primary">
+                                    Generating…
+                                  </span>
+                                )}
+                              </span>
+                            </button>
 
-                        <div className="absolute right-1.5 top-1.5 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            onClick={() =>
-                              handleToggleConversationVisibility(convo)
-                            }
-                            title={`Switch to ${convo.visibility === 'shared' ? 'private' : 'shared'}`}
-                            aria-label="Toggle conversation visibility"
-                          >
-                            {convo.visibility === 'private' ? (
-                              <LockIcon />
-                            ) : (
-                              <GlobeIcon />
-                            )}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            onClick={() =>
-                              setPendingDelete({
-                                kind: 'conversation',
-                                id: convo.convo_uuid,
-                                label: convo.title,
-                              })
-                            }
-                            title="Delete conversation"
-                            aria-label={`Delete ${convo.title}`}
-                            className="text-muted-foreground hover:text-destructive"
-                          >
-                            <Trash2Icon />
-                          </Button>
-                        </div>
+                            <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center opacity-100 transition-opacity focus-within:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
+                              <DropdownMenu>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    aria-label={`Options for ${convo.title}`}
+                                    title="More options"
+                                    data-testid={`kc-convo-menu-${convo.convo_uuid}`}
+                                    className="text-foreground/75 hover:bg-card hover:text-foreground"
+                                  >
+                                    <MoreHorizontalIcon className="size-4" />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                                <DropdownMenuContent
+                                  data-workspace-theme={store.theme}
+                                  align="end"
+                                  className="w-52 font-sans"
+                                >
+                                  <DropdownMenuSub>
+                                    <DropdownMenuSubTrigger className="text-sm">
+                                      {convo.visibility === 'private' ? (
+                                        <LockIcon className="size-3.5 text-foreground/80" />
+                                      ) : (
+                                        <Share2Icon className="size-3.5 text-foreground/80" />
+                                      )}
+                                      <span className="flex-1">Visibility</span>
+                                      <span className="text-xs font-medium capitalize text-foreground/70">
+                                        {convo.visibility}
+                                      </span>
+                                    </DropdownMenuSubTrigger>
+                                    <DropdownMenuSubContent
+                                      data-workspace-theme={store.theme}
+                                      className="w-48 font-sans"
+                                    >
+                                      <DropdownMenuRadioGroup
+                                        value={convo.visibility}
+                                        onValueChange={(val) =>
+                                          void handleSetConversationVisibility(
+                                            convo,
+                                            val as ConversationVisibility,
+                                          )
+                                        }
+                                      >
+                                        <DropdownMenuRadioItem value="shared" className="text-sm">
+                                          <UsersIcon className="size-3.5 text-foreground/80" />
+                                          <span>Shared</span>
+                                        </DropdownMenuRadioItem>
+                                        <DropdownMenuRadioItem value="private" className="text-sm">
+                                          <LockIcon className="size-3.5 text-foreground/80" />
+                                          <span>Private</span>
+                                        </DropdownMenuRadioItem>
+                                      </DropdownMenuRadioGroup>
+                                    </DropdownMenuSubContent>
+                                  </DropdownMenuSub>
+
+                                  <DropdownMenuItem
+                                    onSelect={() => {
+                                      setConvoTitleDraft(convo.title)
+                                      setRenamingSidebarConvoUuid(convo.convo_uuid)
+                                    }}
+                                    className="text-sm"
+                                  >
+                                    <PencilIcon className="size-3.5" />
+                                    <span>Rename</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    onSelect={() =>
+                                      setPendingDelete({
+                                        kind: 'conversation',
+                                        id: convo.convo_uuid,
+                                        label: convo.title,
+                                      })
+                                    }
+                                    className="text-sm text-destructive focus:text-destructive"
+                                  >
+                                    <Trash2Icon className="size-3.5" />
+                                    <span>Delete</span>
+                                  </DropdownMenuItem>
+                                </DropdownMenuContent>
+                              </DropdownMenu>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )
                   })}
                 </div>
               )}
             </div>
-          </aside>
-        )}
+        </ResponsiveSidePanel>
 
         {/* CENTER PANEL: Agent Chatbot (shadcn AI Elements, zero Aurora UI) */}
         <main
@@ -3264,7 +4744,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       }
                     }}
                     autoFocus
-                    className="h-7 w-64 max-w-sm rounded border border-border bg-card px-2 text-sm font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring sm:w-80"
+                    className="h-8 w-full max-w-xs rounded border border-border bg-card px-2 text-base font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:w-80 sm:text-sm"
                   />
                 ) : (
                   <h2
@@ -3277,43 +4757,77 @@ export function ProjectWorkspacePage(): React.ReactElement {
               </div>
 
               <div className="flex items-center gap-1">
-                {/* Share button like Image 1 */}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => handleToggleConversationVisibility(activeConversation)}
-                  className="gap-1.5 text-xs text-muted-foreground hover:text-foreground"
-                  title={`Visibility: ${activeConversation.visibility}. Click to toggle.`}
-                >
-                  <Share2Icon className="size-3.5" />
-                  <span className="capitalize">{activeConversation.visibility === 'shared' ? 'Share' : 'Private'}</span>
-                </Button>
-
-                {/* Conversation Options Menu like Image 1 (...) */}
+                {/* Conversation Options Menu (...) */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-xs"
-                      className="text-muted-foreground hover:text-foreground"
+                      className="text-foreground/75 hover:text-foreground"
                       aria-label="Conversation options"
                       title="More options"
                     >
                       <MoreHorizontalIcon className="size-4" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent data-workspace-theme={store.theme} align="end" className="w-40">
+                  <DropdownMenuContent data-workspace-theme={store.theme} align="end" className="w-52 font-sans">
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger className="text-sm">
+                        {activeConversation.visibility === 'private' ? (
+                          <LockIcon className="size-3.5 text-foreground/80" />
+                        ) : (
+                          <Share2Icon className="size-3.5 text-foreground/80" />
+                        )}
+                        <span className="flex-1">Visibility</span>
+                        <span className="text-xs font-medium capitalize text-foreground/70">
+                          {activeConversation.visibility}
+                        </span>
+                      </DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent
+                        data-workspace-theme={store.theme}
+                        className="w-48 font-sans"
+                      >
+                        <DropdownMenuRadioGroup
+                          value={activeConversation.visibility}
+                          onValueChange={(val) =>
+                            void handleSetConversationVisibility(
+                              activeConversation,
+                              val as ConversationVisibility,
+                            )
+                          }
+                        >
+                          <DropdownMenuRadioItem value="shared" className="text-sm">
+                            <UsersIcon className="size-3.5 text-foreground/80" />
+                            <span>Shared</span>
+                          </DropdownMenuRadioItem>
+                          <DropdownMenuRadioItem value="private" className="text-sm">
+                            <LockIcon className="size-3.5 text-foreground/80" />
+                            <span>Private</span>
+                          </DropdownMenuRadioItem>
+                        </DropdownMenuRadioGroup>
+                      </DropdownMenuSubContent>
+                    </DropdownMenuSub>
+
+                    <DropdownMenuItem
+                      disabled={compactingConvo || convoMessageCount < 2}
+                      onClick={() => void handleCompactConversation()}
+                      className="text-sm"
+                    >
+                      <LayersIcon className="size-3.5" />
+                      {compactingConvo ? 'Compacting...' : 'Compact chat'}
+                    </DropdownMenuItem>
                     <DropdownMenuItem
                       onClick={() => {
                         setConvoTitleDraft(activeConversation.title)
                         setIsRenamingConvo(true)
                       }}
+                      className="text-sm"
                     >
-                      <PencilIcon className="mr-2 size-3.5" />
+                      <PencilIcon className="size-3.5" />
                       Rename
                     </DropdownMenuItem>
+                    <DropdownMenuSeparator />
                     <DropdownMenuItem
                       onClick={() =>
                         setPendingDelete({
@@ -3322,9 +4836,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
                           label: activeConversation.title,
                         })
                       }
-                      className="text-destructive focus:text-destructive"
+                      className="text-sm text-destructive focus:text-destructive"
                     >
-                      <Trash2Icon className="mr-2 size-3.5" />
+                      <Trash2Icon className="size-3.5" />
                       Delete
                     </DropdownMenuItem>
                   </DropdownMenuContent>
@@ -3336,7 +4850,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
           {/* Message Scroller Thread (`@shadcn/message-scroller`) */}
           <MessageScrollerProvider autoScroll>
             <MessageScroller className="flex-1">
-              <MessageScrollerViewport className="px-4 py-2 sm:px-6">
+              <MessageScrollerViewport className="px-3 py-2 sm:px-6">
                 <MessageScrollerContent
                   className={cn(
                     'mx-auto w-full max-w-3xl gap-4',
@@ -3344,46 +4858,74 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   )}
                 >
                   {displayMessages.length === 0 ? (
-                    <MessageScrollerItem className="w-full">
-                      <Empty className="my-auto border border-dashed border-border bg-card/40 px-4 py-4 sm:py-5">
-                        <EmptyHeader className="max-w-lg">
-                          <div
-                            ref={emptyOrbRef}
-                            className="relative mx-auto mb-3 h-44 w-44 sm:h-56 sm:w-56"
-                            data-testid="kc-chat-empty-orb"
-                          >
-                            <AgentOrb
-                              styleType={currentOrbStyle}
-                              variant="hero"
-                              color={auraPalette.color}
-                              midColor={auraPalette.midColor}
-                              deepColor={auraPalette.deepColor}
-                              backgroundColor="transparent"
-                              cursorInteraction
-                              className="size-full"
-                            />
-                          </div>
-                          <EmptyTitle className="text-base font-medium tracking-tight text-foreground sm:text-lg">
-                            {currentJarvisGreeting}
-                          </EmptyTitle>
-                        </EmptyHeader>
-                        <EmptyContent className="mt-2.5">
-                          <div className="flex flex-wrap justify-center gap-1.5">
-                            {STARTER_PROMPTS.map((starter) => (
-                              <Button
-                                key={starter}
-                                type="button"
-                                variant="outline"
-                                size="xs"
-                                onClick={() => void handleSendMessage(starter)}
-                                className="h-7 text-xs font-normal"
+                    <MessageScrollerItem className="flex w-full flex-1 flex-col items-center justify-center py-6">
+                      <div className="flex flex-col items-center justify-center text-center">
+                        <div
+                          ref={emptyOrbRef}
+                          className="relative mx-auto mb-5 size-40 sm:mb-6 sm:size-52 md:size-60"
+                          data-testid="kc-chat-empty-orb"
+                        >
+                          <AgentOrb
+                            styleType={currentOrbStyle}
+                            variant="hero"
+                            color={auraPalette.color}
+                            midColor={auraPalette.midColor}
+                            deepColor={auraPalette.deepColor}
+                            backgroundColor="transparent"
+                            cursorInteraction
+                            className="size-full"
+                          />
+                        </div>
+                        <h1
+                          key={isTypingOnLanding ? 'listening' : welcomeGreetingIndex}
+                          data-testid="kc-chat-welcome-greeting"
+                          aria-live="polite"
+                          className="max-w-xl px-4 text-center font-sans text-xl font-medium tracking-tight text-foreground sm:text-2xl motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-bottom-1 motion-safe:duration-300"
+                        >
+                          {isTypingOnLanding ? (
+                            <span className="inline-flex items-baseline justify-center text-foreground/95">
+                              <span>Listening</span>
+                              <span
+                                className="inline-flex w-[1.6ch] justify-start text-left text-primary"
+                                aria-hidden="true"
                               >
-                                {starter}
-                              </Button>
-                            ))}
-                          </div>
-                        </EmptyContent>
-                      </Empty>
+                                <span
+                                  className={cn(
+                                    'transition-opacity duration-150',
+                                    listeningDotCount >= 1
+                                      ? 'opacity-100'
+                                      : 'opacity-20',
+                                  )}
+                                >
+                                  .
+                                </span>
+                                <span
+                                  className={cn(
+                                    'transition-opacity duration-150',
+                                    listeningDotCount >= 2
+                                      ? 'opacity-100'
+                                      : 'opacity-20',
+                                  )}
+                                >
+                                  .
+                                </span>
+                                <span
+                                  className={cn(
+                                    'transition-opacity duration-150',
+                                    listeningDotCount >= 3
+                                      ? 'opacity-100'
+                                      : 'opacity-20',
+                                  )}
+                                >
+                                  .
+                                </span>
+                              </span>
+                            </span>
+                          ) : (
+                            currentWelcomeGreeting
+                          )}
+                        </h1>
+                      </div>
                     </MessageScrollerItem>
                   ) : (
                     displayMessages.map((msg) => {
@@ -3426,7 +4968,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       return (
                         <MessageScrollerItem key={msg.message_uuid}>
                           <Message align="start">
-                            <MessageAvatar className="self-start overflow-visible bg-transparent">
+                            <MessageAvatar className="hidden self-start overflow-visible bg-transparent sm:flex">
                               <AgentResponseOrbAvatar
                                 color={auraPalette.color}
                                 midColor={auraPalette.midColor}
@@ -3437,31 +4979,93 @@ export function ProjectWorkspacePage(): React.ReactElement {
                               />
                             </MessageAvatar>
 
-                            <MessageContent className="gap-3">
+                            <MessageContent className="min-w-0 flex-1 gap-3">
+                              <div className="flex items-center gap-2 sm:hidden">
+                                <div className="size-6 shrink-0">
+                                  <AgentOrb
+                                    styleType={currentOrbStyle}
+                                    variant="avatar"
+                                    thinking={isThinkingMsg || isTokenStreaming}
+                                    color={auraPalette.color}
+                                    midColor={auraPalette.midColor}
+                                    deepColor={auraPalette.deepColor}
+                                    backgroundColor="transparent"
+                                    cursorInteraction={false}
+                                    className="size-full"
+                                  />
+                                </div>
+                                <span className="font-sans text-xs font-medium text-foreground/80">
+                                  Rustin AI
+                                </span>
+                              </div>
                               {isThinkingMsg ? (
                                 pendingTraceSteps.length > 0 ? (
                                   <Trace>
-                                    {pendingTraceSteps.map((step) => (
-                                      <TraceLine key={step.id} status={step.status}>
-                                        <TraceIcon>
-                                          {step.status === 'running' ? (
-                                            <Spinner className="size-3.5" />
-                                          ) : step.kind === 'rag_hybrid' ? (
-                                            <SearchCheckIcon />
-                                          ) : step.kind === 'graph_query' ? (
-                                            <DatabaseIcon />
-                                          ) : step.kind === 'web_search' ? (
-                                            <GlobeIcon />
-                                          ) : (
-                                            <CpuIcon />
+                                    {pendingTraceSteps.map((step) => {
+                                      const isGraphHint =
+                                        step.kind === 'graph_query' ||
+                                        step.title.toLowerCase().includes('graph')
+                                      const StepIcon =
+                                        step.kind === 'rag_hybrid'
+                                          ? SearchCheckIcon
+                                          : isGraphHint
+                                            ? DatabaseIcon
+                                            : step.kind === 'web_search'
+                                              ? GlobeIcon
+                                              : CpuIcon
+                                      if (step.status !== 'running' && step.output) {
+                                        return (
+                                          <TraceCollapsible key={step.id}>
+                                            <TraceCollapsibleTrigger>
+                                              <TraceLine status={step.status}>
+                                                <TraceIcon>
+                                                  <StepIcon />
+                                                </TraceIcon>
+                                                <TraceTitle>{step.title}</TraceTitle>
+                                                {step.description && (
+                                                  <TraceDescription>
+                                                    {step.description}
+                                                  </TraceDescription>
+                                                )}
+                                              </TraceLine>
+                                            </TraceCollapsibleTrigger>
+                                            <TraceCollapsibleContent>
+                                              <CodeBlock size="sm" className="my-1">
+                                                <CodeBlockHeader>
+                                                  <CodeBlockTitle>
+                                                    {isGraphHint
+                                                      ? 'Knowledge Graph Lookup'
+                                                      : step.kind === 'rag_hybrid'
+                                                        ? 'Document Passage Search'
+                                                        : step.kind === 'web_search'
+                                                          ? 'Web Search Lookup'
+                                                          : 'Reasoning Step'}
+                                                  </CodeBlockTitle>
+                                                </CodeBlockHeader>
+                                                <CodeBlockContent wrap>
+                                                  {step.output}
+                                                </CodeBlockContent>
+                                              </CodeBlock>
+                                            </TraceCollapsibleContent>
+                                          </TraceCollapsible>
+                                        )
+                                      }
+                                      return (
+                                        <TraceLine key={step.id} status={step.status}>
+                                          <TraceIcon>
+                                            {step.status === 'running' ? (
+                                              <Spinner className="size-3.5" />
+                                            ) : (
+                                              <StepIcon />
+                                            )}
+                                          </TraceIcon>
+                                          <TraceTitle>{step.title}</TraceTitle>
+                                          {step.description && (
+                                            <TraceDescription>{step.description}</TraceDescription>
                                           )}
-                                        </TraceIcon>
-                                        <TraceTitle>{step.title}</TraceTitle>
-                                        {step.description && (
-                                          <TraceDescription>{step.description}</TraceDescription>
-                                        )}
-                                      </TraceLine>
-                                    ))}
+                                        </TraceLine>
+                                      )
+                                    })}
                                   </Trace>
                                 ) : (
                                   <Trace>
@@ -3469,7 +5073,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                       <TraceIcon>
                                         <Spinner className="size-3.5" />
                                       </TraceIcon>
-                                      <TraceTitle>Thinking...</TraceTitle>
+                                      <TraceTitle>Preparing retrieval &amp; tools...</TraceTitle>
                                     </TraceLine>
                                   </Trace>
                                 )
@@ -3626,6 +5230,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                   )}
 
                                   {/* 3. Formatted Answer Text */}
+                                  {msg.status === 'cancelled' && (
+                                    <div className="flex items-center gap-1.5">
+                                      <Badge
+                                        variant="outline"
+                                        className="border-amber-500/40 bg-amber-500/10 font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300"
+                                      >
+                                        Stopped
+                                      </Badge>
+                                    </div>
+                                  )}
                                   <AgentMarkdown
                                     content={msg.content}
                                     animateTokens={isTokenStreaming}
@@ -3771,298 +5385,83 @@ export function ProjectWorkspacePage(): React.ReactElement {
             </MessageScroller>
           </MessageScrollerProvider>
 
-          {/* Bottom Prompt Composer (`ai-elements/prompt-input` + `model-selector` + `context`) */}
-          <div className="shrink-0 bg-background px-4 pb-4 pt-2 sm:px-6">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                void handleSendMessage()
-              }}
-              className="mx-auto flex w-full max-w-3xl flex-col gap-2"
-            >
-              <input
-                ref={composerFileInputRef}
-                type="file"
-                multiple
-                className="sr-only"
-                onChange={(e) => {
-                  void handleUploadFiles(e.target.files, true)
-                  e.target.value = ''
-                }}
-              />
-
-              {(researchMode === 'web' || researchMode === 'deep_research') &&
-                !webSearchConfigured && (
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-foreground">
-                    <span>
-                      No SerpApi key saved on this device ({window.location.host}). Web search will not run until you configure one.
-                    </span>
-                    <Button
-                      type="button"
-                      variant="link"
-                      size="xs"
-                      onClick={() => openSettingsDialog('keys')}
-                      className="h-auto shrink-0 px-0 py-0 text-[11px] font-medium text-primary"
-                    >
-                      Configure SerpApi key
-                    </Button>
-                  </div>
-                )}
-
-              <InputGroup
-                focusRing={false}
-                className="rounded-2xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-700/80 dark:bg-[#2c2d37] dark:shadow-md dark:shadow-black/30"
-              >
-                {stagedAttachments.length > 0 && (
-                  <InputGroupAddon align="block-start">
-                    <AttachmentGroup>
-                      {stagedAttachments.map((file) => (
-                        <Attachment key={file.id} size="sm">
-                          <AttachmentMedia>
-                            <FileTextIcon />
-                          </AttachmentMedia>
-                          <AttachmentTitle>{file.name}</AttachmentTitle>
-                          <AttachmentAction
-                            aria-label={`Remove ${file.name}`}
-                            onClick={() =>
-                              setStagedAttachments((prev) =>
-                                prev.filter((item) => item.id !== file.id),
-                              )
-                            }
-                          >
-                            <XIcon />
-                          </AttachmentAction>
-                        </Attachment>
-                      ))}
-                    </AttachmentGroup>
-                  </InputGroupAddon>
-                )}
-
-                <InputGroupTextarea
-                  placeholder={
-                    includedDocuments.length > 0
-                      ? `Ask across ${includedDocuments.length} ticked document${includedDocuments.length === 1 ? '' : 's'}...`
-                      : 'Ask anything across this workspace...'
-                  }
-                  value={promptInput}
-                  onChange={(e) => setPromptInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      void handleSendMessage()
-                    }
-                  }}
-                  rows={2}
-                  className="min-h-14 text-sm text-foreground placeholder:text-zinc-500 dark:placeholder:text-zinc-300/80"
-                />
-
-                <InputGroupAddon
-                  align="block-end"
-                  className="flex flex-wrap items-center justify-between gap-1.5"
-                >
-                  <div className="flex flex-wrap items-center gap-1">
-                    {/* Attach / Upload file button */}
-                    <InputGroupButton
-                      type="button"
-                      size="icon-sm"
-                      variant="ghost"
-                      className="rounded-full text-zinc-600 hover:bg-zinc-100 hover:text-foreground dark:text-zinc-200 dark:hover:bg-zinc-700/60"
-                      aria-label="Upload and attach source file"
-                      title="Upload file to project sources"
-                      onClick={() => composerFileInputRef.current?.click()}
-                    >
-                      <PlusIcon />
-                    </InputGroupButton>
-
-                    {/* Model & Effort Selector (`ai-elements/model-selector`) */}
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <InputGroupButton
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          className="font-mono text-xs text-zinc-600 hover:bg-zinc-100 hover:text-foreground dark:text-zinc-200 dark:hover:bg-zinc-700/60"
-                        >
-                          {currentModelLabel} · {currentEffortLabel}
-                          <ChevronDownIcon data-icon="inline-end" />
-                        </InputGroupButton>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent
-                        data-workspace-theme={store.theme}
-                        align="start"
-                        className="w-52"
-                      >
-                        <DropdownMenuGroup>
-                          <DropdownMenuLabel className="text-xs text-muted-foreground">
-                            Model
-                          </DropdownMenuLabel>
-                          <DropdownMenuRadioGroup
-                            value={selectedModel}
-                            onValueChange={setSelectedModel}
-                          >
-                            {MODELS.map((m) => (
-                              <DropdownMenuRadioItem key={m.id} value={m.id}>
-                                {m.label}
-                              </DropdownMenuRadioItem>
-                            ))}
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuGroup>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuGroup>
-                          <DropdownMenuLabel className="text-xs text-muted-foreground">
-                            Reasoning Effort
-                          </DropdownMenuLabel>
-                          <DropdownMenuRadioGroup
-                            value={selectedEffort}
-                            onValueChange={(v) => setSelectedEffort(v as EffortLevel)}
-                          >
-                            {EFFORTS.map((ef) => (
-                              <DropdownMenuRadioItem key={ef.id} value={ef.id}>
-                                {ef.label}
-                              </DropdownMenuRadioItem>
-                            ))}
-                          </DropdownMenuRadioGroup>
-                        </DropdownMenuGroup>
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-
-                    {/* Web Search Toggle */}
-                    <InputGroupButton
-                      type="button"
-                      variant={researchMode === 'web' ? 'secondary' : 'ghost'}
-                      size="xs"
-                      onClick={() =>
-                        setResearchMode((prev) =>
-                          prev === 'web' ? 'normal' : 'web',
-                        )
-                      }
-                      title={
-                        webSearchConfigured
-                          ? 'Toggle live SerpApi web search for single-turn answers'
-                          : 'Enable web search (save a SerpApi key in Settings -> Search & Keys)'
-                      }
-                      className="font-mono text-xs text-zinc-600 hover:bg-zinc-100 hover:text-foreground dark:text-zinc-200 dark:hover:bg-zinc-700/60"
-                    >
-                      <GlobeIcon data-icon="inline-start" />
-                      Web Search
-                      {!webSearchConfigured && (
-                        <span
-                          aria-hidden="true"
-                          className="ml-0.5 inline-block size-1.5 rounded-full bg-amber-500"
-                        />
-                      )}
-                    </InputGroupButton>
-
-                    {/* Normal vs Deep Research Toggle (`D021`) */}
-                    <InputGroupButton
-                      type="button"
-                      variant={
-                        researchMode === 'deep_research' ? 'secondary' : 'ghost'
-                      }
-                      size="xs"
-                      onClick={() =>
-                        setResearchMode((prev) =>
-                          prev === 'deep_research' ? 'normal' : 'deep_research',
-                        )
-                      }
-                      title="Toggle between single-turn RAG and checkpointed Deep Research"
-                      className="font-mono text-xs text-zinc-600 hover:bg-zinc-100 hover:text-foreground dark:text-zinc-200 dark:hover:bg-zinc-700/60"
-                    >
-                      <SparklesIcon data-icon="inline-start" />
-                      {researchMode === 'deep_research'
-                        ? 'Deep Research'
-                        : 'Standard RAG'}
-                    </InputGroupButton>
-
-                    {/* Managed vs BYOK Mode (`D019`) */}
-                    <InputGroupButton
-                      type="button"
-                      variant={executionMode === 'byok' ? 'secondary' : 'ghost'}
-                      size="xs"
-                      onClick={() =>
-                        setExecutionMode((prev) =>
-                          prev === 'managed' ? 'byok' : 'managed',
-                        )
-                      }
-                      title="Switch between Managed Project Quota and Bring-Your-Own-Key (BYOK)"
-                      className="hidden font-mono text-xs text-zinc-600 hover:bg-zinc-100 hover:text-foreground dark:text-zinc-200 dark:hover:bg-zinc-700/60 sm:inline-flex"
-                    >
-                      <KeyRoundIcon data-icon="inline-start" />
-                      {executionMode === 'byok' ? 'BYOK' : 'Managed'}
-                    </InputGroupButton>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {/* Context Window Usage HoverCard (`ai-elements/context`) */}
-                    <HoverCard openDelay={150} closeDelay={100}>
-                      <HoverCardTrigger asChild>
-                        <InputGroupButton
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          className="font-mono text-[11px] text-zinc-500 hover:text-foreground dark:text-zinc-300"
-                        >
-                          {contextPercent}% ctx
-                        </InputGroupButton>
-                      </HoverCardTrigger>
-                      <HoverCardContent
-                        data-workspace-theme={store.theme}
-                        align="end"
-                        side="top"
-                        className="flex w-64 flex-col gap-2.5 p-3 text-xs"
-                      >
-                        <div className="flex items-center justify-between font-medium">
-                          <span>Context &amp; Quota Scope</span>
-                          <span className="font-mono">
-                            {totalConvoTokens.toLocaleString()} / 128k tok
-                          </span>
-                        </div>
-                        <Progress value={contextPercent} />
-                        <div className="flex flex-col gap-1 border-t border-border pt-2 font-mono text-[11px] text-muted-foreground">
-                          <div className="flex justify-between">
-                            <span>Ticked sources</span>
-                            <span>
-                              {includedDocuments.length} / {projectDocuments.length}
-                            </span>
-                          </div>
-                          <div className="flex justify-between">
-                            <span>Daily LLM limit</span>
-                            <span>{project.daily_llm_calls} calls/day</span>
-                          </div>
-                        </div>
-                      </HoverCardContent>
-                    </HoverCard>
-
-                    {/* Submit Prompt Button */}
-                    <InputGroupButton
-                      type="submit"
-                      size="icon-sm"
-                      variant="default"
-                      className="rounded-full"
-                      aria-label="Send message"
-                      disabled={!promptInput.trim() || sendingMessage}
-                    >
-                      <ArrowUpIcon />
-                    </InputGroupButton>
-                  </div>
-                </InputGroupAddon>
-              </InputGroup>
-            </form>
-          </div>
+          {/* Bottom Prompt Composer (Gemini/ChatGPT-style Tools menu + Deep Research suite selector) */}
+          <ChatComposer
+            theme={store.theme}
+            composerFileInputRef={composerFileInputRef}
+            promptInput={promptInput}
+            onPromptInputChange={setPromptInput}
+            stagedAttachments={stagedAttachments}
+            onRemoveStagedAttachment={(id) =>
+              setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
+            }
+            onUploadFiles={(files) => {
+              void handleUploadFiles(files, true)
+            }}
+            onSendMessage={() => {
+              void handleSendMessage()
+            }}
+            onStopResponse={() => {
+              void handleStopResponse()
+            }}
+            sendingMessage={sendingMessage}
+            stoppingMessage={stoppingMessage}
+            includedDocsCount={includedDocuments.length}
+            totalDocsCount={projectDocuments.length}
+            dailyLlmCalls={project.daily_llm_calls}
+            selectedModel={selectedModel}
+            onSelectModel={handleSelectModel}
+            selectedEffort={selectedEffort}
+            onSelectEffort={setSelectedEffort}
+            researchMode={researchMode}
+            onChangeResearchMode={setResearchMode}
+            selectedResearchSuite={selectedResearchSuite}
+            onSelectResearchSuite={setSelectedResearchSuite}
+            executionMode={executionMode}
+            onChangeExecutionMode={setExecutionMode}
+            webSearchConfigured={webSearchConfigured}
+            onOpenKeysSettings={() => openSettingsDialog('keys')}
+            pausedResearchRun={pausedResearchRun}
+            onResumePausedResearch={() => {
+              void handleResumePausedResearch()
+            }}
+            isConvoWindowFull={isConvoWindowFull}
+            convoMessageCount={convoMessageCount}
+            maxConvoMessages={maxConvoMessages}
+            contextPercent={contextPercent}
+            convoWindowPercent={convoWindowPercent}
+            totalConvoTokens={totalConvoTokens}
+            compactedMsgCount={compactedMsgCount}
+            compactingConvo={compactingConvo}
+            canCompactConvo={
+              !isDraftConvo && activeConversation?.convo_uuid !== 'draft'
+            }
+            onCompactConversation={() => {
+              void handleCompactConversation()
+            }}
+            onStartFreshChatWithMemory={() => {
+              void handleStartFreshChatWithMemory()
+            }}
+          />
         </main>
 
-        {/* RIGHT PANEL: Collapsible Sources & Artifacts Sidebar */}
-        {rightSidebarOpen && (
-          <aside
-            aria-label="Project Sources and Artifacts"
-            className="flex w-80 shrink-0 flex-col border-l border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs sm:w-88"
-          >
+        {/* RIGHT PANEL: Collapsible Sources & Artifacts Sidebar / Mobile Sheet */}
+        <ResponsiveSidePanel
+          side="right"
+          isDesktop={isDesktopLayout}
+          desktopOpen={rightSidebarOpen}
+          mobileOpen={mobileRightOpen}
+          onMobileOpenChange={setMobileRightOpen}
+          title="Project Sources and Artifacts"
+          theme={store.theme}
+          asideClassName="flex w-80 shrink-0 flex-col border-l border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs sm:w-88"
+        >
             {/* Sidebar Segmented Toggle Header (`Sources | Artifacts`) */}
-            <div className="flex flex-col gap-2.5 border-b border-border bg-muted/30 px-3.5 py-3">
+            <div className="flex flex-col gap-2.5 border-b border-border bg-muted/25 px-3.5 py-3">
               <div
                 role="tablist"
                 aria-label="Right sidebar mode"
-                className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-card/60 p-1"
+                className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-card/80 p-1"
               >
                 <button
                   type="button"
@@ -4071,7 +5470,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   data-testid="kc-sidebar-tab-sources"
                   onClick={() => setRightSidebarTab('sources')}
                   className={cn(
-                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     rightSidebarTab === 'sources'
                       ? 'bg-primary text-primary-foreground shadow-2xs'
                       : 'text-muted-foreground hover:text-foreground',
@@ -4081,10 +5480,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   <span>Sources</span>
                   <span
                     className={cn(
-                      'rounded px-1 py-0.2 font-mono text-[10px] tabular-nums',
+                      'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
                       rightSidebarTab === 'sources'
                         ? 'bg-primary-foreground/20 text-primary-foreground'
-                        : 'bg-muted text-muted-foreground',
+                        : 'bg-muted text-foreground/80',
                     )}
                   >
                     {projectDocuments.length}
@@ -4097,20 +5496,24 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   data-testid="kc-sidebar-tab-artifacts"
                   onClick={() => setRightSidebarTab('artifacts')}
                   className={cn(
-                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     rightSidebarTab === 'artifacts'
                       ? 'bg-primary text-primary-foreground shadow-2xs'
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
-                  <LayersIcon className="size-3.5" />
+                  {activeJobs.some((j) => j.type === 'artifact') ? (
+                    <Spinner className="size-3.5 shrink-0" />
+                  ) : (
+                    <LayersIcon className="size-3.5" />
+                  )}
                   <span>Artifacts</span>
                   <span
                     className={cn(
-                      'rounded px-1 py-0.2 font-mono text-[10px] tabular-nums',
+                      'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
                       rightSidebarTab === 'artifacts'
                         ? 'bg-primary-foreground/20 text-primary-foreground'
-                        : 'bg-muted text-muted-foreground',
+                        : 'bg-muted text-foreground/80',
                     )}
                   >
                     {projectArtifacts.length}
@@ -4118,39 +5521,24 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 </button>
               </div>
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {rightSidebarTab === 'sources'
-                    ? 'Tick documents to ground answers'
-                    : 'Synthesized specs, ADRs & plans'}
-                </span>
-                {rightSidebarTab === 'sources' ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={() =>
-                      navigate(`/projects/${project.project_uuid}/knowledge-base`)
-                    }
-                    className="h-6 px-2 font-mono text-[11px] text-primary hover:text-primary"
-                  >
-                    <FolderKanbanIcon data-icon="inline-start" />
-                    Manage KB
-                  </Button>
-                ) : (
+              {rightSidebarTab === 'artifacts' && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-xs text-foreground/75">
+                    Generated workspace documents
+                  </span>
                   <Button
                     type="button"
                     variant="secondary"
                     size="xs"
                     data-testid="kc-open-create-artifact-btn"
                     onClick={() => setCreateArtifactDialogOpen(true)}
-                    className="h-6 px-2 font-mono text-[11px]"
+                    className="h-7 shrink-0 px-2.5 text-xs font-medium"
                   >
                     <PlusIcon data-icon="inline-start" />
                     New Artifact
                   </Button>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
             {rightSidebarTab === 'sources' ? (
@@ -4174,7 +5562,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       e.preventDefault()
                       void handleUploadFiles(e.dataTransfer.files, false)
                     }}
-                    className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border/90 bg-card/70 px-3 py-4 text-center transition-colors hover:border-primary/60 hover:bg-card"
+                    className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/80 px-3.5 py-4 text-center transition-colors hover:border-primary/60 hover:bg-card"
                   >
                     <div className="flex size-8 items-center justify-center rounded-md bg-muted text-primary">
                       {uploadingDoc || hasInFlightDocs ? (
@@ -4183,21 +5571,24 @@ export function ProjectWorkspacePage(): React.ReactElement {
                         <UploadIcon className="size-4" />
                       )}
                     </div>
-                    <div className="flex flex-col gap-0.5">
-                      <span className="text-xs font-medium text-foreground">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[13.5px] font-semibold text-foreground">
                         Upload Source Documents
                       </span>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {SUPPORTED_EXTENSIONS.join(', ')} · max 5 MB
+                      <span className="text-xs leading-relaxed text-foreground/75">
+                        {SUPPORTED_EXTENSIONS.join(', ')}
+                      </span>
+                      <span className="text-xs font-medium text-foreground/65">
+                        Max 5 MB
                       </span>
                     </div>
                     <Button
                       type="button"
                       variant="secondary"
-                      size="xs"
+                      size="sm"
                       disabled={uploadingDoc}
                       onClick={() => fileInputRef.current?.click()}
-                      className="mt-1"
+                      className="mt-1 h-8 px-3 text-xs font-medium"
                     >
                       <PlusIcon data-icon="inline-start" />
                       {uploadingDoc || hasInFlightDocs
@@ -4210,13 +5601,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     <div
                       role="status"
                       className={cn(
-                        'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 font-mono text-[11px]',
+                        'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
                         uploadBanner.kind === 'ok'
                           ? 'border-primary/30 bg-primary/10 text-foreground'
                           : 'border-destructive/40 bg-destructive/10 text-destructive',
                       )}
                     >
-                      <span className="line-clamp-2">{uploadBanner.text}</span>
+                      <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{uploadBanner.text}</span>
                       <button
                         type="button"
                         onClick={() => setUploadBanner(null)}
@@ -4230,8 +5621,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 </div>
 
                 {/* Source Selection Controls Header (`conversation_excluded_sources`) */}
-                <div className="flex items-center justify-between border-b border-border bg-muted/30 px-3.5 py-2 text-xs">
-                  <span className="font-mono text-[11px] font-medium text-foreground tabular-nums">
+                <div className="flex items-center justify-between border-b border-border bg-muted/25 px-3.5 py-2">
+                  <span className="text-xs font-medium text-foreground tabular-nums">
                     Included: {includedDocuments.length} of {projectDocuments.length}
                   </span>
                   <div className="flex items-center gap-1">
@@ -4241,7 +5632,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       size="xs"
                       onClick={handleSelectAllSources}
                       disabled={excludedDocUuids.length === 0}
-                      className="h-6 px-1.5 font-mono text-[11px]"
+                      className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
                     >
                       All
                     </Button>
@@ -4251,7 +5642,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       size="xs"
                       onClick={handleClearAllSources}
                       disabled={includedDocuments.length === 0}
-                      className="h-6 px-1.5 font-mono text-[11px]"
+                      className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
                     >
                       None
                     </Button>
@@ -4259,8 +5650,79 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 </div>
 
                 {/* Uploaded Documents List with Checkboxes */}
-                <div className="flex-1 overflow-y-auto p-3">
-                  {projectDocuments.length === 0 ? (
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
+                  {inFlightProjectDocuments.length > 0 && (
+                    <div
+                      data-testid="kc-sources-processing-queue"
+                      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
+                    >
+                      <div className="flex items-center justify-between text-xs font-medium text-primary">
+                        <span className="flex items-center gap-1.5">
+                          <Spinner className="size-3.5" />
+                          Processing ({inFlightProjectDocuments.length})
+                        </span>
+                        <span className="text-[11px] text-foreground/70">Background</span>
+                      </div>
+                      <div className="flex min-w-0 flex-col gap-1.5">
+                        {inFlightProjectDocuments.map((doc) => {
+                          const matchingJob = activeJobs.find(
+                            (j) =>
+                              j.type === 'ingest' &&
+                              (j.doc_uuid === doc.doc_uuid ||
+                                j.payload?.doc_uuid === doc.doc_uuid),
+                          )
+                          const stageLabel =
+                            matchingJob?.stage ||
+                            matchingJob?.status ||
+                            doc.status
+                          const isCancelling = Boolean(
+                            matchingJob &&
+                              (cancellingJobId === matchingJob.job_id ||
+                                matchingJob.cancel_requested),
+                          )
+                          return (
+                            <div
+                              key={doc.doc_uuid}
+                              className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
+                            >
+                              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <span
+                                  title={doc.filename}
+                                  className="truncate font-medium text-foreground"
+                                >
+                                  {doc.filename}
+                                </span>
+                                <span className="text-[11px] capitalize text-foreground/70">
+                                  {isCancelling
+                                    ? 'Cancelling...'
+                                    : stageLabel.replace(/_/g, ' ')}
+                                </span>
+                              </div>
+                              {matchingJob && (
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  disabled={isCancelling}
+                                  onClick={() =>
+                                    void handleCancelBackgroundJob(
+                                      matchingJob.job_id,
+                                    )
+                                  }
+                                  className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                >
+                                  Cancel
+                                </Button>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {projectDocuments.length === 0 &&
+                  inFlightProjectDocuments.length === 0 ? (
                     <Empty className="border border-dashed border-border bg-card/30 py-8">
                       <EmptyHeader>
                         <EmptyMedia variant="icon">
@@ -4272,123 +5734,83 @@ export function ProjectWorkspacePage(): React.ReactElement {
                         </EmptyDescription>
                       </EmptyHeader>
                     </Empty>
-                  ) : (
-                    <FieldSet className="gap-2">
-                      <FieldGroup className="gap-2">
-                        {projectDocuments.map((doc) => {
-                          const isIncluded = !excludedDocUuids.includes(doc.doc_uuid)
-                          const checkboxId = `source-check-${doc.doc_uuid}`
-                          const DocIcon =
-                            doc.doc_kind === 'architecture_diagram' ||
-                              doc.doc_kind === 'photo' ||
-                              doc.doc_kind === 'screenshot'
-                              ? ImageIcon
-                              : doc.doc_kind === 'table'
-                                ? FileSpreadsheetIcon
-                                : FileTextIcon
+                  ) : projectDocuments.length === 0 ? null : (
+                    <div
+                      role="group"
+                      aria-label="Uploaded source documents"
+                      className="flex min-w-0 flex-col gap-1.5"
+                    >
+                      {projectDocuments.map((doc) => {
+                        const isIncluded = !excludedDocUuids.includes(doc.doc_uuid)
+                        const checkboxId = `source-check-${doc.doc_uuid}`
+                        const DocIcon =
+                          doc.doc_kind === 'architecture_diagram' ||
+                            doc.doc_kind === 'photo' ||
+                            doc.doc_kind === 'screenshot'
+                            ? ImageIcon
+                            : doc.doc_kind === 'table'
+                              ? FileSpreadsheetIcon
+                              : FileTextIcon
 
-                          return (
-                            <div
-                              key={doc.doc_uuid}
-                              className={cn(
-                                'group relative flex flex-col gap-1.5 rounded-lg border p-2.5 transition-colors',
-                                isIncluded
-                                  ? 'border-border/90 bg-card text-foreground shadow-xs hover:border-primary/50'
-                                  : 'border-border/40 bg-muted/20 text-muted-foreground opacity-65 hover:opacity-90',
-                              )}
+                        return (
+                          <div
+                            key={doc.doc_uuid}
+                            className={cn(
+                              'group relative flex w-full min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 transition-colors',
+                              isIncluded
+                                ? 'border-border/80 bg-card text-foreground hover:border-primary/50'
+                                : 'border-border/40 bg-muted/20 text-muted-foreground opacity-65 hover:opacity-95',
+                            )}
+                          >
+                            <Checkbox
+                              id={checkboxId}
+                              checked={isIncluded}
+                              onCheckedChange={(checked) =>
+                                handleToggleSourceDocument(
+                                  doc.doc_uuid,
+                                  checked === true,
+                                )
+                              }
+                              className="shrink-0"
+                            />
+                            <label
+                              htmlFor={checkboxId}
+                              title={doc.filename}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[13px] font-medium leading-snug text-foreground"
                             >
-                              <Field
-                                orientation="horizontal"
-                                className="items-start gap-2.5"
-                              >
-                                <Checkbox
-                                  id={checkboxId}
-                                  checked={isIncluded}
-                                  onCheckedChange={(checked) =>
-                                    handleToggleSourceDocument(
-                                      doc.doc_uuid,
-                                      checked === true,
-                                    )
-                                  }
-                                  className="mt-0.5"
-                                />
-                                <div className="flex min-w-0 flex-1 flex-col gap-1">
-                                  <FieldLabel
-                                    htmlFor={checkboxId}
-                                    className="flex cursor-pointer items-center gap-1.5 text-xs font-medium leading-snug text-foreground"
-                                  >
-                                    <DocIcon className="size-3.5 shrink-0 text-primary" />
-                                    <span className="truncate">{doc.filename}</span>
-                                  </FieldLabel>
+                              <DocIcon className="size-3.5 shrink-0 text-primary" />
+                              <span className="truncate">{doc.filename}</span>
+                            </label>
 
-                                  <FieldDescription className="line-clamp-2 text-[11px] leading-normal">
-                                    {doc.description}
-                                  </FieldDescription>
-
-                                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
-                                    <Badge
-                                      variant="secondary"
-                                      className="px-1.5 py-0 font-mono text-[10px] uppercase"
-                                    >
-                                      {doc.status === 'ready' ? 'uploaded' : doc.status}
-                                    </Badge>
-                                    <span>
-                                      {(doc.size_bytes / 1024).toFixed(0)} KB
-                                    </span>
-                                    {doc.page_count && (
-                                      <span>· {doc.page_count}p</span>
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleOpenPassageInspector({
-                                          docUuid: doc.doc_uuid,
-                                          filename: doc.filename,
-                                        })
-                                      }
-                                      className="text-primary underline-offset-2 hover:underline"
-                                    >
-                                      · Passages
-                                    </button>
-                                    {!isIncluded && (
-                                      <span className="text-destructive">
-                                        · Excluded
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  onClick={() =>
-                                    setPendingDelete({
-                                      kind: 'document',
-                                      id: doc.doc_uuid,
-                                      label: doc.filename,
-                                    })
-                                  }
-                                  aria-label={`Remove ${doc.filename}`}
-                                  title="Delete document from RAG & Knowledge Graph"
-                                  className="opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:text-destructive"
-                                >
-                                  <Trash2Icon />
-                                </Button>
-                              </Field>
-                            </div>
-                          )
-                        })}
-                      </FieldGroup>
-                    </FieldSet>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'document',
+                                  id: doc.doc_uuid,
+                                  label: doc.filename,
+                                })
+                              }
+                              aria-label={`Remove ${doc.filename}`}
+                              title="Delete document from Knowledge Base & Knowledge Graph"
+                              className="shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+                            >
+                              <Trash2Icon />
+                            </Button>
+                          </div>
+                        )
+                      })}
+                    </div>
                   )}
                 </div>
 
                 {/* Sidebar Footer Quota Summary */}
-                <div className="border-t border-border bg-card/50 px-3.5 py-2.5 font-mono text-[11px] text-muted-foreground">
+                <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
                   <div className="flex items-center justify-between tabular-nums">
                     <span>Project Document Quota</span>
-                    <span>
+                    <span className="font-medium text-foreground">
                       {projectDocuments.length} / {project.max_docs} docs
                     </span>
                   </div>
@@ -4398,14 +5820,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
               /* ARTIFACTS TAB PANEL */
               <>
                 <div className="border-b border-border p-3.5">
-                  <div className="flex flex-col gap-2 rounded-lg border border-border/90 bg-card/70 p-3">
+                  <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/80 p-3.5">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-xs font-medium text-foreground">
+                      <div className="flex flex-col gap-1">
+                        <span className="text-[13.5px] font-semibold text-foreground">
                           Project Artifacts
                         </span>
-                        <span className="text-[11px] leading-snug text-muted-foreground">
-                          Generate ADRs, architecture plans, PRDs, or technical reports. Install locally or promote into the Knowledge Base.
+                        <span className="text-xs leading-relaxed text-foreground/75">
+                          Generate grounded documents in .txt, .md, .pdf, or .docx format. Download locally or add to your Knowledge Base.
                         </span>
                       </div>
                       <FileCodeIcon className="size-4 shrink-0 text-primary" />
@@ -4413,12 +5835,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     <Button
                       type="button"
                       variant="default"
-                      size="xs"
+                      size="sm"
                       onClick={() => setCreateArtifactDialogOpen(true)}
-                      className="mt-1 w-full justify-center"
+                      className="mt-0.5 h-8 w-full justify-center text-xs font-medium"
                     >
                       <SparklesIcon data-icon="inline-start" />
-                      Generate Grounded Artifact
+                      Generate Artifact
                     </Button>
                   </div>
 
@@ -4426,27 +5848,142 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     <div
                       role="status"
                       className={cn(
-                        'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 font-mono text-[11px]',
+                        'mt-2 flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
                         artifactBanner.kind === 'ok'
                           ? 'border-primary/30 bg-primary/10 text-foreground'
                           : 'border-destructive/40 bg-destructive/10 text-destructive',
                       )}
                     >
-                      <span className="line-clamp-2">{artifactBanner.text}</span>
-                      <button
-                        type="button"
-                        onClick={() => setArtifactBanner(null)}
-                        className="shrink-0 text-muted-foreground hover:text-foreground"
-                        aria-label="Dismiss artifact message"
-                      >
-                        <XIcon className="size-3.5" />
-                      </button>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
+                          {artifactBanner.text}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setArtifactBanner(null)}
+                          className="shrink-0 text-muted-foreground hover:text-foreground"
+                          aria-label="Dismiss artifact message"
+                        >
+                          <XIcon className="size-3.5" />
+                        </button>
+                      </div>
+                      {artifactBanner.artifact && (
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={() =>
+                              void handleDownloadArtifact(
+                                artifactBanner.artifact!.uuid,
+                                artifactBanner.artifact!.format,
+                              )
+                            }
+                            className="h-7 px-2 text-xs font-medium"
+                          >
+                            <DownloadIcon data-icon="inline-start" />
+                            Download .{artifactBanner.artifact.format.toUpperCase()}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() =>
+                              void handlePreviewArtifact(artifactBanner.artifact!.uuid)
+                            }
+                            className="h-7 px-2 text-xs font-medium"
+                          >
+                            <EyeIcon data-icon="inline-start" />
+                            Preview
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
 
-                <div className="flex-1 overflow-y-auto p-3">
-                  {projectArtifacts.length === 0 ? (
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
+                  {activeJobs.filter((j) => j.type === 'artifact').length > 0 && (
+                    <div
+                      data-testid="kc-artifacts-processing-queue"
+                      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
+                    >
+                      <div className="flex items-center justify-between text-xs font-medium text-primary">
+                        <span className="flex items-center gap-1.5">
+                          <Spinner className="size-3.5" />
+                          Synthesizing Artifacts
+                        </span>
+                        <span className="text-[11px] text-foreground/70">Background</span>
+                      </div>
+                      <div className="flex min-w-0 flex-col gap-1.5">
+                        {activeJobs
+                          .filter((j) => j.type === 'artifact')
+                          .map((job) => {
+                            const title =
+                              typeof job.payload?.title === 'string' &&
+                              job.payload.title
+                                ? job.payload.title
+                                : 'Project Artifact'
+                            const jobFormat =
+                              typeof job.payload?.format === 'string' && job.payload.format
+                                ? job.payload.format
+                                : typeof job.payload?.preferred_format === 'string' &&
+                                    job.payload.preferred_format
+                                  ? job.payload.preferred_format
+                                  : null
+                            const isCancelling =
+                              cancellingJobId === job.job_id ||
+                              job.cancel_requested
+                            return (
+                              <div
+                                key={job.job_id}
+                                className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
+                              >
+                                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                                  <span
+                                    title={title}
+                                    className="truncate font-medium text-foreground"
+                                  >
+                                    {title}
+                                  </span>
+                                  <span className="text-[11px] text-foreground/70">
+                                    <span className="capitalize">
+                                      {isCancelling
+                                        ? 'Cancelling...'
+                                        : (job.stage || job.status).replace(
+                                            /_/g,
+                                            ' ',
+                                          )}
+                                    </span>
+                                    {jobFormat && (
+                                      <span className="uppercase">
+                                        {' '}
+                                        · .{jobFormat}
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="xs"
+                                  disabled={isCancelling}
+                                  onClick={() =>
+                                    void handleCancelBackgroundJob(job.job_id)
+                                  }
+                                  className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            )
+                          })}
+                      </div>
+                    </div>
+                  )}
+
+                  {projectArtifacts.length === 0 &&
+                  activeJobs.filter((j) => j.type === 'artifact').length === 0 ? (
                     <Empty className="border border-dashed border-border bg-card/30 py-8">
                       <EmptyHeader>
                         <EmptyMedia variant="icon">
@@ -4454,34 +5991,42 @@ export function ProjectWorkspacePage(): React.ReactElement {
                         </EmptyMedia>
                         <EmptyTitle className="text-sm">No artifacts yet</EmptyTitle>
                         <EmptyDescription className="text-xs">
-                          Ask the agent in chat to draft an ADR or architecture plan, or click &ldquo;Generate Grounded Artifact&rdquo; above.
+                          Ask the agent in chat to create a document, or click &ldquo;Generate Artifact&rdquo; above.
                         </EmptyDescription>
                       </EmptyHeader>
                     </Empty>
-                  ) : (
-                    <div className="flex flex-col gap-2.5">
+                  ) : projectArtifacts.length === 0 ? null : (
+                    <div className="flex min-w-0 flex-col gap-2.5">
                       {projectArtifacts.map((art) => {
                         const isPromoting = promotingArtifactId === art.artifact_uuid
+                        const preferredFmt = (
+                          art.preferred_format ||
+                          art.format ||
+                          'md'
+                        ).toUpperCase()
                         return (
                           <div
                             key={art.artifact_uuid}
-                            className="flex flex-col gap-2 rounded-lg border border-border/90 bg-card p-3 shadow-xs transition-colors hover:border-primary/50"
+                            className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/50"
                           >
-                            <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 items-start justify-between gap-2">
                               <button
                                 type="button"
                                 onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                                className="flex min-w-0 flex-1 flex-col gap-0.5 text-left"
+                                className="flex min-w-0 flex-1 flex-col gap-1 text-left"
                               >
-                                <span className="truncate text-xs font-semibold text-foreground hover:text-primary">
+                                <span
+                                  title={art.title}
+                                  className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-foreground hover:text-primary [overflow-wrap:anywhere]"
+                                >
                                   {art.title}
                                 </span>
-                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-foreground/75 tabular-nums">
                                   <Badge
                                     variant="secondary"
-                                    className="px-1.5 py-0 font-mono text-[10px] uppercase"
+                                    className="border border-border/80 px-1.5 py-0.5 text-[11px] font-medium uppercase text-foreground/90"
                                   >
-                                    {art.type.replace(/_/g, ' ')}
+                                    .{preferredFmt}
                                   </Badge>
                                   <span>v{art.current_version}</span>
                                 </div>
@@ -4499,32 +6044,32 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 }
                                 aria-label={`Delete ${art.title}`}
                                 title="Delete artifact"
-                                className="text-muted-foreground hover:text-destructive"
+                                className="shrink-0 text-muted-foreground hover:text-destructive"
                               >
                                 <Trash2Icon />
                               </Button>
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+                            <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
                               <Button
                                 type="button"
                                 variant="outline"
                                 size="xs"
                                 onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                                className="h-6 px-2 font-mono text-[10px]"
+                                className="h-7 px-2.5 text-xs font-medium"
                               >
                                 <EyeIcon data-icon="inline-start" />
                                 Preview
                               </Button>
 
-                              {/* Install / Download Dropdown (MD / PDF / DOCX) */}
+                              {/* Install / Download Dropdown (TXT / MD / PDF / DOCX) */}
                               <DropdownMenu>
                                 <DropdownMenuTrigger asChild>
                                   <Button
                                     type="button"
                                     variant="outline"
                                     size="xs"
-                                    className="h-6 px-2 font-mono text-[10px]"
+                                    className="h-7 px-2.5 text-xs font-medium"
                                     disabled={
                                       exportingArtifactKey !== null &&
                                       exportingArtifactKey.startsWith(art.artifact_uuid)
@@ -4538,11 +6083,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 <DropdownMenuContent
                                   data-workspace-theme={store.theme}
                                   align="start"
-                                  className="w-44"
+                                  className="w-48 font-sans"
                                 >
-                                  <DropdownMenuLabel className="text-[11px] text-muted-foreground">
-                                    Install / Download Format
+                                  <DropdownMenuLabel className="text-xs text-foreground/75">
+                                    Download Format
                                   </DropdownMenuLabel>
+                                  <DropdownMenuItem
+                                    onClick={() =>
+                                      void handleDownloadArtifact(art.artifact_uuid, 'txt')
+                                    }
+                                  >
+                                    Plain Text (.txt)
+                                  </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onClick={() =>
                                       void handleDownloadArtifact(art.artifact_uuid, 'md')
@@ -4574,8 +6126,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 size="xs"
                                 disabled={isPromoting}
                                 onClick={() => void handlePromoteArtifactToKb(art)}
-                                className="h-6 px-2 font-mono text-[10px]"
-                                title="Index this artifact into the project Knowledge Base & Vector RAG"
+                                className="h-7 px-2.5 text-xs font-medium"
+                                title="Index this artifact into the project Knowledge Base"
                               >
                                 {isPromoting ? (
                                   <Spinner className="size-3" />
@@ -4592,124 +6144,124 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   )}
                 </div>
 
-                <div className="border-t border-border bg-card/50 px-3.5 py-2.5 font-mono text-[11px] text-muted-foreground">
+                <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
                   <div className="flex items-center justify-between tabular-nums">
                     <span>Project Artifacts</span>
-                    <span>{projectArtifacts.length} saved</span>
+                    <span className="font-medium text-foreground">{projectArtifacts.length} saved</span>
                   </div>
                 </div>
               </>
             )}
-          </aside>
-        )}
+        </ResponsiveSidePanel>
       </div>
 
-      {/* DIALOG 1: Generate Project Artifact */}
+      {/* DIALOG 1: Streamlined Generate Artifact (Prompt + Output Format only) */}
       <Dialog
         open={createArtifactDialogOpen}
         onOpenChange={setCreateArtifactDialogOpen}
       >
         <DialogContent
           data-workspace-theme={store.theme}
-          className="sm:max-w-lg"
+          className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-card font-sans text-foreground sm:max-w-lg"
         >
-          <DialogHeader>
-            <DialogTitle>Generate Grounded Project Artifact</DialogTitle>
-            <DialogDescription>
-              Synthesize a structured engineering document from your ticked project sources with exact page &amp; paragraph citations.
+          <DialogHeader className="gap-1.5">
+            <DialogTitle className="text-lg font-semibold tracking-tight text-foreground">
+              Generate Artifact
+            </DialogTitle>
+            <DialogDescription className="text-sm leading-relaxed text-foreground/80">
+              Describe the document you want to generate and pick a file format. It runs in the background so you can keep chatting or browsing while it builds.
             </DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={handleGenerateArtifact} className="flex flex-col gap-4">
-            <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor="artifact-type-select">
-                  Artifact Type
-                </FieldLabel>
-                <Select
-                  value={artifactTypeDraft}
-                  onValueChange={(v) =>
-                    setArtifactTypeDraft(
-                      v as
-                      | 'architecture_plan'
-                      | 'adr'
-                      | 'prd'
-                      | 'tech_report'
-                      | 'diagram',
-                    )
-                  }
+          <form onSubmit={handleGenerateArtifact} className="flex flex-col gap-5">
+            <FieldGroup className="gap-4">
+              <Field className="gap-2">
+                <FieldLabel
+                  htmlFor="artifact-prompt-input"
+                  className="text-sm font-medium text-foreground"
                 >
-                  <SelectTrigger id="artifact-type-select" aria-label="Artifact Type">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent data-workspace-theme={store.theme}>
-                    <SelectGroup>
-                      <SelectItem value="architecture_plan">
-                        Architecture Plan
-                      </SelectItem>
-                      <SelectItem value="adr">
-                        Architecture Decision Record (ADR)
-                      </SelectItem>
-                      <SelectItem value="prd">
-                        Product Requirements Document (PRD)
-                      </SelectItem>
-                      <SelectItem value="tech_report">
-                        Technical Synthesis Report
-                      </SelectItem>
-                      <SelectItem value="diagram">
-                        System Diagram Specification
-                      </SelectItem>
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-
-              <Field>
-                <FieldLabel htmlFor="artifact-title-input">Title</FieldLabel>
-                <Input
-                  id="artifact-title-input"
-                  required
-                  placeholder="e.g., ADR-004: Hybrid Vector & Graph Storage"
-                  value={artifactTitleDraft}
-                  onChange={(e) => setArtifactTitleDraft(e.target.value)}
-                />
-              </Field>
-
-              <Field>
-                <FieldLabel htmlFor="artifact-instructions-input">
-                  Focus &amp; Instructions (Optional)
+                  What should be generated?
                 </FieldLabel>
                 <Textarea
-                  id="artifact-instructions-input"
-                  rows={3}
-                  placeholder="Describe specific trade-offs, sections, or requirements to emphasize..."
-                  value={artifactInstructionsDraft}
-                  onChange={(e) => setArtifactInstructionsDraft(e.target.value)}
+                  id="artifact-prompt-input"
+                  required
+                  rows={4}
+                  placeholder="e.g., Write an executive summary of the architecture decisions, key risks, and next steps from the uploaded documents..."
+                  value={artifactPromptDraft}
+                  onChange={(e) => setArtifactPromptDraft(e.target.value)}
+                  className="text-sm text-foreground placeholder:text-foreground/50"
                 />
+              </Field>
+
+              <Field className="gap-2">
+                <FieldLabel className="text-sm font-medium text-foreground">
+                  Output Format
+                </FieldLabel>
+                <div
+                  role="radiogroup"
+                  aria-label="Output format"
+                  className="grid grid-cols-2 gap-2.5 sm:grid-cols-4"
+                >
+                  {(
+                    [
+                      { id: 'txt', label: '.TXT', desc: 'Plain text' },
+                      { id: 'md', label: '.MD', desc: 'Markdown' },
+                      { id: 'pdf', label: '.PDF', desc: 'PDF document' },
+                      { id: 'docx', label: '.DOCX', desc: 'Word doc' },
+                    ] as const
+                  ).map((fmt) => {
+                    const isSelected = artifactFormatDraft === fmt.id
+                    return (
+                      <button
+                        key={fmt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        data-testid={`kc-artifact-format-${fmt.id}`}
+                        onClick={() => setArtifactFormatDraft(fmt.id)}
+                        className={cn(
+                          'flex flex-col items-center justify-center gap-0.5 rounded-lg border px-3 py-2.5 text-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          isSelected
+                            ? 'border-primary bg-primary/10 text-foreground ring-1 ring-primary/40'
+                            : 'border-border bg-muted/20 text-foreground/80 hover:border-foreground/30 hover:bg-muted/40',
+                        )}
+                      >
+                        <span className="text-sm font-semibold text-foreground">
+                          {fmt.label}
+                        </span>
+                        <span className="text-xs text-foreground/70">
+                          {fmt.desc}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
               </Field>
             </FieldGroup>
 
-            <DialogFooter>
+            <DialogFooter className="gap-2">
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => setCreateArtifactDialogOpen(false)}
+                className="text-sm font-medium"
               >
                 Cancel
               </Button>
               <Button
                 type="submit"
-                disabled={generatingArtifact || !artifactTitleDraft.trim()}
+                disabled={generatingArtifact || !artifactPromptDraft.trim()}
+                className="text-sm font-medium"
               >
                 {generatingArtifact ? (
                   <>
                     <Spinner className="size-3.5" />
-                    Synthesizing...
+                    Starting...
                   </>
                 ) : (
                   <>
                     <SparklesIcon data-icon="inline-start" />
-                    Generate Artifact
+                    Generate .{artifactFormatDraft.toUpperCase()}
                   </>
                 )}
               </Button>
@@ -4722,26 +6274,26 @@ export function ProjectWorkspacePage(): React.ReactElement {
       <Dialog open={artifactPreviewOpen} onOpenChange={setArtifactPreviewOpen}>
         <DialogContent
           data-workspace-theme={store.theme}
-          className="flex max-h-[88vh] flex-col sm:max-w-3xl"
+          className="flex max-h-[90dvh] w-[calc(100vw-1rem)] flex-col border-border bg-card font-sans text-foreground sm:max-w-3xl"
         >
-          <DialogHeader>
+          <DialogHeader className="gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
-              <DialogTitle className="text-base font-semibold text-foreground sm:text-lg">
+              <DialogTitle className="text-lg font-semibold text-foreground">
                 {selectedArtifactDetail?.title || 'Artifact Preview'}
               </DialogTitle>
               {selectedArtifactDetail && (
-                <div className="flex items-center gap-1.5 font-mono text-xs">
-                  <Badge variant="secondary" className="font-mono text-[10px] uppercase">
-                    {selectedArtifactDetail.type.replace(/_/g, ' ')}
+                <div className="flex items-center gap-1.5">
+                  <Badge variant="secondary" className="px-2 py-0.5 text-xs font-medium uppercase">
+                    .{(selectedArtifactDetail.preferred_format || selectedArtifactDetail.format || 'md').toUpperCase()}
                   </Badge>
-                  <Badge variant="outline" className="font-mono text-[10px] tabular-nums">
+                  <Badge variant="outline" className="px-2 py-0.5 text-xs font-medium tabular-nums">
                     v{selectedArtifactDetail.current_version}
                   </Badge>
                 </div>
               )}
             </div>
-            <DialogDescription className="text-xs text-muted-foreground">
-              Install this artifact locally as Markdown, PDF, or Word DOCX, or promote it directly into the project Knowledge Base.
+            <DialogDescription className="text-sm text-foreground/80">
+              Download this document as Plain Text, Markdown, PDF, or Word DOCX, or add it to the project Knowledge Base.
             </DialogDescription>
             {selectedArtifactDetail?.updated_at && (
               <LastUpdatedBadge date={selectedArtifactDetail.updated_at} />
@@ -4750,7 +6302,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
           <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-card/50 p-4">
             {loadingArtifactDetail ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+              <div className="flex items-center justify-center gap-2 py-12 text-sm text-foreground/75">
                 <Spinner className="size-4 text-primary" />
                 <span>Loading artifact content...</span>
               </div>
@@ -4765,7 +6317,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 }
               />
             ) : (
-              <p className="text-xs text-muted-foreground">
+              <p className="text-sm text-foreground/75">
                 No content available for this artifact.
               </p>
             )}
@@ -4774,6 +6326,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
           <DialogFooter className="flex flex-wrap items-center justify-between gap-2 sm:justify-between">
             {selectedArtifactDetail && (
               <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    void handleDownloadArtifact(
+                      selectedArtifactDetail.artifact_uuid,
+                      'txt',
+                    )
+                  }
+                >
+                  <DownloadIcon data-icon="inline-start" />
+                  Install .TXT
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
@@ -4848,7 +6414,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       <Dialog open={passageInspectorOpen} onOpenChange={setPassageInspectorOpen}>
         <DialogContent
           data-workspace-theme={store.theme}
-          className="flex max-h-[88vh] flex-col sm:max-w-3xl"
+          className="flex max-h-[90dvh] w-[calc(100vw-1rem)] flex-col sm:max-w-3xl"
         >
           <DialogHeader>
             <DialogTitle className="flex flex-wrap items-center gap-2 text-base font-semibold text-foreground">
@@ -4956,6 +6522,78 @@ export function ProjectWorkspacePage(): React.ReactElement {
         </DialogContent>
       </Dialog>
 
+      {/* DIALOG: Model Data-Training Notice */}
+      <Dialog
+        open={Boolean(trainingWarningModel)}
+        onOpenChange={(open) => {
+          if (!open) {
+            if (trainingWarningModel) {
+              try {
+                window.sessionStorage.setItem(
+                  `kc_training_notice_ack:${trainingWarningModel.id}`,
+                  '1',
+                )
+              } catch {
+                // ignore storage errors
+              }
+            }
+            setTrainingWarningModel(null)
+          }
+        }}
+      >
+        <DialogContent
+          data-workspace-theme={store.theme}
+          className="w-[calc(100vw-1.5rem)] sm:max-w-md"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-semibold text-foreground">
+              <TriangleAlertIcon className="size-4 shrink-0 text-amber-500" />
+              <span>Data Training Notice</span>
+            </DialogTitle>
+            <DialogDescription className="pt-1 text-sm leading-relaxed text-foreground/80">
+              <strong className="font-semibold text-foreground">
+                {trainingWarningModel?.label}
+              </strong>{' '}
+              will use your prompts and uploaded data for model training. Avoid
+              sharing sensitive, proprietary, or confidential information while
+              this model is configured.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setSelectedModel('gemini-3.1-flash-lite')
+                setTrainingWarningModel(null)
+              }}
+            >
+              Switch to Gemini 3.1 Flash-Lite
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                if (trainingWarningModel) {
+                  try {
+                    window.sessionStorage.setItem(
+                      `kc_training_notice_ack:${trainingWarningModel.id}`,
+                      '1',
+                    )
+                  } catch {
+                    // ignore storage errors
+                  }
+                }
+                setTrainingWarningModel(null)
+              }}
+            >
+              I Understand
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <ConfirmDialog
         open={Boolean(pendingDelete)}
         onOpenChange={(open) => {
@@ -4973,7 +6611,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         description={
           pendingDelete?.kind === 'document' ? (
             <>
-              Deleting <strong>{pendingDelete.label}</strong> permanently removes its indexed passages from Vector/BM25 RAG and prunes orphaned entities from the Knowledge Graph.
+              Deleting <strong>{pendingDelete.label}</strong> permanently removes its indexed passages and prunes orphaned entities from the Knowledge Graph.
             </>
           ) : (
             <>

@@ -117,7 +117,7 @@ async def fetch_safe_page(
     - Sanitizes HTML and wraps output in `<untrusted_web_content>` tags.
     """
     current_url = url.strip()
-    headers = {"User-Agent": "KnowledgeCartographerBot/1.0 (+safe-fetch)"}
+    headers = {"User-Agent": "CosmoGraphBot/1.0 (+safe-fetch)"}
 
     async with httpx.AsyncClient(
         follow_redirects=False,

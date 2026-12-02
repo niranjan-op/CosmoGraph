@@ -8,10 +8,10 @@ import logging
 import threading
 from typing import TypeVar
 
-from dotenv import load_dotenv
 from google import genai
 
 from src.kc.core.config import settings
+from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
 
 T = TypeVar("T")
 
@@ -93,10 +93,14 @@ def _get_llm_semaphore() -> asyncio.Semaphore:
 
 
 def _is_transient_llm_error(exc: BaseException) -> bool:
+    if isinstance(exc, AppShutdownError):
+        return False
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-        return True
+        return False
+    if getattr(exc, "status_code", None) == 504:
+        return False
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("429", "503", "rate limit", "resource_exhausted", "temporarily unavailable", "timeout"))
+    return any(tok in msg for tok in ("429", "503", "rate limit", "resource_exhausted", "temporarily unavailable"))
 
 
 async def call_with_retries(
@@ -106,13 +110,17 @@ async def call_with_retries(
     base_delay: float = 0.5,
 ) -> T:
     """Execute an async LLM operation under bounded concurrency with exponential backoff on transient failures."""
+    assert_not_shutdown_sync()
     sem = _get_llm_semaphore()
     last_exc: BaseException | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
+        assert_not_shutdown_sync()
         try:
             async with sem:
                 return await coro_factory()
-        except Exception as exc:  # noqa: BLE001
+        except AppShutdownError:
+            raise
+        except Exception as exc:
             last_exc = exc
             if attempt >= max_attempts or not _is_transient_llm_error(exc):
                 raise
@@ -123,5 +131,12 @@ async def call_with_retries(
 
 @cache
 def client() -> genai.Client:
-    load_dotenv()
+    if settings.google_genai_use_vertexai:
+        return genai.Client(
+            vertexai=True,
+            project=settings.google_cloud_project,
+            location=settings.google_cloud_location,
+        )
+    if api_key := (settings.gemini_api_key or settings.google_api_key):
+        return genai.Client(api_key=api_key)
     return genai.Client()

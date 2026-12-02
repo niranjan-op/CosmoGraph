@@ -1,19 +1,17 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router'
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowUpRight,
-  CheckCircle,
-  EnvelopeSimple,
-  GoogleLogo,
-  LockKey,
-  MagnifyingGlass,
+  CheckCircle2,
+  Lock,
+  Mail,
   Moon,
-  Sparkle,
+  Sparkles,
   Sun,
   User,
-  WarningCircle,
-} from '@phosphor-icons/react'
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Field,
@@ -29,14 +27,12 @@ import {
 import { Spinner } from '@/components/ui/spinner'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PasswordInput } from '@/components/shared/PasswordInput'
-import { useSiteSearch } from '@/components/shared/SiteSearchModal'
 import {
   focusFirstInvalidField,
   validateEmail,
   validatePassword,
   validateRequired,
 } from '@/lib/formValidation'
-import { attachUtmToPayload, trackEvent } from '@/lib/utm'
 import {
   getAppTheme,
   runThemeViewTransition,
@@ -47,6 +43,29 @@ import { BrandGlyph } from '../components/patterns/GraphPatterns'
 import { useAuth } from '../lib/auth'
 
 type AuthTab = 'login' | 'signup'
+
+function GoogleLogo({ size = 18 }: { size?: number }): React.ReactElement {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="#4285F4"
+        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.08.72-2.46 1.15-4.22 1.15-3.24 0-5.99-2.19-6.97-5.14H1.02v3.14C3.03 21.14 7.21 24 12 24Z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.03 14c-.25-.72-.39-1.5-.39-2.3s.14-1.58.39-2.3V6.26H1.02A11.98 11.98 0 0 0 0 11.7c0 1.93.46 3.76 1.02 5.44l4.01-3.14Z"
+      />
+      <path
+        fill="#EA4335"
+        d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.07 1.19 15.3 0 12 0 7.21 0 3.03 2.86 1.02 7.02l4.01 3.14c.98-2.95 3.73-5.41 6.97-5.41Z"
+      />
+    </svg>
+  )
+}
 
 interface LoginPageProps {
   initialMode?: AuthTab
@@ -66,7 +85,6 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
   const navigate = useNavigate()
   const location = useLocation()
   const [searchParams] = useSearchParams()
-  const { setOpen: setSearchOpen } = useSiteSearch()
 
   const derivedMode: AuthTab =
     initialMode ||
@@ -146,9 +164,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
     }
   }
 
-  const finishAuthSuccess = (method: string, label: string): void => {
-    const payload = attachUtmToPayload({ method })
-    trackEvent('auth_success', payload)
+  const finishAuthSuccess = (_method: string, label: string): void => {
     setSuccessMessage(`${label} — opening your workspaces...`)
     window.setTimeout(() => {
       navigate('/projects')
@@ -230,10 +246,10 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
   return (
     <div
       data-workspace-theme={themeMode}
-      className="relative flex min-h-svh flex-col justify-between bg-background text-foreground"
+      className="relative flex min-h-dvh flex-col justify-between bg-background text-foreground"
     >
       {/* Sticky Top Navigation */}
-      <header className="sticky top-0 z-20 border-b border-border/80 bg-sidebar/90 backdrop-blur-md">
+      <header className="pt-safe sticky top-0 z-20 border-b border-border/80 bg-sidebar/90 backdrop-blur-md">
         <div className="container mx-auto flex min-h-16 items-center justify-between gap-4 px-4 sm:px-6">
           <Button
             asChild
@@ -242,27 +258,12 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
             className="rounded-lg border-border bg-card/80 px-3.5 text-xs font-medium text-foreground hover:bg-secondary hover:text-foreground"
           >
             <Link to="/">
-              <ArrowLeft size={14} weight="bold" />
+              <ArrowLeft size={14} strokeWidth={2.25} />
               <span>Back to home</span>
             </Link>
           </Button>
 
           <div className="flex items-center gap-2 sm:gap-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setSearchOpen(true)}
-              aria-label="Search site (Ctrl+K)"
-              className="hidden h-8 gap-1.5 border-border bg-card/70 px-2.5 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
-            >
-              <MagnifyingGlass size={14} aria-hidden="true" />
-              <span>Search</span>
-              <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                ⌘K
-              </kbd>
-            </Button>
-
             <Button
               type="button"
               variant="ghost"
@@ -278,7 +279,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                   ? 'Switch to light theme'
                   : 'Switch to dark theme'
               }
-              className="rounded-lg text-muted-foreground hover:bg-card hover:text-foreground"
+              className="rounded-lg text-foreground/80 hover:bg-card hover:text-foreground"
             >
               {themeMode === 'dark' ? (
                 <Sun size={16} aria-hidden="true" />
@@ -290,11 +291,11 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
             <Link
               to="/"
               className="inline-flex items-center gap-2.5 text-foreground no-underline transition-opacity hover:opacity-90"
-              aria-label="Knowledge Cartographer Home"
+              aria-label="CosmoGraph Home"
             >
               <BrandGlyph size={24} />
               <span className="hidden text-sm font-semibold tracking-tight text-foreground sm:inline">
-                Knowledge Cartographer
+                CosmoGraph
               </span>
             </Link>
           </div>
@@ -308,7 +309,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
         className="relative z-10 flex flex-1 items-center justify-center px-4 py-10 outline-none"
       >
         <div className="w-full max-w-[430px]">
-          <div className="rounded-2xl border border-border bg-card p-7 shadow-elevated sm:p-8">
+          <div className="rounded-2xl border border-border bg-card p-5 shadow-elevated sm:p-8">
             <div className="mb-6 text-center">
               <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[1.7rem]">
                 {activeTab === 'login' ? 'Welcome back' : 'Create your account'}
@@ -321,7 +322,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
             </div>
 
             {user && !successMessage && (
-              <div className="mb-5 flex items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/10 px-4 py-3 text-xs text-foreground">
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/30 bg-primary/10 px-4 py-3 text-xs text-foreground">
                 <div className="min-w-0">
                   <p className="truncate font-medium text-foreground">
                     Signed in as {user.displayName}
@@ -353,9 +354,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                 role="status"
                 className="mb-5 flex items-center gap-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-xs font-medium text-foreground"
               >
-                <CheckCircle
+                <CheckCircle2
                   size={18}
-                  weight="duotone"
                   className="shrink-0 text-emerald-400"
                   aria-hidden="true"
                 />
@@ -370,9 +370,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                 className="mb-5 flex items-start justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-xs text-destructive"
               >
                 <div className="flex items-start gap-2.5">
-                  <WarningCircle
+                  <AlertCircle
                     size={17}
-                    weight="duotone"
                     className="mt-0.5 shrink-0 text-destructive"
                     aria-hidden="true"
                   />
@@ -414,7 +413,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                 {submitting ? (
                   <Spinner data-icon="inline-start" />
                 ) : (
-                  <GoogleLogo size={18} weight="bold" aria-hidden="true" />
+                  <GoogleLogo size={18} />
                 )}
                 <span>Continue with Google</span>
               </Button>
@@ -445,9 +444,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                       </FieldLabel>
                       <InputGroup className="h-10 bg-muted/40">
                         <InputGroupAddon align="inline-start" className="pl-3">
-                          <EnvelopeSimple
+                          <Mail
                             size={17}
-                            weight="duotone"
                             className="text-muted-foreground"
                             aria-hidden="true"
                           />
@@ -470,7 +468,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                             setLoginEmail(e.target.value)
                             clearError()
                           }}
-                          className="h-10"
+                          className="h-10 text-base sm:text-sm"
                         />
                       </InputGroup>
                       {loginEmailError && (
@@ -505,9 +503,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                           clearError()
                         }}
                         startIcon={
-                          <LockKey
+                          <Lock
                             size={17}
-                            weight="duotone"
                             className="text-muted-foreground"
                             aria-hidden="true"
                           />
@@ -534,7 +531,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                     ) : (
                       <>
                         <span>Sign in to Workspace</span>
-                        <ArrowUpRight size={15} weight="bold" aria-hidden="true" />
+                        <ArrowUpRight size={15} strokeWidth={2.25} aria-hidden="true" />
                       </>
                     )}
                   </Button>
@@ -561,7 +558,6 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                         <InputGroupAddon align="inline-start" className="pl-3">
                           <User
                             size={17}
-                            weight="duotone"
                             className="text-muted-foreground"
                             aria-hidden="true"
                           />
@@ -584,7 +580,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                             setSignupName(e.target.value)
                             clearError()
                           }}
-                          className="h-10"
+                          className="h-10 text-base sm:text-sm"
                         />
                       </InputGroup>
                       {signupNameError && (
@@ -603,9 +599,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                       </FieldLabel>
                       <InputGroup className="h-10 bg-muted/40">
                         <InputGroupAddon align="inline-start" className="pl-3">
-                          <EnvelopeSimple
+                          <Mail
                             size={17}
-                            weight="duotone"
                             className="text-muted-foreground"
                             aria-hidden="true"
                           />
@@ -628,7 +623,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                             setSignupEmail(e.target.value)
                             clearError()
                           }}
-                          className="h-10"
+                          className="h-10 text-base sm:text-sm"
                         />
                       </InputGroup>
                       {signupEmailError && (
@@ -669,9 +664,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                           clearError()
                         }}
                         startIcon={
-                          <LockKey
+                          <Lock
                             size={17}
-                            weight="duotone"
                             className="text-muted-foreground"
                             aria-hidden="true"
                           />
@@ -698,7 +692,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                     ) : (
                       <>
                         <span>Create Workspace Account</span>
-                        <ArrowUpRight size={15} weight="bold" aria-hidden="true" />
+                        <ArrowUpRight size={15} strokeWidth={2.25} aria-hidden="true" />
                       </>
                     )}
                   </Button>
@@ -712,9 +706,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                 onClick={handleQuickDemo}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
               >
-                <Sparkle
+                <Sparkles
                   size={14}
-                  weight="duotone"
                   className="text-primary"
                   aria-hidden="true"
                 />
@@ -726,7 +719,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
       </main>
 
       <footer className="relative z-20 py-4 text-center text-xs text-muted-foreground">
-        Knowledge Cartographer &copy; 2026 &middot; Privacy &amp; Data Safeguards
+        CosmoGraph &copy; 2026 &middot; Privacy &amp; Data Safeguards
       </footer>
     </div>
   )

@@ -84,7 +84,7 @@ export function FaqSection(): React.ReactElement {
                   <span className="flex items-center gap-3 pr-3">
                     <Badge
                       variant="secondary"
-                      className="hidden shrink-0 font-mono text-[10px] uppercase sm:inline-flex"
+                      className="hidden shrink-0 text-xs font-medium sm:inline-flex"
                     >
                       {item.category}
                     </Badge>

@@ -5,7 +5,6 @@ Runs locally on CPU/GPU via HuggingFace `transformers` + `torch` with CLS poolin
 from __future__ import annotations
 
 import asyncio
-import math
 import threading
 from typing import Any
 
@@ -62,20 +61,13 @@ def _encode_texts_sync(texts: list[str], model_name: str) -> list[list[float]]:
     return normalized.cpu().tolist()
 
 
-def _normalise_vec(values: list[float]) -> list[float]:
-    if not values:
-        raise ValueError("embedding model returned no vector")
-    norm = math.hypot(*values)
-    if norm == 0.0:
-        raise ValueError("embedding model returned zero-norm vector")
-    return [v / norm for v in values]
-
-
 async def embed_documents(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
     raw_vecs = await asyncio.to_thread(_encode_texts_sync, texts, settings.embed_model)
-    return [_normalise_vec(v) for v in raw_vecs]
+    if any(not v for v in raw_vecs):
+        raise ValueError("embedding model returned no vector")
+    return raw_vecs
 
 
 async def embed_document(text: str) -> list[float]:
@@ -87,4 +79,6 @@ async def embed_query(text: str) -> list[float]:
     model_name = settings.embed_model
     query_input = f"{BGE_QUERY_PREFIX}{text}" if "bge" in model_name.lower() else text
     raw_vecs = await asyncio.to_thread(_encode_texts_sync, [query_input], model_name)
-    return _normalise_vec(raw_vecs[0])
+    if not raw_vecs or not raw_vecs[0]:
+        raise ValueError("embedding model returned no vector")
+    return raw_vecs[0]

@@ -4,7 +4,6 @@ import {
   ArrowUpRightIcon,
   MenuIcon,
   MoonIcon,
-  SearchIcon,
   SunIcon,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -19,7 +18,6 @@ import {
 } from '@/components/ui/sheet'
 import { Separator } from '@/components/ui/separator'
 import { BrandGlyph, ScrollProgressIndicator } from '../patterns/GraphPatterns'
-import { useSiteSearch } from '../shared/SiteSearchModal'
 import { useAuth } from '../../lib/auth'
 
 const NAV_LINKS = [
@@ -40,7 +38,6 @@ export function Navbar({
   onToggleTheme,
 }: NavbarProps): React.ReactElement {
   const { user } = useAuth()
-  const { setOpen: setSearchOpen } = useSiteSearch()
   const [isScrolled, setIsScrolled] = useState(false)
 
   useEffect(() => {
@@ -54,21 +51,21 @@ export function Navbar({
 
   return (
     <header
-      className={`sticky top-0 z-50 transition-all duration-200 ${isScrolled
+      className={`pt-safe sticky top-0 z-50 transition-all duration-200 ${isScrolled
           ? 'border-b border-border/80 bg-background/85 backdrop-blur-xl'
           : 'border-b border-transparent bg-transparent'
         }`}
     >
       <ScrollProgressIndicator />
-      <div className="container flex min-h-18 items-center justify-between gap-4">
+      <div className="container flex min-h-16 items-center justify-between gap-2 sm:min-h-18 sm:gap-4">
         <Link
           to="/"
-          className="inline-flex items-center gap-3 text-foreground no-underline"
-          aria-label="Knowledge Cartographer Home"
+          className="inline-flex min-w-0 items-center gap-2.5 text-foreground no-underline sm:gap-3"
+          aria-label="CosmoGraph Home"
         >
           <BrandGlyph size={28} />
-          <span className="text-[15px] font-semibold tracking-tight text-foreground">
-            Knowledge Cartographer
+          <span className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-[15px]">
+            CosmoGraph
           </span>
         </Link>
 
@@ -98,20 +95,6 @@ export function Navbar({
         </nav>
 
         <div className="flex items-center gap-3">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setSearchOpen(true)}
-            aria-label="Search site (Ctrl+K)"
-            className="hidden h-8 gap-2 border-border/80 bg-card/60 px-2.5 text-xs text-muted-foreground hover:text-foreground sm:inline-flex"
-          >
-            <SearchIcon data-icon="inline-start" aria-hidden="true" />
-            <span>Search</span>
-            <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-              ⌘K
-            </kbd>
-          </Button>
           {onToggleTheme && (
             <Button
               type="button"
@@ -188,33 +171,14 @@ export function Navbar({
               <SheetHeader className="text-left">
                 <SheetTitle className="flex items-center gap-2.5 text-base font-semibold">
                   <BrandGlyph size={24} />
-                  <span>Knowledge Cartographer</span>
+                  <span>CosmoGraph</span>
                 </SheetTitle>
                 <SheetDescription className="text-xs text-muted-foreground">
                   Cited project knowledge base and human-approved decision graph.
                 </SheetDescription>
               </SheetHeader>
               <Separator className="bg-border/70" />
-              <div className="px-4 pt-2">
-                <SheetClose asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setSearchOpen(true)}
-                    className="w-full justify-between text-xs text-muted-foreground"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <SearchIcon data-icon="inline-start" aria-hidden="true" />
-                      <span>Search site...</span>
-                    </span>
-                    <kbd className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px]">
-                      ⌘K
-                    </kbd>
-                  </Button>
-                </SheetClose>
-              </div>
-              <nav aria-label="Mobile Navigation" className="px-4">
+              <nav aria-label="Mobile Navigation" className="px-4 pt-2">
                 <ul className="flex flex-col gap-1 list-none m-0 p-0">
                   {NAV_LINKS.map((item) => (
                     <li key={item.href}>
@@ -242,7 +206,7 @@ export function Navbar({
                   </li>
                 </ul>
               </nav>
-              <div className="mt-auto flex flex-col gap-2.5 p-4">
+              <div className="mt-auto flex flex-col gap-2.5 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
                 {!user && (
                   <SheetClose asChild>
                     <Button asChild variant="outline" className="w-full">

@@ -13,12 +13,15 @@ from src.kc.modules.exports.markdown_model import (
 )
 
 ExportFormat = Literal["pdf", "docx"]
+ArtifactExportFormat = Literal["txt", "md", "pdf", "docx"]
 
 MEDIA_TYPES: dict[str, str] = {
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
-_DEFAULT_TITLE = "Knowledge Cartographer answer"
+_DEFAULT_TITLE = "CosmoGraph answer"
 _TITLE_MAX = 120
 
 
@@ -68,6 +71,7 @@ def _source_ref(citation: dict[str, Any]) -> SourceRef:
     return SourceRef(label=label, detail=", ".join(parts))
 
 
-def export_filename(title: str, fmt: ExportFormat) -> str:
+def export_filename(title: str, fmt: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60].rstrip("-")
-    return f"kc-{slug or 'answer'}.{fmt}"
+    clean_fmt = fmt.strip().lstrip(".").lower() or "md"
+    return f"kc-{slug or 'answer'}.{clean_fmt}"

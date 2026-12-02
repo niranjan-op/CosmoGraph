@@ -6,11 +6,35 @@ as a standalone citation source; any cited graph node resolves back to its under
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
 from typing import Any
 
+from pydantic import BaseModel, Field
+
+from src.kc.core.openrouter import extract_json_object
+
+logger = logging.getLogger(__name__)
+
 _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-_ID_KEY_PREFIX = r"(?:(?:source_)?(?:chunk_ids?|chunk_uuid|node_uuids?|node_ids?|doc_uuids?|chunk|node|doc)\s*[:=#]?\s*)?"
+_HEX32_PATTERN = r"\b(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{32}\b"
+_ID_KEY_PREFIX = r"(?:(?:source_)?(?:chunk_ids?|chunk_uuids?|chunks?|node_uuids?|node_ids?|nodes?|doc_uuids?|docs?)\s*[:=#]?\s*)?"
+_LABELED_HEX_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:source_)?(?:docs?|chunks?|nodes?|chunk_ids?|doc_uuids?|node_uuids?)\s*[:=#]?\s*"
+    r"[0-9a-fA-F]{7,36}(?:-[0-9a-fA-F]{4,12})*"
+    r"(?:\s*[,;]\s*(?:(?:source_)?(?:docs?|chunks?|nodes?|chunk_ids?|doc_uuids?|node_uuids?)\s*[:=#]?\s*)?[0-9a-fA-F]{7,36}(?:-[0-9a-fA-F]{4,12})*)*"
+)
+_FULL_UUID_RE = re.compile(_UUID_PATTERN)
+# An explicit id key (`chunk_id=`, `node_uuid:`, `source_chunk_ids`, `doc: `) marks the token as an internal id.
+_EXPLICIT_ID_KEY_RE = re.compile(
+    r"(?i)\b(?:source_)?(?:chunk|node|doc)_(?:ids?|uuids?)\b|\b(?:source_)?(?:chunks?|nodes?|docs?)\s*[:=#]"
+)
+
+
+def _is_internal_id_leak(fragment: str) -> bool:
+    return bool(_FULL_UUID_RE.search(fragment) or _EXPLICIT_ID_KEY_RE.search(fragment))
+_HEX_TOKEN_RE = re.compile(r"\b[0-9a-fA-F]{7,36}(?:-[0-9a-fA-F]{4,12})*\b")
 
 
 def _reference_label(chunk: dict[str, Any], docs_meta: dict[str, dict[str, Any]]) -> str:
@@ -30,7 +54,9 @@ def humanize_answer_references(
     """Rewrite internal identifiers that leaked into answer prose into human references.
 
     Users only know their documents, so `chunk_id=…`, node UUIDs, or doc UUIDs are replaced with
-    `(filename, p. X, ¶ Y)`. Identifiers that cannot be resolved are removed rather than shown."""
+    `(filename, p. X, ¶ Y)`. Unresolvable full UUIDs and tokens written with an explicit id key
+    (`chunk_id=…`, `node_uuid:`) are removed; other unresolvable hex or digit tokens are left untouched,
+    since they may be real content (checksums, build ids)."""
     if not answer:
         return answer
     meta = docs_meta or {}
@@ -51,34 +77,106 @@ def humanize_answer_references(
         if info.get("filename"):
             labels.setdefault(str(did), str(info["filename"]))
 
+    short_prefix_labels: dict[str, str] = {}
+    ambiguous_prefixes: set[str] = set()
+    for raw_key, lbl in labels.items():
+        prefix = raw_key.lower()[:8]
+        if len(prefix) < 7:
+            continue
+        if prefix in ambiguous_prefixes:
+            continue
+        if prefix in short_prefix_labels and short_prefix_labels[prefix] != lbl:
+            short_prefix_labels.pop(prefix, None)
+            ambiguous_prefixes.add(prefix)
+        else:
+            short_prefix_labels[prefix] = lbl
+
+    def _resolve_id_or_prefix(tok: str) -> str | None:
+        if tok in labels:
+            return labels[tok]
+        low = tok.lower()
+        for k, v in labels.items():
+            if k.lower() == low:
+                return v
+        return short_prefix_labels.get(low[:8])
+
+    def _dedupe_labels(items: list[str]) -> list[str]:
+        unique = list(dict.fromkeys(items))
+        return [
+            lbl
+            for lbl in unique
+            if not any(other != lbl and other.startswith(f"{lbl}, ") for other in unique)
+        ]
+
+    def _replace_labeled_clause(match: re.Match[str]) -> str:
+        resolved: list[str] = []
+        for hex_m in _HEX_TOKEN_RE.finditer(match.group(0)):
+            lbl = _resolve_id_or_prefix(hex_m.group(0))
+            if lbl:
+                resolved.append(lbl)
+        joined = "; ".join(_dedupe_labels(resolved))
+        if joined:
+            return f"({joined})"
+        return "" if _is_internal_id_leak(match.group(0)) else match.group(0)
+
+    out = _LABELED_HEX_CLAUSE_RE.sub(_replace_labeled_clause, answer)
+
     known = sorted((re.escape(k) for k in labels if k), key=len, reverse=True)
-    id_alt = "|".join([*known, _UUID_PATTERN])
+    known_short_prefixes = sorted(
+        (
+            rf"\b(?i:{re.escape(p)})\b"
+            for p in short_prefix_labels
+            if re.fullmatch(r"(?=[0-9a-f]*\d)[0-9a-f]{8}", p)
+        ),
+        key=len,
+        reverse=True,
+    )
+    id_alt = "|".join([*known, _UUID_PATTERN, _HEX32_PATTERN, *known_short_prefixes])
     id_token = rf"`?{_ID_KEY_PREFIX}`?(?P<id>{id_alt})`?"
     single_token_re = re.compile(id_token)
 
     def _labels_for(text: str) -> list[str]:
         found: list[str] = []
         for m in single_token_re.finditer(text):
-            lbl = labels.get(m.group("id"))
-            if lbl and lbl not in found:
+            lbl = _resolve_id_or_prefix(m.group("id"))
+            if lbl:
                 found.append(lbl)
-        return found
+        return _dedupe_labels(found)
 
     # 1. Bracketed groups made only of identifiers: "[chunk_id=a, chunk_id=b]" -> "(file, p. 2, ¶ 1; …)"
     group_re = re.compile(
         rf"[\[(【]\s*{id_token.replace('(?P<id>', '(?:')}(?:\s*[,;]\s*{id_token.replace('(?P<id>', '(?:')})*\s*[\])】]"
     )
-    out = group_re.sub(lambda m: f"({'; '.join(_labels_for(m.group(0)))})" if _labels_for(m.group(0)) else "", answer)
+    out = group_re.sub(lambda m: f"({'; '.join(_labels_for(m.group(0)))})" if _labels_for(m.group(0)) else "", out)
 
     # 2. Any remaining bare identifiers.
-    out = single_token_re.sub(
-        lambda m: f"({labels[m.group('id')]})" if m.group("id") in labels else "",
+    def _replace_single(m: re.Match[str]) -> str:
+        lbl = _resolve_id_or_prefix(m.group("id"))
+        if lbl:
+            return f"({lbl})"
+        return "" if _is_internal_id_leak(m.group(0)) else m.group(0)
+
+    out = single_token_re.sub(_replace_single, out)
+
+    # 3. Tidy artefacts left behind by removals, double coordinates, and broken wrappers.
+    out = re.sub(
+        r"\(\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2\s*\)",
+        r"(\1, \2)",
         out,
     )
-
-    # 3. Tidy artefacts left behind by removals.
+    out = re.sub(
+        r"\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2",
+        r"(\1, \2)",
+        out,
+    )
+    out = re.sub(r"\(([^(),]+),\s*(pp?\.\s*[^()]+)\)\s*\(\1\)", r"(\1, \2)", out)
+    out = re.sub(r"\[\(\s*([^\[\]]+?)\s*\)\]", r"(\1)", out)
+    out = re.sub(r"\(\(\s*([^()]+?)\s*\)\)", r"(\1)", out)
+    out = re.sub(r"\(\s*[;,]\s*", "(", out)
+    out = re.sub(r"\s*[;,]\s*\)", ")", out)
+    out = re.sub(r";\s*;+", ";", out)
+    out = re.sub(r",\s*,+", ",", out)
     out = re.sub(r"\(\s*[,;]?\s*\)|\[\s*\]", "", out)
-    out = re.sub(r"\(\(([^()]*)\)\)", r"(\1)", out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
     return out.strip()
@@ -123,7 +221,8 @@ def _resolve_node_to_document_citation(
     allowed_docs: set[str] | None,
 ) -> dict[str, Any]:
     """Resolve an internal graph node to its backing source document, page, and paragraph."""
-    evidence_list = node.get("evidence") if isinstance(node.get("evidence"), list) else []
+    raw_ev = node.get("evidence")
+    evidence_list: list[Any] = list(raw_ev) if isinstance(raw_ev, list) else []
     matched_chunk: dict[str, Any] | None = None
     matched_ev: dict[str, Any] | None = None
 
@@ -150,7 +249,7 @@ def _resolve_node_to_document_citation(
             matched_ev = ev
 
     if matched_chunk is not None:
-        cid = str(matched_chunk.get("chunk_id") or matched_ev.get("ref") or nid)
+        cid = str(matched_chunk.get("chunk_id") or (matched_ev or {}).get("ref") or nid)
         doc_id = str(matched_chunk.get("doc_uuid") or (matched_ev or {}).get("doc_uuid") or "")
         doc_info = meta_by_doc.get(doc_id) or {}
         page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(matched_chunk)
@@ -370,3 +469,106 @@ def validate_and_build_citations(
         "citation_details": citation_details,
         "message_sources": message_sources,
     }
+
+
+CITATION_OPEN = "<citations>"
+CITATION_CLOSE = "</citations>"
+
+
+def _trailing_fenced_block(text_in: str) -> tuple[int, str] | None:
+    """Return `(start_index, body)` of the LAST fenced code block when the text ends with it."""
+    stripped = text_in.rstrip()
+    if not stripped.endswith("```"):
+        return None
+    close = len(stripped) - 3
+    open_idx = stripped.rfind("```", 0, close)
+    if open_idx == -1:
+        return None
+    body = stripped[open_idx + 3 : close]
+    if body[:4].lower() == "json":
+        body = body[4:]
+    return open_idx, body.strip()
+
+
+def _string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(v).strip() for v in value if isinstance(v, (str, int)) and str(v).strip()]
+
+
+class GroundedAgentAnswer(BaseModel):
+    answer: str = Field(description="Grounded answer synthesized from verified context and tools")
+    cited_chunk_ids: list[str] = Field(
+        default_factory=list,
+        description="Exact chunk_ids from the shown context that support the answer",
+    )
+    cited_node_uuids: list[str] = Field(
+        default_factory=list,
+        description="Exact node_uuids from the shown graph context that support the answer",
+    )
+    cited_urls: list[str] = Field(
+        default_factory=list,
+        description="Exact web URLs from shown web search or fetch tool outputs that support the answer",
+    )
+    uses_project_facts: bool = Field(
+        default=False,
+        description="True if the answer makes factual claims about this project, its documents, or its decisions",
+    )
+
+
+def _answer_from_citation_dict(answer: str, data: dict[str, Any]) -> GroundedAgentAnswer:
+    return GroundedAgentAnswer(
+        answer=answer,
+        cited_chunk_ids=_string_list(data.get("chunk_ids") or data.get("cited_chunk_ids")),
+        cited_node_uuids=_string_list(data.get("node_uuids") or data.get("cited_node_uuids")),
+        cited_urls=_string_list(data.get("urls") or data.get("cited_urls")),
+        uses_project_facts=bool(data.get("uses_project_facts", False)),
+    )
+
+
+def parse_answer_with_citations(raw: str) -> GroundedAgentAnswer:
+    """Split the model's reply into the Markdown answer and its trailing citation block.
+
+    Supports `<citations>{...}</citations>` and falls back to a trailing fenced JSON block
+    containing `"chunk_ids"` (or `"cited_chunk_ids"`). Missing or malformed blocks yield empty citations."""
+    text_out = (raw or "").strip()
+    lower = text_out.lower()
+    start = lower.rfind(CITATION_OPEN)
+    if start != -1:
+        answer = text_out[:start].rstrip()
+        end = lower.find(CITATION_CLOSE, start)
+        if end == -1:
+            logger.info("Agent answer ended without a closing citation tag; citations dropped")
+            return GroundedAgentAnswer(answer=answer)
+
+        block = text_out[start + len(CITATION_OPEN) : end]
+        try:
+            data = json.loads(extract_json_object(block))
+        except (json.JSONDecodeError, ValueError):
+            logger.info("Agent citation block was not valid JSON; citations dropped")
+            return GroundedAgentAnswer(answer=answer)
+        if not isinstance(data, dict):
+            return GroundedAgentAnswer(answer=answer)
+        return _answer_from_citation_dict(answer, data)
+
+    fenced = _trailing_fenced_block(text_out)
+    if fenced:
+        start_idx, body = fenced
+        try:
+            data = json.loads(extract_json_object(body))
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict) and ("chunk_ids" in data or "cited_chunk_ids" in data):
+            answer = text_out[:start_idx].rstrip()
+            return _answer_from_citation_dict(answer, data)
+
+    return GroundedAgentAnswer(answer=text_out)
+
+
+def has_citation_block(raw: str) -> bool:
+    """True when a plain-text reply carries a parseable citation trailer (tag or fenced JSON)."""
+    text_in = raw or ""
+    if CITATION_OPEN in text_in.lower():
+        return True
+    fenced = _trailing_fenced_block(text_in.strip())
+    return bool(fenced and ('"chunk_ids"' in fenced[1] or '"cited_chunk_ids"' in fenced[1]))
