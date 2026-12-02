@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
@@ -803,3 +806,158 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
     )
 
     return tools
+
+
+def extract_all_tool_calls(msg: AIMessage) -> list[dict[str, Any]]:
+    """Collect both parsed `tool_calls` and recoverable `invalid_tool_calls` (e.g. JSON string args)."""
+    calls: list[dict[str, Any]] = []
+    for idx, tc in enumerate(getattr(msg, "tool_calls", None) or []):
+        calls.append(
+            {
+                "id": str(tc.get("id") or f"call-{idx}"),
+                "name": str(tc.get("name") or ""),
+                "args": tc.get("args"),
+            }
+        )
+    for idx, itc in enumerate(getattr(msg, "invalid_tool_calls", None) or []):
+        calls.append(
+            {
+                "id": str(itc.get("id") or f"invalid-call-{idx}"),
+                "name": str(itc.get("name") or ""),
+                "args": itc.get("args"),
+                "parse_error": itc.get("error"),
+            }
+        )
+    return calls
+
+
+def coerce_tool_args(raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, dict):
+        return raw_args, None
+    if isinstance(raw_args, str):
+        text_in = raw_args.strip()
+        if not text_in:
+            return {}, None
+        try:
+            parsed = json.loads(text_in)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid JSON tool arguments: {exc}"
+        if not isinstance(parsed, dict):
+            return None, "tool arguments JSON must be an object"
+        return parsed, None
+    return None, f"unsupported tool arguments type: {type(raw_args).__name__}"
+
+
+async def execute_tool_calls(
+    calls: list[dict[str, Any]],
+    *,
+    tools_by_name: dict[str, BaseTool],
+    emit_trace: Callable[[dict], Awaitable[None]] | None,
+    step_counter: Callable[[], int],
+    terminal_tools: set[str],
+) -> tuple[list[ToolMessage], dict[str, dict[str, Any]]]:
+    """Run tool calls, returning ToolMessages (errors as `TOOL_ERROR`) plus coerced args of terminal calls.
+
+    Terminal tools are never executed and get no ToolMessage on success: the caller validates their
+    args and answers them. Calls with uncoercible args get a `TOOL_ERROR` message and no dict entry.
+    """
+
+    async def trace(step: dict[str, Any]) -> None:
+        if emit_trace is not None:
+            await emit_trace(step)
+
+    tool_messages: list[ToolMessage] = []
+    terminal_args: dict[str, dict[str, Any]] = {}
+
+    for call in calls:
+        call_id = call["id"]
+        t_name = call["name"]
+        coerced_args, coerce_err = coerce_tool_args(call.get("args"))
+
+        if coerce_err is not None or coerced_args is None:
+            tool_messages.append(
+                ToolMessage(
+                    content=f"TOOL_ERROR: {coerce_err}",
+                    tool_call_id=call_id,
+                    name=t_name or "unknown",
+                    status="error",
+                )
+            )
+            continue
+
+        if t_name in terminal_tools:
+            terminal_args[t_name] = coerced_args
+            continue
+
+        tool_obj = tools_by_name.get(t_name)
+        if tool_obj is None:
+            tool_messages.append(
+                ToolMessage(
+                    content=f"TOOL_ERROR: unknown tool {t_name!r}",
+                    tool_call_id=call_id,
+                    name=t_name or "unknown",
+                    status="error",
+                )
+            )
+            continue
+
+        step_id = f"tr-tool-{step_counter()}"
+        trace_kind, running_title, done_title, arg_hint = _tool_trace_meta(t_name, coerced_args)
+        await trace(
+            {
+                "id": step_id,
+                "kind": trace_kind,
+                "status": "running",
+                "title": running_title,
+                "description": arg_hint or None,
+            }
+        )
+
+        t0 = time.monotonic()
+        tool_error: str | None = None
+        output_text: str = ""
+        parsed_result: Any = None
+        try:
+            raw_out = await tool_obj.ainvoke(coerced_args)
+            output_text = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, default=str)
+            try:
+                parsed_result = json.loads(output_text)
+            except (ValueError, TypeError):
+                parsed_result = output_text
+        except AppShutdownError:
+            raise
+        except (ValidationError, ValueError, TypeError) as exc:
+            tool_error = scrub_secrets(str(exc))
+            output_text = f"TOOL_ERROR: {tool_error}"
+        except Exception as exc:  # noqa: BLE001
+            tool_error = scrub_secrets(str(exc))
+            output_text = f"TOOL_ERROR: {tool_error}"
+            logger.warning("Tool %s failed: %s", t_name, tool_error)
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        res_desc, res_preview = _summarize_tool_result(t_name, coerced_args, parsed_result, elapsed_ms)
+        done_step: dict[str, Any] = {
+            "id": step_id,
+            "kind": trace_kind,
+            "title": f"{done_title} failed" if tool_error else done_title,
+            "description": tool_error[:180] if tool_error else res_desc,
+        }
+        if tool_error:
+            done_step["status"] = "error"
+            done_step["output"] = tool_error
+        elif res_preview:
+            done_step["output"] = res_preview
+        await trace(done_step)
+
+        tool_messages.append(
+            ToolMessage(
+                content=output_text,
+                tool_call_id=call_id,
+                name=t_name,
+                status="error" if tool_error else "success",
+            )
+        )
+
+    return tool_messages, terminal_args

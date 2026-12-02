@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -26,7 +25,6 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
-from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import (
     ainvoke_metered,
     extract_message_usage_tokens,
@@ -39,11 +37,10 @@ from src.kc.modules.chat.citations import (
 )
 from src.kc.modules.chat.tools import (
     TurnToolContext,
-    _summarize_tool_result,
-    _tool_trace_meta,
     build_turn_tools,
+    execute_tool_calls,
+    extract_all_tool_calls,
 )
-from src.kc.modules.usage.budget import AppShutdownError
 
 logger = logging.getLogger(__name__)
 
@@ -164,48 +161,6 @@ def _get_runtime(config: RunnableConfig) -> _SimpleAgentRuntime:
     return rt
 
 
-def _extract_all_tool_calls(msg: AIMessage) -> list[dict[str, Any]]:
-    """Collect both parsed `tool_calls` and recoverable `invalid_tool_calls` (e.g. JSON string args)."""
-    calls: list[dict[str, Any]] = []
-    for idx, tc in enumerate(getattr(msg, "tool_calls", None) or []):
-        calls.append(
-            {
-                "id": str(tc.get("id") or f"call-{idx}"),
-                "name": str(tc.get("name") or ""),
-                "args": tc.get("args"),
-            }
-        )
-    for idx, itc in enumerate(getattr(msg, "invalid_tool_calls", None) or []):
-        calls.append(
-            {
-                "id": str(itc.get("id") or f"invalid-call-{idx}"),
-                "name": str(itc.get("name") or ""),
-                "args": itc.get("args"),
-                "parse_error": itc.get("error"),
-            }
-        )
-    return calls
-
-
-def _coerce_tool_args(raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
-    if raw_args is None:
-        return {}, None
-    if isinstance(raw_args, dict):
-        return raw_args, None
-    if isinstance(raw_args, str):
-        text_in = raw_args.strip()
-        if not text_in:
-            return {}, None
-        try:
-            parsed = json.loads(text_in)
-        except json.JSONDecodeError as exc:
-            return None, f"invalid JSON tool arguments: {exc}"
-        if not isinstance(parsed, dict):
-            return None, "tool arguments JSON must be an object"
-        return parsed, None
-    return None, f"unsupported tool arguments type: {type(raw_args).__name__}"
-
-
 async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[str, Any]:
     rt = _get_runtime(config)
     rt.plan_round += 1
@@ -251,7 +206,7 @@ async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
     rt.input_tokens += in_tok
     rt.output_tokens += out_tok
 
-    all_calls = _extract_all_tool_calls(ai_msg)
+    all_calls = extract_all_tool_calls(ai_msg)
     non_submit_names = [c["name"] for c in all_calls if c["name"] != SUBMIT_ANSWER_TOOL]
     done_title = (
         f"Selected tools: {', '.join(non_submit_names[:4])}"
@@ -276,128 +231,50 @@ async def _tools_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
     rt = _get_runtime(config)
     last_msg = state["messages"][-1]
     assert isinstance(last_msg, AIMessage)
-    all_calls = _extract_all_tool_calls(last_msg)
+    all_calls = extract_all_tool_calls(last_msg)
 
-    tool_messages: list[ToolMessage] = []
+    def next_step() -> int:
+        rt.tool_step_counter += 1
+        return rt.tool_step_counter
+
+    tool_messages, terminal_args = await execute_tool_calls(
+        all_calls,
+        tools_by_name=rt.tools_by_name,
+        emit_trace=rt.emit_trace,
+        step_counter=next_step,
+        terminal_tools={SUBMIT_ANSWER_TOOL},
+    )
+    # Any non-submit call or any error (coercion, unknown tool, failed tool) needs another agent step.
+    had_non_submit_or_error = any(c["name"] != SUBMIT_ANSWER_TOOL for c in all_calls) or any(
+        m.status == "error" for m in tool_messages
+    )
+
     submitted: GroundedAgentAnswer | None = None
-    had_non_submit_or_error = False
-
-    for call in all_calls:
-        call_id = call["id"]
-        t_name = call["name"]
-        coerced_args, coerce_err = _coerce_tool_args(call.get("args"))
-
-        if coerce_err is not None or coerced_args is None:
+    submit_args = terminal_args.get(SUBMIT_ANSWER_TOOL)
+    if submit_args is not None:
+        call_id = next(c["id"] for c in all_calls if c["name"] == SUBMIT_ANSWER_TOOL)
+        try:
+            validated = _SubmitAnswerArgs.model_validate(submit_args)
+            submitted = GroundedAgentAnswer(
+                answer=validated.answer,
+                cited_chunk_ids=list(validated.cited_chunk_ids),
+                cited_node_uuids=list(validated.cited_node_uuids),
+                cited_urls=list(validated.cited_urls),
+                uses_project_facts=bool(validated.uses_project_facts),
+            )
+            tool_messages.append(
+                ToolMessage(content="ANSWER_RECORDED", tool_call_id=call_id, name=SUBMIT_ANSWER_TOOL)
+            )
+        except ValidationError as exc:
             had_non_submit_or_error = True
             tool_messages.append(
                 ToolMessage(
-                    content=f"TOOL_ERROR: {coerce_err}",
+                    content=f"TOOL_ERROR: invalid submit_answer arguments: {exc}",
                     tool_call_id=call_id,
-                    name=t_name or "unknown",
+                    name=SUBMIT_ANSWER_TOOL,
                     status="error",
                 )
             )
-            continue
-
-        if t_name == SUBMIT_ANSWER_TOOL:
-            try:
-                validated = _SubmitAnswerArgs.model_validate(coerced_args)
-                submitted = GroundedAgentAnswer(
-                    answer=validated.answer,
-                    cited_chunk_ids=list(validated.cited_chunk_ids),
-                    cited_node_uuids=list(validated.cited_node_uuids),
-                    cited_urls=list(validated.cited_urls),
-                    uses_project_facts=bool(validated.uses_project_facts),
-                )
-                tool_messages.append(
-                    ToolMessage(
-                        content="ANSWER_RECORDED",
-                        tool_call_id=call_id,
-                        name=SUBMIT_ANSWER_TOOL,
-                    )
-                )
-            except ValidationError as exc:
-                had_non_submit_or_error = True
-                tool_messages.append(
-                    ToolMessage(
-                        content=f"TOOL_ERROR: invalid submit_answer arguments: {exc}",
-                        tool_call_id=call_id,
-                        name=SUBMIT_ANSWER_TOOL,
-                        status="error",
-                    )
-                )
-            continue
-
-        had_non_submit_or_error = True
-        tool_obj = rt.tools_by_name.get(t_name)
-        if tool_obj is None:
-            tool_messages.append(
-                ToolMessage(
-                    content=f"TOOL_ERROR: unknown tool {t_name!r}",
-                    tool_call_id=call_id,
-                    name=t_name or "unknown",
-                    status="error",
-                )
-            )
-            continue
-
-        rt.tool_step_counter += 1
-        step_id = f"tr-tool-{rt.tool_step_counter}"
-        trace_kind, running_title, done_title, arg_hint = _tool_trace_meta(t_name, coerced_args)
-        await rt.emit_trace(
-            {
-                "id": step_id,
-                "kind": trace_kind,
-                "status": "running",
-                "title": running_title,
-                "description": arg_hint or None,
-            }
-        )
-
-        t0 = time.monotonic()
-        tool_error: str | None = None
-        output_text: str = ""
-        parsed_result: Any = None
-        try:
-            raw_out = await tool_obj.ainvoke(coerced_args)
-            output_text = raw_out if isinstance(raw_out, str) else json.dumps(raw_out, default=str)
-            try:
-                parsed_result = json.loads(output_text)
-            except (ValueError, TypeError):
-                parsed_result = output_text
-        except AppShutdownError:
-            raise
-        except (ValidationError, ValueError, TypeError) as exc:
-            tool_error = scrub_secrets(str(exc))
-            output_text = f"TOOL_ERROR: {tool_error}"
-        except Exception as exc:  # noqa: BLE001
-            tool_error = scrub_secrets(str(exc))
-            output_text = f"TOOL_ERROR: {tool_error}"
-            logger.warning("Simple agent tool %s failed: %s", t_name, tool_error)
-
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        res_desc, res_preview = _summarize_tool_result(t_name, coerced_args, parsed_result, elapsed_ms)
-        done_step: dict[str, Any] = {
-            "id": step_id,
-            "kind": trace_kind,
-            "title": f"{done_title} failed" if tool_error else done_title,
-            "description": tool_error[:180] if tool_error else res_desc,
-        }
-        if tool_error:
-            done_step["status"] = "error"
-            done_step["output"] = tool_error
-        elif res_preview:
-            done_step["output"] = res_preview
-        await rt.emit_trace(done_step)
-
-        tool_messages.append(
-            ToolMessage(
-                content=output_text,
-                tool_call_id=call_id,
-                name=t_name,
-                status="error" if tool_error else "success",
-            )
-        )
 
     # Only forward submitted_answer to gate if no other tool calls or validation errors need another agent step.
     effective_submitted = submitted if (submitted is not None and not had_non_submit_or_error) else None
@@ -455,7 +332,7 @@ async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[s
 
 def _route_after_agent(state: _SimpleAgentState) -> str:
     last_msg = state["messages"][-1]
-    if isinstance(last_msg, AIMessage) and _extract_all_tool_calls(last_msg):
+    if isinstance(last_msg, AIMessage) and extract_all_tool_calls(last_msg):
         return "tools"
     return "gate"
 
