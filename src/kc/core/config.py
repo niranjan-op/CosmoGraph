@@ -99,6 +99,7 @@ class Settings(DbSettings):
     # LLM & Local Embeddings
     gemini_api_key: str | None = None
     google_api_key: str | None = None
+    vertex_api_key: str | None = None
     google_genai_use_vertexai: bool = False
     google_cloud_project: str | None = None
     google_cloud_location: str | None = None

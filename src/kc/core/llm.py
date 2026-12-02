@@ -132,11 +132,18 @@ async def call_with_retries(
 @cache
 def client() -> genai.Client:
     if settings.google_genai_use_vertexai:
+        vertex_key = (
+            settings.vertex_api_key or settings.google_api_key or settings.gemini_api_key or ""
+        ).strip()
+        if vertex_key:
+            register_secret_for_redaction(vertex_key)
+            return genai.Client(vertexai=True, api_key=vertex_key)
         return genai.Client(
             vertexai=True,
             project=settings.google_cloud_project,
             location=settings.google_cloud_location,
         )
     if api_key := (settings.gemini_api_key or settings.google_api_key):
+        register_secret_for_redaction(api_key)
         return genai.Client(api_key=api_key)
     return genai.Client()

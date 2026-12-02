@@ -240,3 +240,43 @@ def test_reasoning_off_sets_openrouter_extra_body():
     assert m.extra_body == {"reasoning": {"enabled": False}}
     m_default = build_chat_model(ModelSpec("openrouter", "nvidia/x:free"), api_key="sk-or-test")
     assert not m_default.extra_body
+
+
+def test_vertex_express_api_key_used_and_redacted(monkeypatch):
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    from src.kc.core import llm as llm_mod
+    from src.kc.core.models import ModelSpec, build_chat_model
+
+    clear_redacted_secrets_for_tests()
+    llm_mod.client.cache_clear()
+    try:
+        monkeypatch.setattr(settings, "google_genai_use_vertexai", True)
+        monkeypatch.setattr(settings, "vertex_api_key", "AQ.test-vertex-express-key")
+        monkeypatch.setattr(settings, "google_cloud_project", "ignored-when-api-key")
+        monkeypatch.setattr(settings, "google_cloud_location", "us-central1")
+
+        m = build_chat_model(ModelSpec("vertex", "gemini-3.1-flash-lite"))
+        assert isinstance(m, ChatGoogleGenerativeAI)
+        assert m.vertexai is True
+        assert m.project is None
+        assert m.location is None
+        assert scrub_secrets("err AQ.test-vertex-express-key") == "err [REDACTED_KEY]"
+
+        c = llm_mod.client()
+        assert c._api_client.vertexai is True
+        assert c._api_client.api_key == "AQ.test-vertex-express-key"
+
+        byok_m, byok_id = chat_model_for_request(
+            mode="byok",
+            model="gemini-3.8-flash",
+            byok_api_key="AQ.byok-vertex-key-999",
+            base_url=None,
+        )
+        assert isinstance(byok_m, ChatGoogleGenerativeAI)
+        assert byok_m.vertexai is True
+        assert byok_id == "gemini-3.8-flash"
+        assert scrub_secrets("err AQ.byok-vertex-key-999") == "err [REDACTED_KEY]"
+    finally:
+        llm_mod.client.cache_clear()
+        clear_redacted_secrets_for_tests()

@@ -112,12 +112,21 @@ def build_chat_model(
         return ChatOpenAI(**kwargs)
 
     if spec.provider == "vertex":
+        clean_vertex_key = (
+            api_key
+            if api_key is not None
+            else (settings.vertex_api_key or settings.google_api_key or settings.gemini_api_key or "")
+        ).strip()
         v_kwargs: dict[str, Any] = {
             "model": spec.model,
             "vertexai": True,
-            "project": settings.google_cloud_project,
-            "location": settings.google_cloud_location,
         }
+        if clean_vertex_key:
+            register_secret_for_redaction(clean_vertex_key)
+            v_kwargs["api_key"] = SecretStr(clean_vertex_key)
+        else:
+            v_kwargs["project"] = settings.google_cloud_project
+            v_kwargs["location"] = settings.google_cloud_location
         if max_output_tokens is not None:
             v_kwargs["max_output_tokens"] = int(max_output_tokens)
         return ChatGoogleGenerativeAI(**v_kwargs)
@@ -181,7 +190,8 @@ def chat_model_for_request(
                 model_id,
             )
         model_id = requested or settings.model_sets["gemini"][tier]
-        spec = ModelSpec("gemini_api", model_id)
+        provider: ProviderName = "vertex" if clean_key.startswith("AQ.") else "gemini_api"
+        spec = ModelSpec(provider, model_id)
         return (
             build_chat_model(
                 spec,
