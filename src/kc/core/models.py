@@ -6,6 +6,7 @@ from typing import Any, Literal, cast
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.runnables import Runnable
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
@@ -238,7 +239,7 @@ def message_text(msg: Any) -> str:
 
 
 async def ainvoke_metered(
-    model: BaseChatModel,
+    model: BaseChatModel | Runnable[Any, Any],
     messages: list[BaseMessage],
     *,
     session: AsyncSession | None = None,

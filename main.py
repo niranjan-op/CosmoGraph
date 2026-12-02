@@ -4,6 +4,7 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Annotated, Any, Literal, NoReturn
 
 import firebase_admin
@@ -1189,7 +1190,8 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
         job_id=str(job_uuid),
         project_uuid=str(row["project_uuid"]),
     )
-    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    raw_payload = row.get("payload")
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
     if row["type"] == "research" and payload.get("run_uuid"):
         run_id = str(payload["run_uuid"])
         try:
@@ -2221,7 +2223,7 @@ async def stream_research_run_events(
                 eid = int(ev["event_id"])
                 cursor = max(cursor, eid)
                 created = ev.get("created_at")
-                created_iso = created.isoformat() if hasattr(created, "isoformat") else created
+                created_iso = created.isoformat() if isinstance(created, datetime) else (str(created) if created is not None else None)
                 kind = str(ev["kind"])
                 data = json.dumps(
                     {

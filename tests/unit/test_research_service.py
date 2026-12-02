@@ -699,3 +699,58 @@ async def test_advance_run_meters_global_for_managed_only_and_preloads_manifest(
     assert captured_contexts[0].workspace_manifest == "Project: CosmoGraph\nAccessible files: 1"
     assert captured_contexts[1].meter_global is False
     assert captured_contexts[1].workspace_manifest == "Project: CosmoGraph\nAccessible files: 1"
+
+
+@pytest.mark.asyncio
+async def test_advance_run_reaped_job_after_mid_wave_crash_resumes_with_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When jobs.reap() retries an approve job after a mid-wave crash, pass None instead of stale Command(resume=...)."""
+    from types import SimpleNamespace
+
+    db = _FakeResearchDB()
+    _patch_common(monkeypatch, db)
+    received_inputs: list[Any] = []
+
+    class _FakeCheckpointer:
+        async def aget_tuple(self, cfg: Any) -> Any:
+            return object()
+
+    class _RecordingGraph:
+        async def aget_state(self, cfg: Any) -> Any:
+            return SimpleNamespace(next=("subagent",), interrupts=())
+
+        async def ainvoke(self, inp: Any, *, config: Any, context: Any) -> dict[str, Any]:
+            received_inputs.append(inp)
+            return {"report": {"title": "Recovered"}, "stop_reason": "satisfied"}
+
+    async def fake_cp() -> _FakeCheckpointer:
+        return _FakeCheckpointer()
+
+    async def fake_tier_map(session: Any, *, user_uuid: str, set_name: str) -> dict[str, str]:
+        return {"light": "L", "medium": "M", "reasoning": "R"}
+
+    monkeypatch.setattr(research_svc, "get_checkpointer", fake_cp)
+    monkeypatch.setattr(research_svc, "build_research_graph", lambda cp: _RecordingGraph())
+    monkeypatch.setattr(research_svc, "load_user_tier_map", fake_tier_map)
+
+    run = await create_run(
+        db,  # type: ignore[arg-type]
+        project_uuid="p1",
+        user_uuid="u1",
+        convo_uuid="c1",
+        question="Mid-wave crash recovery",
+        model_set="nvidia",
+        mode="managed",
+        web_enabled=False,
+        excluded_docs=[],
+        dispatch=False,
+    )
+    rid = run["run_uuid"]
+    db.runs[rid]["approved_at"] = datetime.now(UTC)
+    db.runs[rid]["status"] = "running"
+
+    await advance_run(rid, resume={"action": "approve"}, keys={})
+
+    assert received_inputs == [None]
+    assert db.runs[rid]["status"] == "completed"

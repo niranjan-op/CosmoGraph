@@ -1,6 +1,12 @@
 from src.kc.core.config import settings
 from src.kc.modules.research.schema import (
-    CriterionResult, EvidenceRef, Finding, FindingsV1, Requirement, ResearchTask, TaskBudget,
+    CriterionResult,
+    EvidenceRef,
+    Finding,
+    FindingsV1,
+    Requirement,
+    ResearchTask,
+    TaskBudget,
 )
 from src.kc.modules.research.stopping import assess
 
@@ -19,7 +25,7 @@ def task(status="complete"):
 
 
 def run(findings, **kw):
-    args = dict(wave=1, new_verified_this_wave=5, llm_calls_used=0)
+    args = {"wave": 1, "new_verified_this_wave": 5, "llm_calls_used": 0}
     args.update(kw)
     return assess(REQS, [task()], findings, **args)
 

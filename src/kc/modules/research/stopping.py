@@ -3,7 +3,12 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from src.kc.core.config import settings
-from src.kc.modules.research.schema import Finding, FindingsV1, Requirement, ResearchTask
+from src.kc.modules.research.schema import (
+    Finding,
+    FindingsV1,
+    Requirement,
+    ResearchTask,
+)
 
 
 @dataclass

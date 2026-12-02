@@ -62,3 +62,5 @@ asyncio_mode = "auto"
 [tool.pyright]
 include = ["src", "main.py", "tests"]
 pythonVersion = "3.13"
+venvPath = "."
+venv = ".venv"

@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -796,10 +797,18 @@ async def advance_run(
     try:
         checkpointer = await get_checkpointer()
         graph = build_research_graph(checkpointer)
-        cfg = {"configurable": {"thread_id": str(run_uuid)}}
+        cfg: RunnableConfig = {"configurable": {"thread_id": str(run_uuid)}}
 
         if resume is not None:
-            graph_input: Any = Command(resume=resume)
+            # If a worker crashed mid-superstep AFTER consuming this interrupt, a reaped job
+            # carries the original `resume` payload. Resume with `None` so LangGraph replays
+            # only unfinished superstep tasks from checkpoint_writes instead of re-sending a
+            # stale `Command(resume=...)`.
+            state_snap = await graph.aget_state(cfg)
+            if state_snap.next and not state_snap.interrupts:
+                graph_input: Any = None
+            else:
+                graph_input = Command(resume=resume)
         else:
             existing_cp = await checkpointer.aget_tuple(cfg)
             graph_input = None if existing_cp is not None else {"question": str(run["question"])}
@@ -838,7 +847,8 @@ async def advance_run(
         await events.emit(str(run_uuid), "run_failed", {"error": err_msg[:300]})
         return
 
-    interrupts = result.get("__interrupt__") or []
+    res_map = result if isinstance(result, dict) else {}
+    interrupts = res_map.get("__interrupt__") or []
     async with SessionLocal() as session:
         if interrupts:
             intr_val = interrupts[0].value
@@ -855,8 +865,8 @@ async def advance_run(
                 {"r": str(run_uuid), "pi": json.dumps(intr_val, default=str)},
             )
         else:
-            report = result.get("report")
-            stop_reason = str(result.get("stop_reason") or "satisfied")
+            report = res_map.get("report")
+            stop_reason = str(res_map.get("stop_reason") or "satisfied")
             await session.execute(
                 text(
                     """
@@ -881,7 +891,8 @@ async def advance_run(
 
 async def run_research_job(job: dict[str, Any]) -> None:
     """Worker handler for `jobs` rows of type `'research'` (managed runs only; keys={})."""
-    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    raw_payload = job.get("payload")
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
     run_uuid = str(payload.get("run_uuid") or "").strip()
     if not run_uuid:
         raise ValueError("Research job missing run_uuid in payload")

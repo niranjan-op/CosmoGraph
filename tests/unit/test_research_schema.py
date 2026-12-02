@@ -7,15 +7,21 @@ from pydantic import ValidationError
 from src.kc.core.llm import register_secret_for_redaction
 from src.kc.modules.research import events
 from src.kc.modules.research.schema import (
-    CriterionResult, EvidenceRef, Finding, FindingsV1, Requirement, ResearchTask, TaskBudget,
+    CriterionResult,
+    EvidenceRef,
+    Finding,
+    FindingsV1,
+    Requirement,
+    ResearchTask,
+    TaskBudget,
 )
 
 
 def _task(**kw):
-    base = dict(
-        task_id="T1", objective="o", owns=["R1"], specialty="s", tools=["search"],
-        budget=TaskBudget(max_tool_calls=4, max_output_tokens=1000), acceptance_criteria=["c"],
-    )
+    base = {
+        "task_id": "T1", "objective": "o", "owns": ["R1"], "specialty": "s", "tools": ["search"],
+        "budget": TaskBudget(max_tool_calls=4, max_output_tokens=1000), "acceptance_criteria": ["c"],
+    }
     return ResearchTask(**{**base, **kw})
 
 

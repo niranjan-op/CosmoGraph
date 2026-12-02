@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
-from src.kc.modules.research.evidence import ledger_from_tool_context, merge_ledger, verify_findings
+from src.kc.modules.research.evidence import (
+    ledger_from_tool_context,
+    merge_ledger,
+    verify_findings,
+)
 from src.kc.modules.research.schema import EvidenceItem, EvidenceRef, Finding
 
 TEXT = "The quick brown fox, jumps over the lazy dog."

@@ -385,7 +385,7 @@ async def _analyse_node(
             AnalyseOutput,
             [
                 SystemMessage(content=ANALYSE_SYSTEM_PROMPT),
-                HumanMessage(content=build_analyse_prompt(state["question"], manifest)),
+                HumanMessage(content=build_analyse_prompt(str(state.get("question") or ""), manifest)),
             ],
             session=ctx.session,
             meter_standalone=ctx.meter_global,
@@ -437,7 +437,7 @@ async def _extract_requirements_node(
                 SystemMessage(content=REQUIREMENTS_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_requirements_prompt(
-                        state["question"],
+                        str(state.get("question") or ""),
                         list(state.get("clarifications") or []),
                         manifest,
                     )
@@ -478,7 +478,7 @@ async def _plan_node(
                 SystemMessage(content=PLAN_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_plan_prompt(
-                        question=state["question"],
+                        question=str(state.get("question") or ""),
                         requirements=requirements,
                         manifest=manifest,
                         allowed_tools=allowed_tools,
@@ -537,7 +537,7 @@ async def _validate_node(
                     SystemMessage(content=PLAN_QA_SYSTEM_PROMPT),
                     HumanMessage(
                         content=build_plan_qa_prompt(
-                            question=state["question"],
+                            question=str(state.get("question") or ""),
                             requirements=requirements,
                             tasks=tasks,
                         )
@@ -862,7 +862,7 @@ async def _assess_node(
                 SystemMessage(content=FOLLOWUP_PLAN_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_followup_plan_prompt(
-                        question=state["question"],
+                        question=str(state.get("question") or ""),
                         unmet_requirements=unmet_reqs,
                         open_conflicts=unreconciled_conflicts,
                         existing_task_ids=sorted(tasks_map),
@@ -994,7 +994,7 @@ async def _write_report_node(
                 SystemMessage(content=REPORT_WRITER_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_report_writer_prompt(
-                        question=state["question"],
+                        question=str(state.get("question") or ""),
                         requirements=requirements,
                         verified_findings=verified_findings,
                         unmet_requirements=unmet_reqs,
@@ -1035,7 +1035,7 @@ async def _verify_report_node(
     runtime: Runtime[ResearchContext],
 ) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
-    draft = ReportDraftOutput.model_validate(state["draft_report"])
+    draft = ReportDraftOutput.model_validate(state.get("draft_report") or {})
     ledger: dict[str, EvidenceItem] = dict(state.get("ledger") or {})
     verified_findings = [f for f in (state.get("findings") or []) if f.verified]
     allowed_verified_ids = {
@@ -1193,7 +1193,7 @@ async def _finish_node(state: ResearchState, runtime: Runtime[ResearchContext]) 
     return {"report": report, "stop_reason": stop_reason}
 
 
-def build_research_graph(checkpointer: Any) -> CompiledStateGraph:
+def build_research_graph(checkpointer: Any) -> CompiledStateGraph[ResearchState, ResearchContext, Any, Any]:
     """Compile the full deep-research StateGraph with `ResearchContext` as runtime context."""
     builder: StateGraph[Any, Any, Any, Any] = StateGraph(ResearchState, context_schema=ResearchContext)
     builder.add_node("analyse", _analyse_node)
@@ -1203,7 +1203,7 @@ def build_research_graph(checkpointer: Any) -> CompiledStateGraph:
     builder.add_node("validate", _validate_node)
     builder.add_node("approve", _approve_node)
     builder.add_node("dispatch", _dispatch_node)
-    builder.add_node("subagent", _subagent_node)
+    builder.add_node("subagent", cast(Any, _subagent_node))
     builder.add_node("assess", _assess_node)
     builder.add_node("cap_hit", _cap_hit_node)
     builder.add_node("write_report", _write_report_node)
