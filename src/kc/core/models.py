@@ -68,6 +68,13 @@ def catalog() -> dict[str, ModelSpec]:
     return out
 
 
+def allowed_models_for_set(set_name: SetName) -> set[str]:
+    """Model ids a user may map onto tiers of `set_name`: the set's configured ids plus `model_catalog_extra`."""
+    configured = settings.model_sets.get(set_name, {})
+    ids = {m.strip() for m in configured.values() if m and m.strip()}
+    return ids | set(settings.model_catalog_extra.get(set_name, []))
+
+
 def build_chat_model(
     spec: ModelSpec,
     *,
@@ -75,6 +82,7 @@ def build_chat_model(
     base_url: str | None = None,
     max_output_tokens: int | None = None,
     reasoning: bool = True,
+    fallback_models: list[str] | None = None,
 ) -> BaseChatModel:
     """Instantiate a LangChain `BaseChatModel` for `spec`.
 
@@ -93,8 +101,13 @@ def build_chat_model(
         }
         if max_output_tokens is not None:
             kwargs["max_tokens"] = int(max_output_tokens)
+        extra_body: dict[str, Any] = {}
         if not reasoning:
-            kwargs["extra_body"] = {"reasoning": {"enabled": False}}
+            extra_body["reasoning"] = {"enabled": False}
+        if fallback_models:
+            extra_body["models"] = list(fallback_models)  # OpenRouter provider-side fallback on 429
+        if extra_body:
+            kwargs["extra_body"] = extra_body
         return ChatOpenAI(**kwargs)
 
     if spec.provider == "vertex":

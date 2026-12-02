@@ -92,6 +92,9 @@ class Settings(DbSettings):
         }
     )
 
+    # Extra model ids users may remap onto tiers, per set name (beyond `model_sets`)
+    model_catalog_extra: dict[str, list[str]] = Field(default_factory=dict)
+
     # LLM & Local Embeddings
     gemini_api_key: str | None = None
     google_api_key: str | None = None

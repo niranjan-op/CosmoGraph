@@ -28,6 +28,7 @@ from src.kc.core.auth import get_current_user
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal, engine, get_session
 from src.kc.core.llm import scrub_secrets
+from src.kc.core.models import allowed_models_for_set
 from src.kc.core.openrouter import OpenRouterError
 from src.kc.core.rate_limit import query_rate_limiter
 from src.kc.core.storage import upload_file
@@ -95,6 +96,7 @@ from src.kc.modules.ingestion.parsers.parse import (
     request_job_cancel,
 )
 from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
+from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.service import (
     ActiveResearchRunLimitError,
     ResearchLeaseConflictError,
@@ -449,6 +451,55 @@ async def delete_my_profile(user: CurrentUser, session: DBSession):
     await session.execute(
         text("DELETE FROM user_profiles WHERE user_uuid = :u"),
         {"u": str(user["user_uuid"])},
+    )
+    await session.commit()
+    return {"deleted": True}
+
+
+MODEL_SET_NAMES = ("nvidia", "gemini")
+MODEL_TIER_NAMES = ("light", "medium", "reasoning")
+
+
+@app.get("/me/model-sets")
+async def get_my_model_sets(user: CurrentUser, session: DBSession):
+    return {
+        name: await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=name)
+        for name in MODEL_SET_NAMES
+    }
+
+
+@app.put("/me/model-sets/{set_name}")
+async def put_my_model_set(set_name: str, body: dict[str, str], user: CurrentUser, session: DBSession):
+    if set_name not in MODEL_SET_NAMES:
+        raise HTTPException(422, f"Unknown model set {set_name!r}")
+    allowed = allowed_models_for_set(set_name)  # type: ignore[arg-type]
+    for tier, model in body.items():
+        if tier not in MODEL_TIER_NAMES:
+            raise HTTPException(422, f"Unknown tier {tier!r}")
+        if model not in allowed:
+            raise HTTPException(422, f"Model {model!r} is not allowed for set {set_name!r}")
+    for tier, model in body.items():
+        await session.execute(
+            text(
+                """
+                INSERT INTO user_model_prefs (user_uuid, set_name, tier, model)
+                VALUES (:u, :s, :t, :m)
+                ON CONFLICT (user_uuid, set_name, tier) DO UPDATE SET model = EXCLUDED.model
+                """
+            ),
+            {"u": str(user["user_uuid"]), "s": set_name, "t": tier, "m": model},
+        )
+    await session.commit()
+    return await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=set_name)  # type: ignore[arg-type]
+
+
+@app.delete("/me/model-sets/{set_name}")
+async def delete_my_model_set(set_name: str, user: CurrentUser, session: DBSession):
+    if set_name not in MODEL_SET_NAMES:
+        raise HTTPException(422, f"Unknown model set {set_name!r}")
+    await session.execute(
+        text("DELETE FROM user_model_prefs WHERE user_uuid = :u AND set_name = :s"),
+        {"u": str(user["user_uuid"]), "s": set_name},
     )
     await session.commit()
     return {"deleted": True}
