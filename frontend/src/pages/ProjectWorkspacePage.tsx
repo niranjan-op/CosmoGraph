@@ -584,46 +584,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
     [store.conversations, project, projectId],
   )
 
-  const [activeConvoUuid, setActiveConvoUuid] = useState<string>(() => {
-    if (projectId && typeof window !== 'undefined') {
-      try {
-        const saved = window.sessionStorage.getItem(`kc_active_convo:${projectId}`)
-        if (saved && saved !== 'draft') {
-          return saved
-        }
-      } catch {
-        // ignore storage errors
-      }
-    }
-    const first = store.conversations.find((c) => c.project_uuid === projectId)
-    return first?.convo_uuid || 'draft'
-  })
-
-  const [isDraftConvo, setIsDraftConvo] = useState<boolean>(() => {
-    if (projectId && typeof window !== 'undefined') {
-      try {
-        const saved = window.sessionStorage.getItem(`kc_active_convo:${projectId}`)
-        if (saved && saved !== 'draft') {
-          return false
-        }
-      } catch {
-        // ignore storage errors
-      }
-    }
-    const first = store.conversations.find((c) => c.project_uuid === projectId)
-    return !first
-  })
-
-  useEffect(() => {
-    if (!projectId || typeof window === 'undefined') return
-    try {
-      if (!isDraftConvo && activeConvoUuid && activeConvoUuid !== 'draft') {
-        window.sessionStorage.setItem(`kc_active_convo:${projectId}`, activeConvoUuid)
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, [projectId, activeConvoUuid, isDraftConvo])
+  const [activeConvoUuid, setActiveConvoUuid] = useState<string>('draft')
+  const [isDraftConvo, setIsDraftConvo] = useState<boolean>(true)
 
   const [draftExcludedDocUuids, setDraftExcludedDocUuids] = useState<string[]>([])
   const [newConvoVisibility] = useState<ConversationVisibility>('shared')
@@ -693,22 +655,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
     draftExcludedDocUuids,
   ])
 
-  // Sync active conversation only when switching projects
+  // Reset to a fresh new chat whenever switching projects
   const prevProjectIdRef = useRef(projectId)
   useEffect(() => {
     if (prevProjectIdRef.current !== projectId) {
       prevProjectIdRef.current = projectId
-      const first = store.conversations.find((c) => c.project_uuid === projectId)
-      if (first) {
-        setActiveConvoUuid(first.convo_uuid)
-        setIsDraftConvo(false)
-      } else {
-        setActiveConvoUuid('draft')
-        setIsDraftConvo(true)
-      }
+      setActiveConvoUuid('draft')
+      setIsDraftConvo(true)
       setDraftExcludedDocUuids([])
     }
-  }, [projectId, store.conversations])
+  }, [projectId])
 
   // Documents in this project whose preprocessing & chunking completed end to end
   const projectDocuments = useMemo(
@@ -1196,15 +1152,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
         }
 
         setActiveConvoUuid((curr) => {
-          if (
-            curr !== 'draft' &&
-            mappedConvos.some((c) => c.convo_uuid === curr)
-          ) {
-            return curr
+          if (curr === 'draft') {
+            return 'draft'
           }
-          if (mappedConvos.length > 0) {
-            setIsDraftConvo(false)
-            return mappedConvos[0].convo_uuid
+          if (mappedConvos.some((c) => c.convo_uuid === curr)) {
+            return curr
           }
           setIsDraftConvo(true)
           return 'draft'
@@ -1565,13 +1517,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
     setDraftExcludedDocUuids([])
     setPromptInput('')
     setStagedAttachments([])
-    if (projectId && typeof window !== 'undefined') {
-      try {
-        window.sessionStorage.removeItem(`kc_active_convo:${projectId}`)
-      } catch {
-        // ignore storage errors
-      }
-    }
   }
 
   const handleCompactConversation = async (): Promise<void> => {
@@ -2651,14 +2596,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
         }
         activeConvoId = createdConvo.convo_uuid
         targetConvoTitle = draftConvoToSave.title
-        try {
-          window.sessionStorage.setItem(
-            `kc_active_convo:${project.project_uuid}`,
-            createdConvo.convo_uuid,
-          )
-        } catch {
-          // ignore storage errors
-        }
         setActiveConvoUuid(createdConvo.convo_uuid)
         setIsDraftConvo(false)
         setDraftExcludedDocUuids([])

@@ -91,7 +91,31 @@ def _iso_or_none(val: Any) -> str | None:
     return str(val)
 
 
+def _build_clarification_pairs(questions: Any, resume_payload: dict[str, Any]) -> list[dict[str, str]]:
+    """Pair user clarification answers with their corresponding questions for persistence/UI display."""
+    if resume_payload.get("action") == "skip":
+        return []
+    raw_answers = resume_payload.get("answers")
+    if not isinstance(raw_answers, list):
+        return []
+    q_list = [str(q).strip() for q in questions] if isinstance(questions, list) else []
+    pairs: list[dict[str, str]] = []
+    for idx, item in enumerate(raw_answers):
+        if isinstance(item, dict):
+            q = str(item.get("question") or (q_list[idx] if idx < len(q_list) else "")).strip()
+            a = str(item.get("answer") or "").strip()
+        else:
+            q = q_list[idx] if idx < len(q_list) else f"Question {idx + 1}"
+            a = str(item or "").strip()
+        if a:
+            pairs.append({"question": q, "answer": a})
+    return pairs
+
+
 def _serialize_run(row: Any) -> dict[str, Any]:
+    plan_meta = _parse_json(row.get("plan"))
+    raw_clarifications = plan_meta.get("clarifications") if isinstance(plan_meta, dict) else []
+    clarifications = raw_clarifications if isinstance(raw_clarifications, list) else []
     return {
         "run_uuid": str(row["run_uuid"]),
         "project_uuid": str(row["project_uuid"]),
@@ -104,6 +128,7 @@ def _serialize_run(row: Any) -> dict[str, Any]:
         "web_enabled": bool(row.get("web_enabled", False)),
         "source_scope": _parse_json(row.get("source_scope")) or [],
         "pending_interrupt": _parse_json(row.get("pending_interrupt")),
+        "clarifications": clarifications,
         "report": _parse_json(row.get("report")),
         "stop_reason": row.get("stop_reason"),
         "approved_at": _iso_or_none(row.get("approved_at")),
@@ -574,6 +599,27 @@ async def respond(
             )
         return _serialize_run(updated)
 
+    elif kind == "clarify":
+        clarifications = _build_clarification_pairs(pending.get("questions"), resume_payload)
+        plan_patch = json.dumps({"clarifications": clarifications})
+        updated = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE research_runs
+                    SET status = 'drafting',
+                        pending_interrupt = NULL,
+                        resume_after = NULL,
+                        plan = COALESCE(plan, '{}'::jsonb) || CAST(:plan_patch AS jsonb),
+                        updated_at = now()
+                    WHERE run_uuid = :r
+                    RETURNING *
+                    """
+                ),
+                {"r": str(run_uuid), "plan_patch": plan_patch},
+            )
+        ).mappings().one()
+
     else:
         next_status = "running" if (kind == "cap_hit_report_now" or row.get("approved_at") is not None) else "drafting"
         updated = (
@@ -735,7 +781,7 @@ async def advance_run(
                     SET status = 'paused',
                         pending_interrupt = CAST(:pi AS jsonb),
                         updated_at = now()
-                    WHERE run_uuid = :r
+                    WHERE run_uuid = :r AND status NOT IN ('completed', 'cancelled', 'failed')
                     """
                 ),
                 {"r": str(run_uuid), "pi": json.dumps({"type": "keys_required"})},
@@ -761,19 +807,24 @@ async def advance_run(
         )
 
         active_status = "running" if run.get("approved_at") is not None else "drafting"
-        await session.execute(
-            text(
-                """
-                UPDATE research_runs
-                SET status = :st,
-                    resume_after = NULL,
-                    updated_at = now()
-                WHERE run_uuid = :r
-                """
-            ),
-            {"r": str(run_uuid), "st": active_status},
-        )
+        claimed = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE research_runs
+                    SET status = :st,
+                        resume_after = NULL,
+                        updated_at = now()
+                    WHERE run_uuid = :r AND status NOT IN ('completed', 'cancelled', 'failed')
+                    RETURNING run_uuid
+                    """
+                ),
+                {"r": str(run_uuid), "st": active_status},
+            )
+        ).first()
         await session.commit()
+        if claimed is None:
+            return  # stopped between the read above and this update
 
     ctx = ResearchContext(
         run_uuid=str(run_uuid),
@@ -839,7 +890,7 @@ async def advance_run(
                             ELSE quota_refunded_at
                         END,
                         updated_at = now()
-                    WHERE run_uuid = :r
+                    WHERE run_uuid = :r AND status NOT IN ('completed', 'cancelled', 'failed')
                     """
                 ),
                 {"r": str(run_uuid), "sr": "error"},
@@ -860,7 +911,7 @@ async def advance_run(
                     SET status = 'awaiting_input',
                         pending_interrupt = CAST(:pi AS jsonb),
                         updated_at = now()
-                    WHERE run_uuid = :r
+                    WHERE run_uuid = :r AND status NOT IN ('completed', 'cancelled', 'failed')
                     """
                 ),
                 {"r": str(run_uuid), "pi": json.dumps(intr_val, default=str)},
@@ -878,7 +929,7 @@ async def advance_run(
                         stop_reason = :sr,
                         finished_at = now(),
                         updated_at = now()
-                    WHERE run_uuid = :r
+                    WHERE run_uuid = :r AND status NOT IN ('completed', 'cancelled', 'failed')
                     """
                 ),
                 {

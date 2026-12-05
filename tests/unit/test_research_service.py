@@ -174,6 +174,12 @@ class _FakeResearchDB:
         if "UPDATE research_runs SET" in sql:
             rid = str(p["r"])
             row = self.runs[rid]
+            if "status NOT IN ('completed', 'cancelled', 'failed')" in sql and row["status"] in (
+                "completed",
+                "cancelled",
+                "failed",
+            ):
+                return _FakeResult()
             now = datetime.now(UTC)
             if "approved_at = now()" in sql:
                 row["approved_at"] = now
@@ -212,6 +218,10 @@ class _FakeResearchDB:
                 row["report"] = json.loads(p["rep"]) if p["rep"] is not None else None
             if "stop_reason = :sr" in sql:
                 row["stop_reason"] = p["sr"]
+            if "plan = COALESCE(plan" in sql:
+                existing_plan = dict(row.get("plan") or {})
+                existing_plan.update(json.loads(p["plan_patch"]))
+                row["plan"] = existing_plan
             if "finished_at = now()" in sql:
                 row["finished_at"] = now
             row["updated_at"] = now
@@ -773,6 +783,55 @@ async def test_advance_run_reaped_job_after_mid_wave_crash_resumes_with_none(
     assert db.runs[rid]["status"] == "completed"
 
 
+async def test_advance_run_never_revives_a_run_stopped_mid_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop while the graph is running: the worker's final update must leave the run cancelled."""
+    db = _FakeResearchDB()
+    _patch_common(monkeypatch, db)
+    holder: dict[str, str] = {}
+
+    class _FakeCheckpointer:
+        async def aget_tuple(self, cfg: Any) -> Any:
+            return object()
+
+    class _StoppedMidRunGraph:
+        async def ainvoke(self, inp: Any, *, config: Any, context: Any) -> dict[str, Any]:
+            db.runs[holder["rid"]]["status"] = "cancelled"  # user's Stop lands mid-run
+            return {"report": {"title": "Late"}, "stop_reason": "satisfied"}
+
+    async def fake_cp() -> _FakeCheckpointer:
+        return _FakeCheckpointer()
+
+    async def fake_tier_map(session: Any, *, user_uuid: str, set_name: str) -> dict[str, str]:
+        return {"light": "L", "medium": "M", "reasoning": "R"}
+
+    monkeypatch.setattr(research_svc, "get_checkpointer", fake_cp)
+    monkeypatch.setattr(research_svc, "build_research_graph", lambda cp: _StoppedMidRunGraph())
+    monkeypatch.setattr(research_svc, "load_user_tier_map", fake_tier_map)
+
+    run = await create_run(
+        db,  # type: ignore[arg-type]
+        project_uuid="p1",
+        user_uuid="u1",
+        convo_uuid="c1",
+        question="Stopped mid-run",
+        model_set="nvidia",
+        mode="managed",
+        web_enabled=False,
+        excluded_docs=[],
+        dispatch=False,
+    )
+    holder["rid"] = run["run_uuid"]
+    db.runs[run["run_uuid"]]["approved_at"] = datetime.now(UTC)
+    db.runs[run["run_uuid"]]["status"] = "running"
+
+    await advance_run(run["run_uuid"], resume=None, keys={})
+
+    assert db.runs[run["run_uuid"]]["status"] == "cancelled"
+    assert db.runs[run["run_uuid"]]["report"] is None
+
+
 @pytest.mark.asyncio
 async def test_cap_hit_wait_emits_event_on_caller_session_without_nested_session(
     monkeypatch: pytest.MonkeyPatch,
@@ -826,5 +885,51 @@ async def test_cap_hit_wait_emits_event_on_caller_session_without_nested_session
             "run_uuid": rid,
             "kind": "run_paused_for_reset",
             "payload": {"resets_at": reset_at},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_respond_clarify_persists_and_returns_clarification_pairs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _FakeResearchDB()
+    _patch_common(monkeypatch, db)
+
+    run = await create_run(
+        db,  # type: ignore[arg-type]
+        project_uuid="p1",
+        user_uuid="u1",
+        convo_uuid="c1",
+        question="Generate SRS for ProofPath",
+        model_set="nvidia",
+        mode="managed",
+        web_enabled=False,
+        excluded_docs=[],
+        dispatch=False,
+    )
+    rid = run["run_uuid"]
+    db.runs[rid]["status"] = "awaiting_input"
+    db.runs[rid]["pending_interrupt"] = {
+        "type": "clarify",
+        "questions": [
+            "Which IEEE standard should the SRS follow?",
+            "Should deployment diagrams be included?",
+        ],
+    }
+
+    updated = await respond(
+        db,  # type: ignore[arg-type]
+        run_uuid=rid,
+        user_uuid="u1",
+        payload={"answers": ["IEEE 830 and 29148", ""]},
+        dispatch=False,
+    )
+    assert updated["status"] == "drafting"
+    assert updated["pending_interrupt"] is None
+    assert updated["clarifications"] == [
+        {
+            "question": "Which IEEE standard should the SRS follow?",
+            "answer": "IEEE 830 and 29148",
         }
     ]

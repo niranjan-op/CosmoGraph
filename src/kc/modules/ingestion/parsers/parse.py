@@ -1,5 +1,5 @@
 import json
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,6 +33,32 @@ async def claim(worker_id: str):
           """), {"w": worker_id, "lease": settings.worker_lease_seconds})).mappings().first()
         await session.commit()
         return row          # None when the queue is empty
+
+
+async def renew_lease(job_id, worker_id: str) -> Literal["ok", "cancelled", "lost"]:
+    """Heartbeat for a running job: extend its lease and report whether it should stop.
+
+    "lost" means the lease expired and reap()/another worker took the job, so this worker
+    must stop without touching the job row.
+    """
+    async with SessionLocal() as session:
+        cancel = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE jobs
+                    SET locked_until = now() + make_interval(secs => :lease)
+                    WHERE job_id = :j AND locked_by = :w AND status = 'running'
+                    RETURNING cancel_requested
+                    """
+                ),
+                {"j": job_id, "w": worker_id, "lease": settings.worker_lease_seconds},
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+    if cancel is None:
+        return "lost"
+    return "cancelled" if cancel else "ok"
 
 
 async def is_cancel_requested(job_id) -> bool:

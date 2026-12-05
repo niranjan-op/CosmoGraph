@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, Literal, cast
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -46,7 +47,11 @@ from src.kc.modules.research.schema import (
 from src.kc.modules.research.state import ResearchContext, ResearchState, replace_map
 from src.kc.modules.research.stopping import assess as assess_stopping
 from src.kc.modules.research.subagent import run_subagent
-from src.kc.modules.research.validation import ready_tasks, validate_plan
+from src.kc.modules.research.validation import (
+    dedupe_ownership,
+    ready_tasks,
+    validate_plan,
+)
 from src.kc.modules.usage.budget import AppShutdownError, next_utc_midnight_info
 
 _RUN_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
@@ -252,7 +257,11 @@ def _apply_requirement_edits(
     return updated or list(existing)
 
 
-def _build_read_context(task: ResearchTask, results: dict[str, FindingsV1]) -> str:
+def _build_read_context(
+    task: ResearchTask,
+    results: dict[str, FindingsV1],
+    ledger: dict[str, EvidenceItem] | None = None,
+) -> str:
     """Compact summary of prior tasks listed in `task.reads` (never the whole orchestrator state)."""
     if not task.reads:
         return ""
@@ -264,13 +273,17 @@ def _build_read_context(task: ResearchTask, results: dict[str, FindingsV1]) -> s
         lines = [f"### Task {tid} ({res.status})"]
         for f in res.findings:
             if f.verified:
-                eids = ", ".join(e.id for e in f.evidence)
-                lines.append(f"- [{f.requirement}] {f.claim} (evidence: {eids})")
+                ev_bits = [f"{e.id} ({e.quote!r})" if e.quote else e.id for e in f.evidence]
+                lines.append(f"- [{f.requirement}] {f.claim} (evidence: {', '.join(ev_bits)})")
         if res.gaps:
             lines.append("Gaps: " + "; ".join(res.gaps))
         if res.conflicts:
             lines.append("Conflicts: " + "; ".join(res.conflicts))
         blocks.append("\n".join(lines))
+    if ledger and "web_fetch" in task.tools:
+        urls = [item.url for item in ledger.values() if item.type == "url" and item.url]
+        if urls:
+            blocks.append("### Upstream Web URLs Available for `web_fetch`\n" + "\n".join(f"- {u}" for u in urls[:20]))
     return "\n\n".join(blocks)
 
 
@@ -316,22 +329,31 @@ def _validate_followup_tasks(
     if not filtered:
         return []
 
-    # Check refs against existing + new task ids, and strip existing-task refs before validate_plan.
+    # Check refs against existing + new task ids, and validate with existing_tasks visible for reads checks.
     all_valid_refs = existing_ids | {t.task_id for t in filtered}
     val_copies: list[ResearchTask] = []
     for t in filtered:
         if not set(t.depends_on).issubset(all_valid_refs) or not set(t.reads).issubset(all_valid_refs):
             return []
+        if any(
+            d in existing_tasks and existing_tasks[d].status == "pending"
+            for d in t.depends_on
+        ):
+            return []
         val_copies.append(
             t.model_copy(
                 update={
                     "depends_on": [d for d in t.depends_on if d not in existing_ids],
-                    "reads": [r for r in t.reads if r not in existing_ids],
                 }
             )
         )
 
-    violations = validate_plan(unmet_requirements, val_copies, allowed_tools=allowed_tools)
+    violations = validate_plan(
+        unmet_requirements,
+        val_copies,
+        allowed_tools=allowed_tools,
+        existing_tasks=existing_tasks,
+    )
     if violations:
         return []
     return filtered
@@ -417,7 +439,11 @@ async def _clarify_node(state: ResearchState, runtime: Runtime[ResearchContext])
     await events.emit(
         ctx.run_uuid,
         "clarify_completed",
-        {"skipped": len(clarifications) == 0, "answer_count": len(clarifications)},
+        {
+            "skipped": len(clarifications) == 0,
+            "answer_count": len(clarifications),
+            "clarifications": clarifications,
+        },
     )
     return {"clarifications": clarifications}
 
@@ -487,6 +513,7 @@ async def _plan_node(
                         max_dependency_depth=settings.research_max_dependency_depth,
                         violations=violations,
                         user_note=state.get("user_note"),
+                        previous_tasks=list((state.get("tasks") or {}).values()) if violations else None,
                     )
                 ),
             ],
@@ -496,7 +523,7 @@ async def _plan_node(
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="plan")
 
-    task_map = {t.task_id: t for t in out.tasks}
+    task_map = {t.task_id: t for t in dedupe_ownership(list(out.tasks))}
     await events.emit(
         ctx.run_uuid,
         "plan_created",
@@ -667,6 +694,7 @@ def _route_after_dispatch(state: ResearchState) -> list[Send] | Literal["assess"
         return "assess"
     requirements = list(state.get("requirements") or [])
     results = dict(state.get("results") or {})
+    ledger = dict(state.get("ledger") or {})
     return [
         Send(
             "subagent",
@@ -674,7 +702,8 @@ def _route_after_dispatch(state: ResearchState) -> list[Send] | Literal["assess"
                 "task_id": t.task_id,
                 "task": t,
                 "requirements": [r for r in requirements if r.id in t.owns],
-                "read_context": _build_read_context(t, results),
+                "read_context": _build_read_context(t, results, ledger=ledger),
+                "upstream_ledger": ledger if t.reads else {},
             },
         )
         for t in ready
@@ -686,6 +715,7 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
     task: ResearchTask = payload["task"]
     reqs: list[Requirement] = list(payload.get("requirements") or [])
     read_context: str = str(payload.get("read_context") or "")
+    upstream_ledger: dict[str, EvidenceItem] = dict(payload.get("upstream_ledger") or {})
 
     tool_ctx = TurnToolContext(
         project_uuid=ctx.project_uuid,
@@ -705,6 +735,7 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
         use_graph=True,
         docs_meta=dict(ctx.docs_meta),
         max_tool_calls=task.budget.max_tool_calls,
+        tool_limits_override={},
     )
 
     async def _emit_sub(kind: str, data: dict[str, Any]) -> None:
@@ -725,6 +756,7 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
                 session=ctx.session,
                 emit=_emit_sub,
                 meter_standalone=ctx.meter_global,
+                upstream_ledger=upstream_ledger or None,
             )
     except AppShutdownError as exc:
         await events.emit(
@@ -775,7 +807,9 @@ async def _assess_node(
     reconciled_set = set(reconciled_keys)
     unreconciled_conflicts = [c for c in all_conflicts if c not in reconciled_set]
 
-    # If planned dependent tasks just became ready and we are within wave & budget limits, run them next.
+    # Planned tasks whose dependencies just finished always run next (budget permitting): the plan
+    # was approved, and skipping its deepest tasks would report their requirements as evidence gaps.
+    # `research_max_waves` only bounds follow-up rounds; planned work is bounded by the task count.
     pending_ready = ready_tasks(list(tasks_map.values()))
     if pending_ready:
         if llm_calls >= settings.research_max_llm_calls_per_run:
@@ -788,21 +822,20 @@ async def _assess_node(
                     "cap_hit": {"reason": "run_budget", "return_node": "dispatch"},
                 },
             )
-        if wave < settings.research_max_waves:
-            await events.emit(
-                ctx.run_uuid,
-                "wave_assessed",
-                {
-                    "wave": wave,
-                    "done": False,
-                    "reason": "pending_dependencies_ready",
-                    "ready_tasks": [t.task_id for t in pending_ready],
-                },
-            )
-            return Command(
-                goto="dispatch",
-                update={"wave": wave, "open_conflicts": all_conflicts},
-            )
+        await events.emit(
+            ctx.run_uuid,
+            "wave_assessed",
+            {
+                "wave": wave,
+                "done": False,
+                "reason": "pending_dependencies_ready",
+                "ready_tasks": [t.task_id for t in pending_ready],
+            },
+        )
+        return Command(
+            goto="dispatch",
+            update={"wave": wave, "open_conflicts": all_conflicts},
+        )
 
     decision = assess_stopping(
         requirements,
@@ -1000,6 +1033,7 @@ async def _write_report_node(
                         unmet_requirements=unmet_reqs,
                         open_conflicts=open_conflicts,
                         stop_reason=stop_reason,
+                        clarifications=list(state.get("clarifications") or []),
                     )
                 ),
             ],
@@ -1072,6 +1106,13 @@ async def _verify_report_node(
             }
         )
 
+    # The executive summary has no per-sentence citations, so it is verified in the same call against
+    # the evidence that survived the ledger gate. With no surviving evidence it has no support.
+    summary_sentences = (
+        [t for t in re.split(r"(?<=[.!?])\s+", draft.executive_summary.strip()) if t] if candidates else []
+    )
+    summary_evidence_ids = sorted({str(eid) for c in candidates for eid in c["evidence_ids"]})  # type: ignore[union-attr]
+
     # Step 2: Light-tier LLM verification with reasoning=False (Ruling 2).
     llm_calls = 0
     rejected_pairs: set[tuple[int, int]] = set()
@@ -1083,7 +1124,14 @@ async def _verify_report_node(
                 ReportVerificationOutput,
                 [
                     SystemMessage(content=REPORT_VERIFIER_SYSTEM_PROMPT),
-                    HumanMessage(content=build_report_verifier_prompt(candidates=candidates, ledger=ledger)),
+                    HumanMessage(
+                        content=build_report_verifier_prompt(
+                            candidates=candidates,
+                            ledger=ledger,
+                            summary_sentences=summary_sentences,
+                            summary_evidence_ids=summary_evidence_ids,
+                        )
+                    ),
                 ],
                 session=ctx.session,
                 meter_standalone=ctx.meter_global,
@@ -1139,8 +1187,9 @@ async def _verify_report_node(
             }
         )
 
+    verified_summary = " ".join(t for i, t in enumerate(summary_sentences) if (-1, i) not in rejected_pairs)
     human_summary = humanize_answer_references(
-        draft.executive_summary,
+        verified_summary,
         shown_chunks=shown_chunks,
         shown_nodes=shown_nodes,
         docs_meta=ctx.docs_meta,

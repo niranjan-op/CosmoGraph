@@ -7,13 +7,18 @@ import uuid
 from typing import Any
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
 from psycopg_pool import AsyncConnectionPool
 
 from src.kc.modules.research import events as events_mod
 from src.kc.modules.research import graph as graph_mod
-from src.kc.modules.research.checkpoint import checkpoint_conninfo
+from src.kc.modules.research.checkpoint import (
+    checkpoint_conninfo,
+    close_checkpointer,
+    setup_checkpointer,
+)
 from src.kc.modules.research.graph import (
     AnalyseOutput,
     PlanOutput,
@@ -211,3 +216,57 @@ def test_postgres_checkpointer_resume_and_no_secrets(monkeypatch: pytest.MonkeyP
             await pool2.close()
 
     asyncio.run(_run_live(), loop_factory=asyncio.SelectorEventLoop)
+
+
+def test_setup_checkpointer_works_on_default_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`setup_checkpointer()` must work on Windows' default ProactorEventLoop (e.g. `uvicorn main:app`)."""
+    thread_id = str(uuid.uuid4())
+
+    async def fake_emit(run_uuid: str, kind: str, payload: dict[str, Any]) -> None:
+        pass
+
+    monkeypatch.setattr(events_mod, "emit", fake_emit)
+    monkeypatch.setattr(
+        graph_mod,
+        "model_for_step",
+        lambda step, **kw: ScriptedChatModel(responses=[AnalyseOutput(questions=["Scope?"])]),
+    )
+
+    ctx = ResearchContext(
+        run_uuid=thread_id,
+        project_uuid="proj-proactor",
+        user_uuid="user-proactor",
+        convo_uuid="convo-proactor",
+        mode="managed",
+        model_set="nvidia",
+        tier_map={"light": "L", "medium": "M", "reasoning": "R"},
+        byok_model=None,
+        byok_api_key=None,
+        base_url=None,
+        serp_api_key=None,
+        web_enabled=False,
+        source_scope=["doc-1"],
+        excluded_docs=[],
+        docs_meta={"doc-1": {"filename": "arch.pdf", "doc_kind": "pdf", "page_count": 1}},
+    )
+    cfg: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+
+    async def _run_default_loop() -> None:
+        try:
+            saver = await setup_checkpointer()
+        except Exception as exc:  # noqa: BLE001
+            await close_checkpointer()
+            pytest.skip(f"Local Postgres unreachable for default-loop checkpointer test: {exc}")
+
+        try:
+            graph = build_research_graph(saver)
+            out = await graph.ainvoke({"question": "Verify default loop checkpointer"}, config=cfg, context=ctx)
+            assert out["__interrupt__"][0].value["type"] == "clarify"
+            persisted = await saver.aget_tuple(cfg)
+            assert persisted is not None
+            await saver.adelete_thread(thread_id)
+            assert await saver.aget_tuple(cfg) is None
+        finally:
+            await close_checkpointer()
+
+    asyncio.run(_run_default_loop())

@@ -57,6 +57,56 @@ def test_findings_v1_round_trip():
     assert FindingsV1.model_validate(json.loads(f.model_dump_json())) == f
 
 
+def test_findings_v1_coerces_json_strings_null_lists_and_default_fields():
+    raw = {
+        "task_id": "T2",
+        "status": "complete",
+        "findings": json.dumps(
+            [
+                {
+                    "claim": "ProofPath uses BKT.",
+                    "requirement": "R3",
+                    "evidence": [{"id": "n1", "quote": "Bayesian Knowledge Tracing"}],
+                }
+            ]
+        ),
+        "criteria": json.dumps([{"criterion": "Extract architecture", "met": True, "note": None}]),
+        "gaps": "- Missing latency target\n- Missing SLA",
+        "conflicts": None,
+        "suggested_followups": json.dumps(["Verify SLA with stakeholders"]),
+    }
+    parsed = FindingsV1.model_validate(raw)
+    assert len(parsed.findings) == 1
+    assert parsed.findings[0].confidence == "medium"
+    assert len(parsed.criteria) == 1
+    assert parsed.criteria[0].note == ""
+    assert parsed.gaps == ["Missing latency target", "Missing SLA"]
+    assert parsed.conflicts == []
+    assert parsed.suggested_followups == ["Verify SLA with stakeholders"]
+
+    # Omitted criteria defaults to empty list (seen on Nvidia Suite T4)
+    minimal = FindingsV1.model_validate({"task_id": "T4", "status": "partial", "findings": "[]"})
+    assert minimal.criteria == []
+    assert minimal.findings == []
+
+
+def test_finding_normalizes_descriptive_requirement_id():
+    f1 = Finding(
+        claim="SkillGraph-Align aligns student and job profiles.",
+        requirement="R11 - skill graph alignment methodologies",
+        evidence=[EvidenceRef(id="c1", quote="multi-source profile alignment")],
+        confidence="high",
+    )
+    f2 = Finding(
+        claim="Coverage check.",
+        requirement="[r3]: Scope management",
+        evidence=[EvidenceRef(id="c1", quote="scope")],
+        confidence="medium",
+    )
+    assert f1.requirement == "R11"
+    assert f2.requirement == "R3"
+
+
 @pytest.mark.asyncio
 async def test_emit_scrubs_secrets(monkeypatch):
     register_secret_for_redaction("sk-test-secret-123")
@@ -78,3 +128,21 @@ async def test_emit_scrubs_secrets(monkeypatch):
     assert "sk-test-secret-123" not in captured["payload"]
     assert "[REDACTED_KEY]" in captured["payload"]
     assert captured["committed"]
+
+
+def test_findings_v1_coerces_json_strings_with_trailing_tool_tags_and_raw_newlines():
+    """Shapes seen in run c482b49a: the model leaked `</parameter=...>` after the JSON array and put
+    raw newlines inside string values. Both made strict json.loads fail, so 5/6 sub-agents escalated."""
+    finding = '{"claim": "ProofPath tracks\nskill mastery.", "requirement": "R3", "evidence": [{"id": "n1", "quote": "BKT"}]}'
+    raw = {
+        "task_id": "T1",
+        "status": "complete",
+        "findings": f"[{finding}]\n</parameter=findings>",
+        "criteria": '[{"criterion": "Validation\ncriteria defined", "met": true}]\n</parameter=criteria>',
+        "gaps": '["Missing SLA"]</parameter=gaps>',
+    }
+    parsed = FindingsV1.model_validate(raw)
+    assert len(parsed.findings) == 1
+    assert parsed.findings[0].claim == "ProofPath tracks\nskill mastery."
+    assert parsed.criteria[0].met is True
+    assert parsed.gaps == ["Missing SLA"]

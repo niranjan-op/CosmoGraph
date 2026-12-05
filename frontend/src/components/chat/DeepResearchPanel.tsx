@@ -11,6 +11,7 @@ import {
   GlobeIcon,
   KeyRoundIcon,
   LayersIcon,
+  MessageSquareTextIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchCheckIcon,
@@ -175,8 +176,16 @@ export function DeepResearchPanel({
   onRefreshRun,
   onInspectCitation,
 }: DeepResearchPanelProps): React.ReactElement {
-  const { run, wave, tasks, evidenceCount, verifiedFindingsCount, traceSteps, errorMessage } =
-    liveState
+  const {
+    run,
+    wave,
+    tasks,
+    clarifications,
+    evidenceCount,
+    verifiedFindingsCount,
+    traceSteps,
+    errorMessage,
+  } = liveState
   const pending = run.pending_interrupt
   const isTerminal = isResearchRunTerminal(run.status)
   const suiteMeta = getResearchSuiteById(run.model_set)
@@ -302,6 +311,9 @@ export function DeepResearchPanel({
     setActionErrorState({ key: errorPhaseKey, error })
   }
   const [traceOpen, setTraceOpen] = useState(!isTerminal)
+  const [clarificationsOpenOverride, setClarificationsOpenOverride] = useState<boolean | null>(null)
+  const clarificationsOpen =
+    clarificationsOpenOverride ?? (run.status === 'drafting' || run.status === 'awaiting_input')
 
   const taskList = useMemo(() => {
     const ordered = Object.values(tasks)
@@ -538,6 +550,59 @@ export function DeepResearchPanel({
             )}
           </div>
         </div>
+      )}
+
+      {/* Answered Clarifying Questions */}
+      {clarifications.length > 0 && pending?.type !== 'clarify' && (
+        <Collapsible
+          open={clarificationsOpen}
+          onOpenChange={setClarificationsOpenOverride}
+          data-testid="kc-research-clarifications-answered"
+          className="rounded-xl border border-border/80 bg-muted/20 px-3.5 py-2.5"
+        >
+          <CollapsibleTrigger asChild>
+            <button
+              type="button"
+              data-testid="kc-research-clarifications-toggle"
+              className="flex w-full items-center justify-between gap-2 rounded-md text-left text-xs font-medium text-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span className="inline-flex items-center gap-2">
+                <MessageSquareTextIcon aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+                <span>Clarifications answered</span>
+                <Badge variant="secondary" className="h-5 px-1.5 font-mono text-[10px] tabular-nums">
+                  {clarifications.length}
+                </Badge>
+              </span>
+              <ChevronDownIcon
+                aria-hidden="true"
+                className={cn(
+                  'size-3.5 shrink-0 text-muted-foreground motion-safe:transition-transform motion-safe:duration-150',
+                  clarificationsOpen && 'rotate-180',
+                )}
+              />
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="pt-2.5">
+            <dl className="flex flex-col divide-y divide-border/60 border-t border-border/60">
+              {clarifications.map((item, idx) => (
+                <div
+                  key={`clarify-ans-${idx}`}
+                  data-testid={`kc-research-clarification-item-${idx}`}
+                  className="flex flex-col gap-1 py-2.5 first:pt-2.5 last:pb-0.5"
+                >
+                  {item.question && (
+                    <dt className="text-xs font-medium leading-snug text-muted-foreground">
+                      {clarifications.length > 1 ? `${idx + 1}. ${item.question}` : item.question}
+                    </dt>
+                  )}
+                  <dd className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
+                    {item.answer}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </CollapsibleContent>
+        </Collapsible>
       )}
 
       {/* Live Task Progress Grid (shown during & after execution when tasks exist) */}

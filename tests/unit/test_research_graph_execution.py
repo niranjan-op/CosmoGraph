@@ -231,10 +231,18 @@ async def test_parallel_wave_runs_ready_tasks_together(monkeypatch: pytest.Monke
 async def test_dependent_task_waits_for_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     order: list[str] = []
     seen_read_ctx: dict[str, str] = {}
+    seen_upstream: dict[str, dict[str, EvidenceItem]] = {}
 
-    async def fake_subagent(task: ResearchTask, *, read_context: str, **kwargs: Any) -> SubagentOutcome:
+    async def fake_subagent(
+        task: ResearchTask,
+        *,
+        read_context: str,
+        upstream_ledger: dict[str, EvidenceItem] | None = None,
+        **kwargs: Any,
+    ) -> SubagentOutcome:
         order.append(task.task_id)
         seen_read_ctx[task.task_id] = read_context
+        seen_upstream[task.task_id] = dict(upstream_ledger or {})
         return _outcome(task.task_id, req_id=task.owns[0], ev_id=f"ev-{task.task_id}")
 
     models = {
@@ -263,6 +271,9 @@ async def test_dependent_task_waits_for_dependency(monkeypatch: pytest.MonkeyPat
 
     assert order == ["T1", "T2"]
     assert "Verified claim for R1" in seen_read_ctx["T2"]
+    assert "Verified passage quote text." in seen_read_ctx["T2"]
+    assert "ev-T1" in seen_upstream["T2"]
+    assert seen_upstream["T1"] == {}
     assert final["stop_reason"] == "satisfied"
 
 
@@ -524,7 +535,7 @@ async def test_report_cites_only_verified_findings(monkeypatch: pytest.MonkeyPat
     # 2: cites ev-verified, but verify_report marks it unsupported -> stripped by verify_report
     draft = ReportDraftOutput(
         title="Audit Report",
-        executive_summary="Executive summary.",
+        executive_summary="Supported summary point. Invented summary claim.",
         sections=[
             ReportSection(
                 requirement_id="R1",
@@ -552,6 +563,8 @@ async def test_report_cites_only_verified_findings(monkeypatch: pytest.MonkeyPat
                         SentenceVerdict(section_index=0, sentence_index=0, supported=True),
                         # After deterministic filtering, sentence index 1 is "Overclaimed sentence..."
                         SentenceVerdict(section_index=0, sentence_index=1, supported=False, reason="Not in quote"),
+                        # Executive-summary sentences are verified in the same call as section=-1.
+                        SentenceVerdict(section_index=-1, sentence_index=1, supported=False, reason="Unsupported"),
                     ]
                 )
             ]
@@ -570,6 +583,9 @@ async def test_report_cites_only_verified_findings(monkeypatch: pytest.MonkeyPat
     assert [c["id"] for c in report["citations"]] == ["ev-verified"]
     assert "Fabricated fact" not in report["markdown"]
     assert "Overclaimed sentence" not in report["markdown"]
+    assert report["executive_summary"] == "Supported summary point."
+    assert "Invented summary claim" not in report["markdown"]
+    assert len(models["verify"].calls) == 1  # summary shares the single verifier call
 
 
 @pytest.mark.asyncio
@@ -614,3 +630,43 @@ async def test_open_conflicts_spawn_at_most_one_reconciliation_task_and_report(
     assert final["stop_reason"] == "satisfied"
     assert "Doc A says 50ms; Doc B says 500ms" in final["report"]["conflicts"]
     assert "Conflicts" in final["report"]["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_approved_plan_deeper_than_max_waves_still_runs_every_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 4-deep chain approved despite the depth warning must not silently skip T4 at the wave cap;
+    otherwise T4's requirement is reported as an evidence gap without ever being researched."""
+    monkeypatch.setattr(settings, "research_max_waves", 3)
+    ran: list[str] = []
+
+    async def fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
+        ran.append(task.task_id)
+        return _outcome(task.task_id, req_id=task.owns[0], ev_id=f"ev-{task.task_id}", llm_calls=1)
+
+    chain = [
+        _task("T1", owns=["R1"]),
+        _task("T2", owns=["R2"], depends_on=["T1"], reads=["T1"]),
+        _task("T3", owns=["R3"], depends_on=["T2"], reads=["T2"]),
+        _task("T4", owns=["R4"], depends_on=["T3"], reads=["T3"]),
+    ]
+    reqs = [_req(f"R{i}") for i in range(1, 5)]
+    models = {
+        "analyse": ScriptedChatModel(responses=[AnalyseOutput(questions=[])]),
+        "requirements": ScriptedChatModel(responses=[RequirementsOutput(requirements=reqs)]),
+        # Initial attempt + both repair rounds keep the too-deep chain, so it reaches approval.
+        "plan": ScriptedChatModel(responses=[PlanOutput(tasks=chain)] * 3),
+        "report": ScriptedChatModel(
+            responses=[_simple_report_draft([r.id for r in reqs], {f"R{i}": [f"ev-T{i}"] for i in range(1, 5)})]
+        ),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
+    }
+    _patch_deps(monkeypatch, models, fake_subagent)
+
+    graph = build_research_graph(InMemorySaver())
+    final = await _run_past_approval(graph, {"configurable": {"thread_id": "deep-chain-1"}}, _make_context())
+
+    assert ran == ["T1", "T2", "T3", "T4"]
+    assert final["stop_reason"] == "satisfied"
+    assert not any("R4" in g for g in final["report"]["evidence_gaps"])

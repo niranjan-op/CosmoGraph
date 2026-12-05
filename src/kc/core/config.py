@@ -144,6 +144,8 @@ class Settings(DbSettings):
     run_local_workers: bool = False
     worker_concurrency: int = 1
     worker_lease_seconds: int = 900
+    # How often a running job renews its lease and checks `cancel_requested` (also the Stop latency).
+    worker_heartbeat_seconds: int = 15
 
     # Dispatch
     queue_dispatcher: Literal["local", "cloudrun", "none"] = "local"

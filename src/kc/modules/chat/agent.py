@@ -238,7 +238,7 @@ async def _finalize_ai_message(
                 output_tokens = :out_tok,
                 error = :err,
                 updated_at = clock_timestamp()
-            WHERE message_uuid = :m
+            WHERE message_uuid = :m AND status IN ('pending', 'streaming')
             """
         ),
         {
@@ -447,9 +447,10 @@ async def run_agentic_turn(
             }
 
         vertex_enabled = mode == "managed" and not (settings.openrouter_api_key or "").strip()
-        allow_web_tools = (
-            research_mode in ("web", "deep", "deep_research") and (bool(effective_serp) or vertex_enabled)
-        ) or bool(effective_serp)
+        # Web tools are opt-in via the Web/Deep modes; a saved SerpApi key alone must not enable them.
+        allow_web_tools = research_mode in ("web", "deep", "deep_research") and (
+            bool(effective_serp) or vertex_enabled
+        )
 
         if (
             research_mode in ("web", "deep", "deep_research")
@@ -750,6 +751,12 @@ async def run_agentic_turn(
                 logger.debug("Best-effort message cancel finalization skipped: %s", cancel_exc)
         raise
     except Exception as exc:
+        # The streaming path committed the quota reservation early, and its caller rolls the
+        # session back on error. Discard the turn's partial work (the transaction may be aborted),
+        # then persist the refund + failed status ourselves so the rollback can't undo them.
+        reservation_committed = bool(existing_ai_message_uuid) and hasattr(session, "commit")
+        if reservation_committed and session is not None:
+            await session.rollback()
         if session is not None and quota_event_uuid is not None:
             await refund_usage_event(session, quota_event_uuid)
         if session is not None and ai_message_uuid is not None:
@@ -759,4 +766,6 @@ async def run_agentic_turn(
                 status="failed",
                 error=str(exc),
             )
+        if reservation_committed and session is not None:
+            await session.commit()
         raise

@@ -10,6 +10,7 @@ from src.kc.modules.chat import tools as tools_mod
 from src.kc.modules.chat.tools import TurnToolContext
 from src.kc.modules.research.prompts import SUBAGENT_HARNESS_PROMPT
 from src.kc.modules.research.schema import (
+    EvidenceItem,
     FindingsV1,
     Requirement,
     ResearchTask,
@@ -625,3 +626,345 @@ async def test_subagent_answers_every_duplicate_submit_findings_id(monkeypatch: 
     assert outcome.result.status == "complete"
     tool_msgs = [m for m in model.calls[1] if isinstance(m, ToolMessage)]
     assert [m.tool_call_id for m in tool_msgs] == ["s1", "sub-1", "sub-2"]
+
+
+@pytest.mark.asyncio
+async def test_subagent_can_cite_upstream_ledger_for_synthesis_task() -> None:
+    upstream = {
+        "chunk-up-1": EvidenceItem(
+            id="chunk-up-1",
+            type="chunk",
+            doc_uuid="doc-1",
+            page=3,
+            title="final.pdf",
+            text="ProofPath uses Bayesian Knowledge Tracing to track skill mastery.",
+        )
+    }
+    model = ScriptedChatModel(
+        responses=[
+            _submit_findings_msg(
+                _valid_findings_payload(
+                    task_id="T6",
+                    evidence_id="chunk-up-1",
+                    quote="ProofPath uses Bayesian Knowledge Tracing to track skill mastery.",
+                )
+            )
+        ]
+    )
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(
+            task_id="T6",
+            reads=["T1"],
+            depends_on=["T1"],
+            tools=[],
+            budget=TaskBudget(max_tool_calls=0, max_output_tokens=2000),
+        ),
+        requirements=_reqs(),
+        read_context="### Task T1 (complete)\n- [R1] ProofPath uses BKT (evidence: chunk-up-1)",
+        ctx=_make_ctx(max_tool_calls=0),
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+        upstream_ledger=upstream,
+    )
+
+    assert outcome.escalated is False
+    assert outcome.result.status == "complete"
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert outcome.result.findings[0].evidence[0].id == "chunk-up-1"
+
+
+@pytest.mark.asyncio
+async def test_subagent_web_fetch_can_fetch_upstream_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    fetched_url = "https://example.org/ieee-830"
+    upstream = {
+        fetched_url: EvidenceItem(
+            id=fetched_url,
+            type="url",
+            url=fetched_url,
+            title="IEEE 830 Guide",
+            text="Short snippet from T1 web_search.",
+        )
+    }
+
+    async def fake_fetch(url: str) -> dict[str, Any]:
+        return {
+            "url": url,
+            "content": "IEEE 830 mandates Section 1 Introduction, Section 2 Overall Description, and Section 3 Specific Requirements.",
+        }
+
+    monkeypatch.setattr(tools_mod, "fetch_safe_page", fake_fetch)
+
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "web_fetch", "args": {"url": fetched_url}, "id": "wf-1"}],
+            ),
+            _submit_findings_msg(
+                _valid_findings_payload(
+                    task_id="T5",
+                    evidence_id=fetched_url,
+                    quote="Section 1 Introduction, Section 2 Overall Description, and Section 3 Specific Requirements.",
+                )
+            ),
+        ]
+    )
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(
+            task_id="T5",
+            reads=["T1"],
+            depends_on=["T1"],
+            tools=["web_fetch"],
+            budget=TaskBudget(max_tool_calls=4, max_output_tokens=2000),
+        ),
+        requirements=_reqs(),
+        read_context=f"### Task T1 (complete)\nURL: {fetched_url}",
+        ctx=_make_ctx(allow_web=True),
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+        upstream_ledger=upstream,
+    )
+
+    assert outcome.escalated is False
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert outcome.result.findings[0].evidence[0].id == fetched_url
+
+
+@pytest.mark.asyncio
+async def test_subagent_tool_limits_override_respects_task_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_search(
+        monkeypatch,
+        [
+            {
+                "chunk_id": "chunk-1",
+                "doc_uuid": "doc-1",
+                "page_start": 1,
+                "text": "Daily quota is 500 LLM calls globally.",
+            }
+        ],
+    )
+    # 6 distinct search calls exceed chat's agent_tool_limits["search"] == 4,
+    # but MUST succeed when tool_limits_override={} and task budget max_tool_calls=6.
+    ctx = _make_ctx(max_tool_calls=6, tool_limits_override={})
+    tools = tools_mod.build_turn_tools(ctx)
+    search_tool = next(t for t in tools if t.name == "search")
+    for i in range(6):
+        out = await search_tool.ainvoke({"query": f"query-{i}"})
+        assert not out.startswith("LIMIT_REACHED"), f"call {i + 1} hit chat cap: {out}"
+    seventh = await search_tool.ainvoke({"query": "query-6"})
+    assert seventh.startswith("LIMIT_REACHED:")
+
+
+@pytest.mark.asyncio
+async def test_subagent_breaks_out_of_repeated_limit_reached_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_search(
+        monkeypatch,
+        [{"chunk_id": "chunk-1", "doc_uuid": "doc-1", "page_start": 1, "text": "Daily quota is 500 LLM calls globally."}],
+    )
+    # Chat cap allows 1 search, task budget says 6; model keeps requesting searches -> runner stops spinning.
+    ctx = _make_ctx(max_tool_calls=6, tool_limits_override={"search": 1})
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "search", "args": {"query": "q1"}, "id": "s1"}]),
+            AIMessage(content="", tool_calls=[{"name": "search", "args": {"query": "q2"}, "id": "s2"}]),
+            AIMessage(content="", tool_calls=[{"name": "search", "args": {"query": "q3"}, "id": "s3"}]),
+            _submit_findings_msg(_valid_findings_payload()),
+        ]
+    )
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(budget=TaskBudget(max_tool_calls=6, max_output_tokens=2000)),
+        requirements=_reqs(),
+        read_context="",
+        ctx=ctx,
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+    )
+
+    assert outcome.result.status == "complete"
+    assert outcome.llm_calls == 4
+    assert len(outcome.result.findings) == 1
+
+
+@pytest.mark.asyncio
+async def test_subagent_repairs_minor_submit_schema_error_without_losing_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_search(
+        monkeypatch,
+        [
+            {
+                "chunk_id": "chunk-1",
+                "doc_uuid": "doc-1",
+                "page_start": 1,
+                "text": "Daily quota is 500 LLM calls globally.",
+            }
+        ],
+    )
+    # Turn 1 retrieves evidence; Turn 2 submits FindingsV1 with an empty evidence list (validation error);
+    # Runner gives the same model ONE in-context repair turn instead of discarding retrieved evidence.
+    first_model = ScriptedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "search", "args": {"query": "quota"}, "id": "s1"}]),
+            _submit_findings_msg(
+                {
+                    "task_id": "T1",
+                    "status": "complete",
+                    "findings": [
+                        {
+                            "claim": "The global daily cap is 500 LLM calls.",
+                            "requirement": "R1",
+                            "evidence": [],
+                            "confidence": "high",
+                        }
+                    ],
+                    "criteria": [],
+                }
+            ),
+            _submit_findings_msg(_valid_findings_payload()),
+        ]
+    )
+    steps_called: list[str] = []
+
+    def factory(step: str) -> ScriptedChatModel:
+        steps_called.append(step)
+        return first_model
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(),
+        requirements=_reqs(),
+        read_context="",
+        ctx=_make_ctx(),
+        model_factory=factory,
+        session=None,
+        emit=emit,
+    )
+
+    assert steps_called == ["subagent"]
+    assert outcome.escalated is False
+    assert outcome.llm_calls == 3
+    assert outcome.result.status == "complete"
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert outcome.result.findings[0].evidence[0].id == "chunk-1"
+
+
+@pytest.mark.asyncio
+async def test_subagent_repairs_citations_when_all_findings_fail_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_search(
+        monkeypatch,
+        [
+            {
+                "chunk_id": "chunk-abc123",
+                "doc_uuid": "doc-1",
+                "page_start": 5,
+                "text": "Daily quota is 500 LLM calls globally across all projects.",
+            }
+        ],
+    )
+    # Turn 1 retrieves chunk-abc123; Turn 2 submits finding citing "(design.pdf, p. 5)" instead of chunk_id;
+    # Runner rejects with actionable TOOL_ERROR and gives 1 in-context repair turn so the model fixes the ID.
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "search", "args": {"query": "quota"}, "id": "s1"}]),
+            _submit_findings_msg(
+                _valid_findings_payload(
+                    evidence_id="(design.pdf, p. 5)",
+                    quote="Daily quota is 500 LLM calls globally.",
+                )
+            ),
+            _submit_findings_msg(
+                _valid_findings_payload(
+                    evidence_id="chunk-abc123",
+                    quote="Daily quota is 500 LLM calls globally",
+                )
+            ),
+        ]
+    )
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        emitted.append((kind, data))
+
+    outcome = await run_subagent(
+        _make_task(),
+        requirements=_reqs(),
+        read_context="",
+        ctx=_make_ctx(),
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+    )
+
+    assert outcome.escalated is False
+    assert outcome.llm_calls == 3
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert outcome.result.findings[0].evidence[0].id == "chunk-abc123"
+    # Verify the model actually received the citation error ToolMessage before its repair turn.
+    repair_turn_msgs = model.calls[2]
+    assert any(
+        isinstance(m, ToolMessage) and "chunk-abc123" in str(m.content) and "citation" in str(m.content).lower()
+        for m in repair_turn_msgs
+    )
+
+
+@pytest.mark.asyncio
+async def test_subagent_keeps_full_upstream_page_text_when_urls_are_seeded() -> None:
+    """Seeding upstream urls for web_fetch stores a 280-char snippet; it must not shadow the full
+    upstream text, or a quote past char 280 is wrongly rejected as quote_mismatch."""
+    url = "https://example.org/long-page"
+    deep_quote = "The retention window for audit logs is exactly 400 days."
+    upstream = {
+        url: EvidenceItem(id=url, type="url", url=url, title="Long page", text=("Preamble. " * 40) + deep_quote)
+    }
+    model = ScriptedChatModel(
+        responses=[
+            _submit_findings_msg(_valid_findings_payload(task_id="T7", evidence_id=url, quote=deep_quote))
+        ]
+    )
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(
+            task_id="T7",
+            reads=["T1"],
+            depends_on=["T1"],
+            tools=["web_fetch"],
+            budget=TaskBudget(max_tool_calls=4, max_output_tokens=2000),
+        ),
+        requirements=_reqs(),
+        read_context=f"### Task T1 (complete)\nURL: {url}",
+        ctx=_make_ctx(allow_web=True),
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+        upstream_ledger=upstream,
+    )
+
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert len(model.calls) == 1  # no citation-repair turn was needed

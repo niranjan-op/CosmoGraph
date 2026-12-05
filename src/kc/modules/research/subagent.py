@@ -24,7 +24,11 @@ from src.kc.modules.chat.tools import (
     execute_tool_calls,
     extract_all_tool_calls,
 )
-from src.kc.modules.research.evidence import ledger_from_tool_context, verify_findings
+from src.kc.modules.research.evidence import (
+    ledger_from_tool_context,
+    merge_ledger,
+    verify_findings_detailed,
+)
 from src.kc.modules.research.prompts import (
     SUBAGENT_SUBMIT_NOW_PROMPT,
     build_subagent_system_prompt,
@@ -120,8 +124,37 @@ def _clone_fresh_context(ctx: TurnToolContext, *, max_tool_calls: int) -> TurnTo
         use_graph=ctx.use_graph,
         docs_meta=dict(ctx.docs_meta),
         max_tool_calls=max_tool_calls,
+        tool_limits_override=dict(ctx.tool_limits_override) if ctx.tool_limits_override is not None else None,
         enforce_empty_scope=ctx.enforce_empty_scope,
     )
+
+
+def _with_upstream(
+    live: list[EvidenceItem],
+    upstream_ledger: dict[str, EvidenceItem] | None,
+) -> dict[str, EvidenceItem]:
+    """Live evidence plus upstream evidence. Live chunks win; for urls merge_ledger keeps the
+    longer text, so the 280-char snippet seeded by _seed_upstream_urls never replaces the
+    full upstream page text a citation's quote is checked against."""
+    return merge_ledger({item.id: item for item in live}, list((upstream_ledger or {}).values()))
+
+
+def _seed_upstream_urls(
+    ctx: TurnToolContext,
+    upstream_ledger: dict[str, EvidenceItem] | None,
+    allowed_tools: list[str],
+) -> None:
+    """Expose upstream web_search URLs to `web_fetch` when this task reads prior web tasks."""
+    if not upstream_ledger or "web_fetch" not in allowed_tools:
+        return
+    for item in upstream_ledger.values():
+        if item.type == "url" and item.url and item.url not in ctx.shown_urls:
+            ctx.shown_urls[item.url] = {
+                "title": item.title or item.url,
+                "url": item.url,
+                "snippet": item.text[:280],
+                "source": "upstream",
+            }
 
 
 def _handle_terminal_submissions(
@@ -163,6 +196,7 @@ async def _run_attempt(
     session: AsyncSession | None,
     emit: Callable[[str, dict[str, Any]], Awaitable[None]],
     meter_standalone: bool = False,
+    upstream_ledger: dict[str, EvidenceItem] | None = None,
 ) -> tuple[FindingsV1 | None, int, str | None]:
     max_tool_calls = max(0, int(task.budget.max_tool_calls))
     attempt_ctx.max_tool_calls = max_tool_calls
@@ -217,8 +251,94 @@ async def _run_attempt(
     ]
     max_rounds = max_tool_calls + 2
     round_num = 0
+    fruitless_rounds = 0
+    repaired_submit = False
+    repaired_citations = False
 
-    while attempt_ctx.total_calls < max_tool_calls and round_num < max_rounds:
+    def _can_repair_submit(term_calls: list[tuple[str, str, dict[str, Any]]]) -> bool:
+        if repaired_submit:
+            return False
+        has_evidence = bool(
+            attempt_ctx.total_calls > 0
+            or attempt_ctx.shown_chunks
+            or attempt_ctx.shown_nodes
+            or attempt_ctx.shown_urls
+        )
+        if not has_evidence:
+            return False
+        return any(
+            isinstance(args, dict) and "task_id" in args and "status" in args
+            for _, _, args in term_calls
+        )
+
+    async def _try_repair_submit() -> tuple[FindingsV1 | None, str | None]:
+        nonlocal repaired_submit
+        repaired_submit = True
+        repair_msg = await invoke(submit_only_tools, messages, use_all=False)
+        messages.append(repair_msg)
+        repair_calls = extract_all_tool_calls(repair_msg)
+        if not repair_calls:
+            return None, "model returned no submit_findings on schema repair"
+        r_tool_msgs, r_term_calls = await execute_tool_calls(
+            repair_calls,
+            tools_by_name={},
+            emit_trace=emit_tool_trace,
+            step_counter=next_step,
+            terminal_tools={SUBMIT_FINDINGS_TOOL},
+        )
+        r_term_msgs, r_submitted, r_err = _handle_terminal_submissions(r_term_calls, task_id=task.task_id)
+        r_tool_msgs.extend(r_term_msgs)
+        messages.extend(r_tool_msgs)
+        if r_submitted is not None and r_err is None:
+            return r_submitted, None
+        return None, r_err or "invalid submit_findings on schema repair"
+
+    async def _maybe_repair_zero_verified(
+        submitted_payload: FindingsV1,
+        sent_tool_msgs: list[ToolMessage],
+    ) -> FindingsV1:
+        """If every submitted finding failed citation verification while evidence exists, give 1 repair turn."""
+        nonlocal repaired_citations
+        if repaired_citations or not submitted_payload.findings:
+            return submitted_payload
+        live_evidence = ledger_from_tool_context(attempt_ctx)
+        live_ledger = _with_upstream(live_evidence, upstream_ledger)
+        if not live_ledger:
+            return submitted_payload
+        verified_now, _reasons, samples = verify_findings_detailed(
+            submitted_payload.findings, live_ledger
+        )
+        if verified_now:
+            return submitted_payload
+
+        repaired_citations = True
+        sample_valid_ids = list(live_ledger.keys())[:5]
+        err_detail = (
+            f"TOOL_ERROR: 0 of {len(submitted_payload.findings)} findings passed citation verification "
+            f"({'; '.join(samples) or 'invalid id or non-verbatim quote'}). "
+            f"Use exact retrieved chunk_id/node_uuid/URL in evidence[].id (e.g. {', '.join(sample_valid_ids)}) "
+            "— never filenames or '(file, p. N)' labels — with verbatim quotes copied from the tool outputs, "
+            "and call submit_findings again."
+        )
+        # Replace the last submit_findings ToolMessage with the actionable citation error before repair.
+        for idx in range(len(messages) - 1, -1, -1):
+            msg = messages[idx]
+            if isinstance(msg, ToolMessage) and msg.name == SUBMIT_FINDINGS_TOOL:
+                messages[idx] = ToolMessage(
+                    content=err_detail,
+                    tool_call_id=msg.tool_call_id,
+                    name=msg.name,
+                    status="error",
+                )
+                break
+        else:
+            if sent_tool_msgs:
+                messages.append(HumanMessage(content=err_detail))
+
+        repaired, _repair_err = await _try_repair_submit()
+        return repaired if repaired is not None else submitted_payload
+
+    while turn_tools and attempt_ctx.total_calls < max_tool_calls and round_num < max_rounds:
         round_num += 1
         ai_msg = await invoke(all_tools, messages, use_all=True)
         messages.append(ai_msg)
@@ -243,13 +363,30 @@ async def _run_attempt(
             m.name == SUBMIT_FINDINGS_TOOL and m.status == "error" for m in tool_messages
         )
         if has_submit_error and not has_non_submit:
+            if _can_repair_submit(terminal_calls):
+                repaired, repair_err = await _try_repair_submit()
+                if repaired is not None:
+                    return repaired, llm_calls, None
+                return None, llm_calls, repair_err or val_err or "invalid submit_findings arguments"
             return None, llm_calls, val_err or "invalid submit_findings arguments"
 
         if submitted is not None and not has_non_submit and not any(m.status == "error" for m in tool_messages):
-            return submitted, llm_calls, None
+            checked = await _maybe_repair_zero_verified(submitted, tool_messages)
+            return checked, llm_calls, None
 
-    # Tool budget or round limit spent: one final submit-now turn.
-    messages.append(HumanMessage(content=SUBAGENT_SUBMIT_NOW_PROMPT))
+        non_submit_msgs = [m for m in tool_messages if m.name != SUBMIT_FINDINGS_TOOL]
+        if non_submit_msgs and all(
+            str(m.content).startswith(("LIMIT_REACHED:", "ERROR: URL ")) for m in non_submit_msgs
+        ):
+            fruitless_rounds += 1
+            if fruitless_rounds >= 2:
+                break
+        elif non_submit_msgs:
+            fruitless_rounds = 0
+
+    # Tool budget or round limit spent (or synthesis-only task with no retrieval tools): final submit turn.
+    if round_num > 0:
+        messages.append(HumanMessage(content=SUBAGENT_SUBMIT_NOW_PROMPT))
     ai_msg = await invoke(submit_only_tools, messages, use_all=False)
     messages.append(ai_msg)
 
@@ -269,7 +406,14 @@ async def _run_attempt(
     messages.extend(tool_messages)
 
     if submitted is not None and val_err is None:
-        return submitted, llm_calls, None
+        checked = await _maybe_repair_zero_verified(submitted, tool_messages)
+        return checked, llm_calls, None
+    if val_err is not None and _can_repair_submit(terminal_calls):
+        repaired, repair_err = await _try_repair_submit()
+        if repaired is not None:
+            checked = await _maybe_repair_zero_verified(repaired, tool_messages)
+            return checked, llm_calls, None
+        return None, llm_calls, repair_err or val_err
     return None, llm_calls, val_err or "invalid submit_findings after tool budget exhausted"
 
 
@@ -283,10 +427,12 @@ async def run_subagent(
     session: AsyncSession | None,
     emit: Callable[[str, dict[str, Any]], Awaitable[None]],
     meter_standalone: bool = False,
+    upstream_ledger: dict[str, EvidenceItem] | None = None,
 ) -> SubagentOutcome:
     """Run one research sub-agent task with fixed harness, single escalation retry, and ledger verification."""
     system_prompt = build_subagent_system_prompt(task.specialty)
     task_brief = build_subagent_task_brief(task, requirements, read_context)
+    _seed_upstream_urls(ctx, upstream_ledger, task.tools)
 
     await emit("subagent_started", {"task_id": task.task_id, "specialty": task.specialty})
 
@@ -300,6 +446,7 @@ async def run_subagent(
         session=session,
         emit=emit,
         meter_standalone=meter_standalone,
+        upstream_ledger=upstream_ledger,
     )
     total_llm_calls = calls_1
     active_ctx = ctx
@@ -312,6 +459,7 @@ async def run_subagent(
             {"task_id": task.task_id, "reason": scrub_secrets(fail_reason or "invalid findings")},
         )
         retry_ctx = _clone_fresh_context(ctx, max_tool_calls=max(0, int(task.budget.max_tool_calls)))
+        _seed_upstream_urls(retry_ctx, upstream_ledger, task.tools)
         escalated_model = model_factory("subagent_escalated")
         raw_result, calls_2, _ = await _run_attempt(
             task=task,
@@ -322,16 +470,20 @@ async def run_subagent(
             session=session,
             emit=emit,
             meter_standalone=meter_standalone,
+            upstream_ledger=upstream_ledger,
         )
         total_llm_calls += calls_2
         active_ctx = retry_ctx
 
     evidence = ledger_from_tool_context(active_ctx)
+    dropped_findings = 0
+    drop_reasons: dict[str, int] = {}
     if raw_result is None:
         final_result = FindingsV1(task_id=task.task_id, status="failed", findings=[], criteria=[])
     else:
-        ledger = {item.id: item for item in evidence}
-        verified = verify_findings(raw_result.findings, ledger)
+        combined_ledger = _with_upstream(evidence, upstream_ledger)
+        verified, drop_reasons, _samples = verify_findings_detailed(raw_result.findings, combined_ledger)
+        dropped_findings = len(raw_result.findings) - len(verified)
         final_result = raw_result.model_copy(update={"task_id": task.task_id, "findings": verified})
 
     await emit(
@@ -340,6 +492,8 @@ async def run_subagent(
             "task_id": task.task_id,
             "status": final_result.status,
             "verified_findings": len(final_result.findings),
+            "dropped_findings": dropped_findings,
+            "drop_reasons": drop_reasons,
             "escalated": escalated,
             "llm_calls": total_llm_calls,
         },

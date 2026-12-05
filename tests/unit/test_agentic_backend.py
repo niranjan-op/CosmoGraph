@@ -1691,7 +1691,9 @@ async def test_turn_return_contract_keys(monkeypatch):
     assert res["answer"] == "Hey! How can I help?"
 
 
-async def test_normal_mode_offers_no_web_tools(monkeypatch):
+# A saved SerpApi key alone must not turn web tools on outside the Web/Deep modes.
+@pytest.mark.parametrize("serp_key", [None, "serp-test-key"])
+async def test_normal_mode_offers_no_web_tools(monkeypatch, serp_key):
     from langchain_core.messages import AIMessage
     from tests.unit.fakes import ScriptedChatModel
 
@@ -1724,7 +1726,7 @@ async def test_normal_mode_offers_no_web_tools(monkeypatch):
         query="Hi",
         mode="managed",
         research_mode="quick",
-        serp_api_key=None,
+        serp_api_key=serp_key,
     )
 
     bound_names = {t.name for t in scripted.bound_tools}
@@ -1882,3 +1884,63 @@ async def test_rate_limit_after_retries_refunds_quota(monkeypatch):
 
     assert refunded == ["ev-429-1"]
     assert len(scripted.calls) == 3
+
+
+async def test_stream_turn_failure_persists_refund_despite_caller_rollback(monkeypatch):
+    """Streamed turns commit the quota reservation early; a failure must commit its own refund."""
+    from tests.unit.fakes import ScriptedChatModel
+
+    calls: list[str] = []
+
+    class RecordingSession:
+        async def execute(self, *_a, **_kw):
+            calls.append("execute")
+
+        async def commit(self):
+            calls.append("commit")
+
+        async def rollback(self):
+            calls.append("rollback")
+
+    async def fake_refund(_session, event_uuid):
+        calls.append(f"refund:{event_uuid}")
+
+    async def fake_finalize(_session, *, message_uuid, status, **_kw):
+        calls.append(f"finalize:{status}")
+
+    monkeypatch.setattr(agent, "compute_source_scope", lambda *a, **kw: _async_val(([], [], {})))
+    monkeypatch.setattr(agent, "assert_conversation_within_window_limit", lambda *a, **kw: _async_val({}))
+    monkeypatch.setattr(agent, "check_and_consume_quota", lambda *a, **kw: _async_val("ev-stream-1"))
+    monkeypatch.setattr(agent, "refund_usage_event", fake_refund)
+    monkeypatch.setattr(agent, "_finalize_ai_message", fake_finalize)
+    scripted = ScriptedChatModel(responses=[ValueError("boom")])
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "m"))
+
+    with pytest.raises(ValueError, match="boom"):
+        await agent.run_agentic_turn(
+            session=RecordingSession(),  # type: ignore[arg-type]
+            project_uuid="p1",
+            user_uuid="u1",
+            query="Hello",
+            convo_uuid="c1",
+            history=[{"role": "user", "content": "earlier"}],
+            mode="managed",
+            consume_quota=True,
+            existing_human_message_uuid="h1",
+            existing_ai_message_uuid="a1",
+        )
+
+    failure_tail = calls[calls.index("rollback"):]
+    assert failure_tail == ["rollback", "refund:ev-stream-1", "finalize:failed", "commit"]
+
+
+async def test_finalize_never_overwrites_a_terminal_message():
+    """A late Stop (or a late answered finalize on another replica) must not clobber a finished row."""
+    sent: list[str] = []
+
+    class SqlSession:
+        async def execute(self, stmt, _params=None):
+            sent.append(" ".join(str(stmt).split()))
+
+    await agent._finalize_ai_message(SqlSession(), message_uuid="a1", status="cancelled")  # type: ignore[arg-type]
+    assert "WHERE message_uuid = :m AND status IN ('pending', 'streaming')" in sent[0]

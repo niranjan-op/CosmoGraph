@@ -23,6 +23,7 @@ import {
   type ConversationMessageApiRecord,
   type ProjectDocumentRecord,
   type ProjectRecord,
+  type ResearchClarification,
   type ResearchEvent,
   type ResearchModelSet,
   type ResearchReport,
@@ -1038,12 +1039,27 @@ export interface ResearchRunLiveState {
   events: ResearchEvent[]
   wave: number
   tasks: Record<string, ResearchTaskProgress>
+  clarifications: ResearchClarification[]
   evidenceCount: number
   verifiedFindingsCount: number
   traceSteps: MessageTraceStep[]
   lastEventId: number
   streamConnected: boolean
   errorMessage?: string | null
+}
+
+function normalizeResearchClarifications(raw: unknown): ResearchClarification[] {
+  if (!Array.isArray(raw)) return []
+  const out: ResearchClarification[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const answer = String(rec.answer ?? '').trim()
+    if (!answer) continue
+    const question = String(rec.question ?? '').trim()
+    out.push({ question, answer })
+  }
+  return out
 }
 
 const TERMINAL_RESEARCH_STATUSES = new Set<ResearchRunStatus>([
@@ -1062,6 +1078,7 @@ export function createInitialResearchRunState(run: ResearchRun): ResearchRunLive
     events: [],
     wave: 0,
     tasks: {},
+    clarifications: normalizeResearchClarifications(run.clarifications),
     evidenceCount: run.report?.citations?.length ?? 0,
     verifiedFindingsCount: 0,
     traceSteps: [],
@@ -1089,11 +1106,14 @@ export function syncResearchRunSnapshot(
       }
     }
   }
+  const snapshotClarifications = normalizeResearchClarifications(run.clarifications)
   const reportCitationCount = run.report?.citations?.length ?? 0
   return {
     ...state,
     run,
     tasks: nextTasks,
+    clarifications:
+      snapshotClarifications.length > 0 ? snapshotClarifications : state.clarifications,
     evidenceCount: Math.max(state.evidenceCount, reportCitationCount),
   }
 }
@@ -1121,6 +1141,7 @@ export function applyResearchEventToState(
   const nextEvents = [...state.events, event]
   let wave = state.wave
   const tasks: Record<string, ResearchTaskProgress> = { ...state.tasks }
+  let clarifications = state.clarifications
   let evidenceCount = state.evidenceCount
   let verifiedFindingsCount = state.verifiedFindingsCount
   let traceSteps = state.traceSteps
@@ -1152,6 +1173,10 @@ export function applyResearchEventToState(
     case 'clarify_completed': {
       const skipped = Boolean(p.skipped)
       const count = Number(p.answer_count ?? 0)
+      const eventClarifications = normalizeResearchClarifications(p.clarifications)
+      if (eventClarifications.length > 0) {
+        clarifications = eventClarifications
+      }
       traceSteps = upsertTraceStep(traceSteps, {
         id: 'dr-clarify',
         kind: 'reasoning',
@@ -1451,6 +1476,7 @@ export function applyResearchEventToState(
     events: nextEvents,
     wave,
     tasks,
+    clarifications,
     evidenceCount,
     verifiedFindingsCount,
     traceSteps,

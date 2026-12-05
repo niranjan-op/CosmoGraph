@@ -550,3 +550,56 @@ async def test_generate_project_artifact_never_retrieves_unticked_documents(monk
 
     assert seen["scope_args"][1] == convo_id
     assert seen["excluded"] == ["doc-secret"]
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        (["ok", "cancelled"], "JobCancelledError"),  # Stop clicked mid-run: handler task is cancelled
+        (["lost"], "LeaseLostError"),  # job was reaped: stop without touching the row
+    ],
+)
+async def test_heartbeat_stops_long_handler_on_cancel_or_lost_lease(monkeypatch, states, expected):
+    from src.kc.core.config import settings
+    from src.kc.worker import runner
+
+    monkeypatch.setattr(settings, "worker_heartbeat_seconds", 0.01)
+    beats: list[str] = []
+
+    async def fake_renew(_job_id, _worker_id):
+        state = states[min(len(beats), len(states) - 1)]
+        beats.append(state)
+        return state
+
+    monkeypatch.setattr(runner, "renew_lease", fake_renew)
+    handler_cancelled = asyncio.Event()
+
+    async def never_ending_handler(_job):
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            handler_cancelled.set()
+            raise
+
+    with pytest.raises(Exception) as exc_info:
+        await runner._run_with_heartbeat(never_ending_handler, {"job_id": "j1"}, "w1")
+    assert type(exc_info.value).__name__ == expected
+    assert handler_cancelled.is_set()
+    assert beats == states
+
+
+async def test_heartbeat_returns_normally_when_handler_finishes(monkeypatch):
+    from src.kc.core.config import settings
+    from src.kc.worker import runner
+
+    monkeypatch.setattr(settings, "worker_heartbeat_seconds", 0.01)
+
+    async def fake_renew(_job_id, _worker_id):
+        return "ok"
+
+    monkeypatch.setattr(runner, "renew_lease", fake_renew)
+
+    async def short_handler(_job):
+        await asyncio.sleep(0.05)  # outlives several heartbeats
+
+    await runner._run_with_heartbeat(short_handler, {"job_id": "j1"}, "w1")

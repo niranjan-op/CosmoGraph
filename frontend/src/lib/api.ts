@@ -595,6 +595,11 @@ export type PendingInterrupt =
       type: 'keys_required'
     }
 
+export interface ResearchClarification {
+  question: string
+  answer: string
+}
+
 export interface ResearchRun {
   run_uuid: string
   project_uuid: string
@@ -607,6 +612,7 @@ export interface ResearchRun {
   web_enabled: boolean
   source_scope: string[]
   pending_interrupt: PendingInterrupt | null
+  clarifications?: ResearchClarification[]
   report: ResearchReport | null
   stop_reason: string | null
   approved_at: string | null

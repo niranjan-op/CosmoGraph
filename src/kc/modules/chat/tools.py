@@ -46,6 +46,7 @@ class TurnToolContext:
     use_graph: bool = True
     docs_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
     max_tool_calls: int | None = None
+    tool_limits_override: dict[str, int] | None = None
     enforce_empty_scope: bool = True
     # Mutable outputs populated during the turn
     shown_chunks: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -356,7 +357,10 @@ def _check_caps(ctx: TurnToolContext, *, tool_name: str, bucket: str) -> str | N
     )
     if ctx.total_calls >= turn_cap:
         return f"LIMIT_REACHED: {tool_name} may be called at most {turn_cap} total tool calls this turn"
-    bucket_cap = int(settings.agent_tool_limits.get(bucket, turn_cap))
+    if ctx.tool_limits_override is not None:
+        bucket_cap = int(ctx.tool_limits_override.get(bucket, turn_cap))
+    else:
+        bucket_cap = int(settings.agent_tool_limits.get(bucket, turn_cap))
     if ctx.calls_by_tool[bucket] >= bucket_cap:
         return f"LIMIT_REACHED: {tool_name} may be called at most {bucket_cap} times this turn"
     return None
