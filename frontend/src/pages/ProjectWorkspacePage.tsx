@@ -179,6 +179,8 @@ import {
   deleteProjectInviteApi,
   enqueueArtifactGenerationApi,
   exportArtifactApi,
+  exportResearchRunApi,
+  extractTemporaryFileApi,
   fetchArtifactDetailApi,
   fetchConversationDetailApi,
   fetchConversationsApi,
@@ -200,12 +202,15 @@ import {
   updateProjectApi,
   updateProjectDescriptionApi,
   updateSearchLimitsApi,
+  validateUploadFile,
   type ArtifactDetailRecord,
   type ArtifactExportFormat,
   type ArtifactRecord,
   type DocumentChunkRecord,
+  type EphemeralAttachmentPayload,
   type JobStatusRecord,
   type ModelSetsResponse,
+  type ResearchExportOptions,
   type ResearchModelSet,
   type ResearchRespondPayload,
   type ResearchRun,
@@ -259,6 +264,7 @@ import {
 import {
   MODELS,
   getResearchSuiteById,
+  modelSupportsVision,
   type ModelSuiteId,
 } from '../lib/modelCatalog'
 import { cn } from '../lib/utils'
@@ -711,6 +717,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
   )
 
 
+  const TRAINING_NOTICE_DONT_ASK_KEY = 'kc_training_notice_dont_ask_again'
+
+  const isTrainingNoticePermanentlyDismissed = (): boolean => {
+    try {
+      return window.localStorage.getItem(TRAINING_NOTICE_DONT_ASK_KEY) === '1'
+    } catch {
+      return false
+    }
+  }
+
   // Prompt composer & AI Elements controls
   const [promptInput, setPromptInput] = useState('')
   const [selectedModel, setSelectedModel] = useState<string>(MODELS[0].id)
@@ -718,14 +734,39 @@ export function ProjectWorkspacePage(): React.ReactElement {
     id: string
     label: string
   } | null>(null)
+  const [dontAskTrainingAgain, setDontAskTrainingAgain] = useState(false)
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
+
+  const openTrainingWarning = (target: { id: string; label: string }): void => {
+    if (isTrainingNoticePermanentlyDismissed()) return
+    setDontAskTrainingAgain(false)
+    setTrainingWarningModel(target)
+  }
+
+  const dismissTrainingWarning = (): void => {
+    if (trainingWarningModel) {
+      try {
+        window.sessionStorage.setItem(
+          `kc_training_notice_ack:${trainingWarningModel.id}`,
+          '1',
+        )
+        if (dontAskTrainingAgain) {
+          window.localStorage.setItem(TRAINING_NOTICE_DONT_ASK_KEY, '1')
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setDontAskTrainingAgain(false)
+    setTrainingWarningModel(null)
+  }
 
   const handleSelectModel = (modelId: string): void => {
     setSelectedModel(modelId)
     const meta = MODELS.find((m) => m.id === modelId)
     const usesTraining = meta?.usesDataForTraining ?? modelId.endsWith(':free')
-    if (usesTraining) {
-      setTrainingWarningModel({
+    if (usesTraining && !isTrainingNoticePermanentlyDismissed()) {
+      openTrainingWarning({
         id: modelId,
         label: meta?.label ?? modelId,
       })
@@ -737,16 +778,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
   useEffect(() => {
     const meta = MODELS.find((m) => m.id === selectedModel)
     const usesTraining = meta?.usesDataForTraining ?? selectedModel.endsWith(':free')
-    if (!usesTraining) return
+    if (!usesTraining || isTrainingNoticePermanentlyDismissed()) return
     try {
       const ackKey = `kc_training_notice_ack:${selectedModel}`
       if (window.sessionStorage.getItem(ackKey)) return
-      setTrainingWarningModel({
+      openTrainingWarning({
         id: selectedModel,
         label: meta?.label ?? selectedModel,
       })
     } catch {
-      setTrainingWarningModel({
+      openTrainingWarning({
         id: selectedModel,
         label: meta?.label ?? selectedModel,
       })
@@ -763,6 +804,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [modelSetOverrides, setModelSetOverrides] =
     useState<ModelSetsResponse | null>(null)
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([])
+  const [pendingChatFiles, setPendingChatFiles] = useState<File[]>([])
+  const [extractingTempAttachments, setExtractingTempAttachments] = useState(false)
   const [sendingMessage, setSendingMessage] = useState(false)
   const [stoppingMessage, setStoppingMessage] = useState(false)
   const [compactingConvo, setCompactingConvo] = useState(false)
@@ -1383,19 +1426,19 @@ export function ProjectWorkspacePage(): React.ReactElement {
               ...prev,
               ...(apiDocs !== null
                 ? {
-                    documents: [
-                      ...apiDocs.map(mapApiDocumentToWorkspace),
-                      ...prev.documents.filter((d) => d.project_uuid !== projectId),
-                    ],
-                  }
+                  documents: [
+                    ...apiDocs.map(mapApiDocumentToWorkspace),
+                    ...prev.documents.filter((d) => d.project_uuid !== projectId),
+                  ],
+                }
                 : {}),
               ...(apiConvos !== null
                 ? {
-                    conversations: [
-                      ...apiConvos.map(mapApiConversationToWorkspace),
-                      ...prev.conversations.filter((c) => c.project_uuid !== projectId),
-                    ],
-                  }
+                  conversations: [
+                    ...apiConvos.map(mapApiConversationToWorkspace),
+                    ...prev.conversations.filter((c) => c.project_uuid !== projectId),
+                  ],
+                }
                 : {}),
             }))
           }
@@ -1426,7 +1469,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     }
                   }
                 })
-                .catch(() => {})
+                .catch(() => { })
             }
             prevArtifactJobCountRef.current = nextArtifactCount
             setActiveJobs(jobs)
@@ -1553,11 +1596,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
         conversations: prev.conversations.map((c) =>
           c.convo_uuid === activeConversation.convo_uuid
             ? {
-                ...c,
-                summary: res.summary ?? c.summary ?? null,
-                compacted_message_count: res.compacted_message_count,
-                compacted_at: res.compacted_at ?? c.compacted_at ?? null,
-              }
+              ...c,
+              summary: res.summary ?? c.summary ?? null,
+              compacted_message_count: res.compacted_message_count,
+              compacted_at: res.compacted_at ?? c.compacted_at ?? null,
+            }
             : c,
         ),
       }))
@@ -1866,10 +1909,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   // Upload documents (`POST /upload` enqueues ALL files immediately onto Postgres jobs queue so refresh never drops files)
   const handleUploadFiles = async (
-    files: FileList | null,
+    files: FileList | File[] | null,
     attachToComposer = false,
   ): Promise<void> => {
-    if (!files || files.length === 0 || !project) return
+    const fileArr = files ? Array.from(files) : []
+    if (fileArr.length === 0 || !project) return
     setUploadingDoc(true)
     setUploadBanner(null)
 
@@ -1877,7 +1921,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       const { uploaded, errors } = await enqueueWorkspaceDocuments(
         user?.idToken,
         project.project_uuid,
-        Array.from(files),
+        fileArr,
         (statusText) => setUploadBanner({ kind: 'ok', text: statusText }),
       )
 
@@ -1935,6 +1979,102 @@ export function ProjectWorkspacePage(): React.ReactElement {
     } finally {
       setUploadingDoc(false)
     }
+  }
+
+  // Prompt user before ingesting chat attachments (temporary chat-only vs permanent Knowledge Base ingest)
+  const handlePromptChatAttachments = (files: FileList | null): void => {
+    if (!files || files.length === 0 || !project) return
+    const valid: File[] = []
+    const errors: string[] = []
+    for (const file of Array.from(files)) {
+      const err = validateUploadFile(file)
+      if (err) {
+        errors.push(err)
+      } else {
+        valid.push(file)
+      }
+    }
+    if (errors.length > 0) {
+      setWorkspaceError(errors.join(' '))
+    }
+    if (valid.length > 0) {
+      setPendingChatFiles(valid)
+    }
+  }
+
+  const handleAttachTemporaryFiles = async (files: File[]): Promise<void> => {
+    if (files.length === 0 || !project) return
+    setPendingChatFiles([])
+    setExtractingTempAttachments(true)
+    setWorkspaceError(null)
+    try {
+      const token = getEffectiveIdToken(user?.idToken)
+      const staged: StagedAttachment[] = []
+      const errors: string[] = []
+      for (const file of files) {
+        const ext = file.name.includes('.')
+          ? `.${file.name.split('.').pop()?.toLowerCase() ?? ''}`
+          : ''
+        try {
+          if (ext === '.txt' || ext === '.md' || ext === '.csv') {
+            const rawText = (await file.text()).trim().slice(0, 16000)
+            staged.push({
+              id: `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              name: file.name,
+              size_bytes: file.size,
+              temporary: true,
+              content: rawText || `[Empty text file: ${file.name}]`,
+            })
+          } else if (ext === '.png' || ext === '.jpg' || ext === '.jpeg') {
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader()
+              reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+              reader.onerror = () => reject(new Error(`Could not read image ${file.name}.`))
+              reader.readAsDataURL(file)
+            })
+            if (!dataUrl.startsWith('data:image/')) {
+              throw new Error(`Could not encode image ${file.name}.`)
+            }
+            staged.push({
+              id: `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              name: file.name,
+              size_bytes: file.size,
+              temporary: true,
+              image_data_url: dataUrl,
+              raw_file: file,
+            })
+          } else {
+            if (!token) {
+              throw new Error('Authentication required to read attached file.')
+            }
+            const extracted = await extractTemporaryFileApi(token, project.project_uuid, file)
+            staged.push({
+              id: `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              name: extracted.name || file.name,
+              size_bytes: extracted.size_bytes ?? file.size,
+              temporary: true,
+              content: extracted.content || `[No extractable text in ${file.name}]`,
+            })
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : `Could not read ${file.name}.`)
+        }
+      }
+      if (staged.length > 0) {
+        setStagedAttachments((prev) => [...prev, ...staged])
+      }
+      if (errors.length > 0) {
+        setWorkspaceError(errors.join(' '))
+      }
+    } finally {
+      setExtractingTempAttachments(false)
+    }
+  }
+
+  const handleConfirmIngestChatFiles = (): void => {
+    const filesToIngest = [...pendingChatFiles]
+    setPendingChatFiles([])
+    void handleUploadFiles(filesToIngest, true)
   }
 
   const handleCancelBackgroundJob = async (jobId: string): Promise<void> => {
@@ -2135,21 +2275,21 @@ export function ProjectWorkspacePage(): React.ReactElement {
       if (!data) return
       const citations = Array.isArray(data.citation_details)
         ? data.citation_details.map((cit, idx) => ({
-            citation_id: cit.citation_id || `cit-${idx + 1}`,
-            source_kind: (cit.source_kind === 'node' ? 'chunk' : cit.source_kind) as 'chunk' | 'url',
-            source_id: cit.source_id,
-            doc_uuid: cit.doc_uuid ?? undefined,
-            filename: cit.filename || 'Document Source',
-            heading_path: cit.heading_path || 'Retrieved Section',
-            page_label: cit.page_label || 'p. 1, ¶ 1',
-            page_start: cit.page_start,
-            page_end: cit.page_end,
-            para_start: cit.para_start,
-            para_end: cit.para_end,
-            excerpt: cit.excerpt || '',
-            rank: cit.rank || idx + 1,
-            score: cit.score || 'Verified',
-          }))
+          citation_id: cit.citation_id || `cit-${idx + 1}`,
+          source_kind: (cit.source_kind === 'node' ? 'chunk' : cit.source_kind) as 'chunk' | 'url',
+          source_id: cit.source_id,
+          doc_uuid: cit.doc_uuid ?? undefined,
+          filename: cit.filename || 'Document Source',
+          heading_path: cit.heading_path || 'Retrieved Section',
+          page_label: cit.page_label || 'p. 1, ¶ 1',
+          page_start: cit.page_start,
+          page_end: cit.page_end,
+          para_start: cit.para_start,
+          para_end: cit.para_end,
+          excerpt: cit.excerpt || '',
+          rank: cit.rank || idx + 1,
+          score: cit.score || 'Verified',
+        }))
         : []
       const aiMsg: WorkspaceMessage = {
         ...inFlightMsg,
@@ -2174,10 +2314,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
         ...prev,
         conversations: nextGeneratedTitle
           ? prev.conversations.map((c) =>
-              c.convo_uuid === targetConvoUuid
-                ? { ...c, title: nextGeneratedTitle, updated_at: new Date().toISOString() }
-                : c,
-            )
+            c.convo_uuid === targetConvoUuid
+              ? { ...c, title: nextGeneratedTitle, updated_at: new Date().toISOString() }
+              : c,
+          )
           : prev.conversations,
         messages: [
           ...prev.messages.filter((m) => m.message_uuid !== aiMsg.message_uuid),
@@ -2302,21 +2442,21 @@ export function ProjectWorkspacePage(): React.ReactElement {
           messages: prev.messages.map((m) =>
             m.research_run_uuid === runUuid
               ? {
-                  ...m,
-                  content: reportText || m.content,
-                  status:
-                    latest.status === 'completed'
-                      ? 'answered'
-                      : latest.status === 'cancelled'
-                        ? 'cancelled'
-                        : latest.status === 'failed'
-                          ? 'failed'
-                          : 'streaming',
-                  citations: latest.report
-                    ? formatResearchReportCitations(latest.report, prev.documents)
-                    : m.citations,
-                  trace_steps: nextState.traceSteps,
-                }
+                ...m,
+                content: reportText || m.content,
+                status:
+                  latest.status === 'completed'
+                    ? 'answered'
+                    : latest.status === 'cancelled'
+                      ? 'cancelled'
+                      : latest.status === 'failed'
+                        ? 'failed'
+                        : 'streaming',
+                citations: latest.report
+                  ? formatResearchReportCitations(latest.report, prev.documents)
+                  : m.citations,
+                trace_steps: nextState.traceSteps,
+              }
               : m,
           ),
         }))
@@ -2326,6 +2466,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
             .catch(() => {
               // Non-fatal usage refresh
             })
+          if (latest.status === 'completed' && latest.report?.artifact_uuid) {
+            void fetchProjectArtifactsApi(token, targetProjectUuid)
+              .then((fresh) => setProjectArtifacts(fresh))
+              .catch(() => {
+                // Non-fatal artifact refresh
+              })
+          }
         }
       },
     })
@@ -2345,7 +2492,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   const handleSelectResearchSuite = (suite: ModelSuiteId): void => {
     setSelectedResearchSuite(suite)
-    if (suite === 'nvidia') {
+    if (suite === 'nvidia' && !isTrainingNoticePermanentlyDismissed()) {
       const ackKey = 'kc_training_notice_ack:suite-nvidia'
       let acked = false
       try {
@@ -2354,7 +2501,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         acked = false
       }
       if (!acked) {
-        setTrainingWarningModel({
+        openTrainingWarning({
           id: 'suite-nvidia',
           label: 'NVIDIA Suite (Free OpenRouter models)',
         })
@@ -2501,6 +2648,33 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
+  const handleExportResearchReport = async (
+    runUuid: string,
+    format: ArtifactExportFormat,
+    options?: ResearchExportOptions,
+  ): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      throw new Error('Authentication required to download Deep Research report.')
+    }
+    const { blob, filename } = await exportResearchRunApi(
+      token,
+      project.project_uuid,
+      runUuid,
+      format,
+      options,
+    )
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+  }
+
   // Send message to agent
   const handleSendMessage = async (overridePrompt?: string): Promise<void> => {
     const text = (overridePrompt ?? promptInput).trim()
@@ -2615,6 +2789,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
         orbOriginRectRef.current = emptyOrbRef.current.getBoundingClientRect()
       }
 
+      const currentStaged = [...stagedAttachments]
+      const ephemeralAttachments: EphemeralAttachmentPayload[] = currentStaged
+        .filter(
+          (a) =>
+            a.temporary &&
+            ((typeof a.content === 'string' && a.content.trim().length > 0) ||
+              (typeof a.image_data_url === 'string' && a.image_data_url.startsWith('data:image/'))),
+        )
+        .map((a) => ({
+          name: a.name,
+          ...(a.content?.trim() ? { content: a.content.trim() } : {}),
+          ...(a.image_data_url ? { image_data_url: a.image_data_url } : {}),
+        }))
+      const attachedDocNames: string[] = currentStaged
+        .filter((a) => !a.temporary && a.name.trim().length > 0)
+        .map((a) => a.name.trim())
+
       const humanMessage: WorkspaceMessage = {
         message_uuid: optimisticHumanUuid,
         convo_uuid: activeConvoId,
@@ -2631,7 +2822,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
         source_scope: currentAllowedDocUuids,
         citations: [],
         trace_steps: [],
-        attachments: stagedAttachments.length > 0 ? [...stagedAttachments] : undefined,
+        attachments:
+          currentStaged.length > 0
+            ? currentStaged.map(({ id, name, size_bytes }) => ({ id, name, size_bytes }))
+            : undefined,
         created_at: nowIso,
       }
 
@@ -2678,11 +2872,35 @@ export function ProjectWorkspacePage(): React.ReactElement {
           executionMode === 'byok'
             ? (selectedModel.startsWith('gemini') ? 'gemini' : 'nvidia')
             : selectedResearchSuite!
+        let researchQuestion = text
+        if (ephemeralAttachments.length > 0) {
+          const resolvedTempBlocks: string[] = []
+          for (const item of currentStaged.filter((a) => a.temporary)) {
+            if (item.content?.trim()) {
+              resolvedTempBlocks.push(`--- ${item.name} ---\n${item.content.trim()}`)
+            } else if (item.raw_file) {
+              try {
+                const extracted = await extractTemporaryFileApi(token, project.project_uuid, item.raw_file)
+                if (extracted.content.trim()) {
+                  resolvedTempBlocks.push(`--- ${item.name} ---\n${extracted.content.trim()}`)
+                }
+              } catch {
+                // Non-fatal: continue with remaining context
+              }
+            }
+          }
+          const tempHeader = '\n\n[Temporary attached file context — not ingested to KB]\n'
+          const budget = Math.max(0, 7900 - text.length - tempHeader.length)
+          if (budget > 80 && resolvedTempBlocks.length > 0) {
+            const tempBody = resolvedTempBlocks.join('\n\n').slice(0, budget)
+            researchQuestion = `${text}${tempHeader}${tempBody}`
+          }
+        }
         const createdRun = await createResearchRunApi(
           token,
           project.project_uuid,
           {
-            question: text,
+            question: researchQuestion,
             convo_uuid: activeConvoId,
             model_set: modelSet,
             mode: executionMode,
@@ -2743,6 +2961,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
         model: effectiveModel,
         effort: selectedEffort,
         researchMode,
+        ephemeralAttachments: ephemeralAttachments.length > 0 ? ephemeralAttachments : undefined,
+        attachedDocNames: attachedDocNames.length > 0 ? attachedDocNames : undefined,
         signal: abortController.signal,
         onInit: (init) => {
           activeTurnRef.current = {
@@ -2785,7 +3005,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
       const generatedTitle =
         typeof response.conversationTitle === 'string' &&
-        response.conversationTitle.trim()
+          response.conversationTitle.trim()
           ? response.conversationTitle.trim()
           : null
 
@@ -2794,26 +3014,26 @@ export function ProjectWorkspacePage(): React.ReactElement {
         conversations: prev.conversations.map((c) =>
           c.convo_uuid === activeConvoId
             ? {
-                ...c,
-                title: generatedTitle || c.title,
-                summary:
-                  response.compaction?.summary !== undefined
-                    ? response.compaction.summary
-                    : c.summary,
-                compacted_message_count:
-                  response.window?.compacted_message_count ??
-                  response.compaction?.compacted_message_count ??
-                  c.compacted_message_count ??
-                  0,
-                compacted_at:
-                  response.compaction?.compacted_at ?? c.compacted_at ?? null,
-                message_count:
-                  response.window?.message_count ??
-                  (c.message_count ?? conversationMessages.length) + 2,
-                max_messages:
-                  response.window?.max_messages ?? c.max_messages ?? 200,
-                updated_at: new Date().toISOString(),
-              }
+              ...c,
+              title: generatedTitle || c.title,
+              summary:
+                response.compaction?.summary !== undefined
+                  ? response.compaction.summary
+                  : c.summary,
+              compacted_message_count:
+                response.window?.compacted_message_count ??
+                response.compaction?.compacted_message_count ??
+                c.compacted_message_count ??
+                0,
+              compacted_at:
+                response.compaction?.compacted_at ?? c.compacted_at ?? null,
+              message_count:
+                response.window?.message_count ??
+                (c.message_count ?? conversationMessages.length) + 2,
+              max_messages:
+                response.window?.max_messages ?? c.max_messages ?? 200,
+              updated_at: new Date().toISOString(),
+            }
             : c,
         ),
         messages: [
@@ -3107,7 +3327,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
             (j) => j.type === 'artifact',
           ).length
         })
-        .catch(() => {})
+        .catch(() => { })
     } catch (err) {
       setArtifactBanner({
         kind: 'err',
@@ -4114,8 +4334,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       <span className="text-lg font-semibold tabular-nums text-foreground">
                         {formatCompactNumber(
                           usageSummary?.totals?.llm_total_tokens ??
-                            usageSummary?.daily_used.llm_total_tokens ??
-                            0,
+                          usageSummary?.daily_used.llm_total_tokens ??
+                          0,
                         )}
                       </span>
                       <span className="text-xs text-foreground/65 tabular-nums">
@@ -4142,7 +4362,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       <span className="text-xs text-foreground/65 tabular-nums">
                         Total: {formatCompactNumber(
                           (usageSummary?.totals?.web_searches ?? 0) +
-                            (usageSummary?.totals?.serp_searches ?? 0),
+                          (usageSummary?.totals?.serp_searches ?? 0),
                         )}
                       </span>
                     </div>
@@ -4771,265 +4991,265 @@ export function ProjectWorkspacePage(): React.ReactElement {
           theme={store.theme}
           asideClassName="flex w-72 shrink-0 flex-col border-r border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs"
         >
-            <div className="flex flex-col gap-2 border-b border-border bg-muted/30 p-3">
-              {/* Search Bar with Search Icon */}
-              <div className="relative">
-                <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  type="text"
-                  placeholder="Search conversations..."
-                  value={convoSearchQuery}
-                  onChange={(e) => setConvoSearchQuery(e.target.value)}
-                  className="h-9 pl-8 pr-7 text-base sm:h-8 sm:text-xs bg-card/70 border-border/80 text-foreground placeholder:text-muted-foreground/70 focus-visible:bg-card focus-visible:border-primary/50"
-                />
-                {convoSearchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setConvoSearchQuery('')}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                    aria-label="Clear search"
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                )}
-              </div>
+          <div className="flex flex-col gap-2 border-b border-border bg-muted/30 p-3">
+            {/* Search Bar with Search Icon */}
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                type="text"
+                placeholder="Search conversations..."
+                value={convoSearchQuery}
+                onChange={(e) => setConvoSearchQuery(e.target.value)}
+                className="h-9 pl-8 pr-7 text-base sm:h-8 sm:text-xs bg-card/70 border-border/80 text-foreground placeholder:text-muted-foreground/70 focus-visible:bg-card focus-visible:border-primary/50"
+              />
+              {convoSearchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setConvoSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  aria-label="Clear search"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              )}
+            </div>
 
-              {/* Visibility Filter (All / Shared / Private) */}
-              <div
-                role="tablist"
-                aria-label="Filter conversations by visibility"
-                className="grid grid-cols-3 gap-0.5 rounded-lg border border-border/80 bg-card/50 p-0.5"
-              >
-                {(
-                  [
-                    { id: 'all', label: 'All' },
-                    { id: 'shared', label: 'Shared' },
-                    { id: 'private', label: 'Private' },
-                  ] as const
-                ).map((tab) => {
-                  const isActive = convoVisibilityFilter === tab.id
+            {/* Visibility Filter (All / Shared / Private) */}
+            <div
+              role="tablist"
+              aria-label="Filter conversations by visibility"
+              className="grid grid-cols-3 gap-0.5 rounded-lg border border-border/80 bg-card/50 p-0.5"
+            >
+              {(
+                [
+                  { id: 'all', label: 'All' },
+                  { id: 'shared', label: 'Shared' },
+                  { id: 'private', label: 'Private' },
+                ] as const
+              ).map((tab) => {
+                const isActive = convoVisibilityFilter === tab.id
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    data-compact-target="true"
+                    data-testid={`kc-convo-filter-${tab.id}`}
+                    onClick={() => setConvoVisibilityFilter(tab.id)}
+                    className={cn(
+                      'rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                      isActive
+                        ? 'bg-secondary text-foreground shadow-2xs'
+                        : 'text-muted-foreground hover:text-foreground',
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* New chat button */}
+            <button
+              type="button"
+              onClick={() => {
+                handleStartNewConversation()
+                if (!isDesktopLayout) setMobileLeftOpen(false)
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg border border-border/90 bg-card/80 px-3 py-2 text-left font-sans text-[13.5px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label="New chat"
+              title="New chat"
+              data-testid="kc-new-chat-btn"
+            >
+              <MessageSquarePlusIcon className="size-4 shrink-0 text-primary" />
+              <span>New chat</span>
+            </button>
+          </div>
+
+          {/* Conversation Thread List */}
+          <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-2">
+            {filteredConversations.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-muted-foreground">
+                {convoSearchQuery.trim()
+                  ? `No conversations match "${convoSearchQuery}".`
+                  : convoVisibilityFilter === 'private'
+                    ? 'No private conversations yet.'
+                    : convoVisibilityFilter === 'shared'
+                      ? 'No shared conversations yet.'
+                      : 'No conversations yet. Start a new chat above.'}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {filteredConversations.map((convo) => {
+                  const isSelected =
+                    !isDraftConvo && convo.convo_uuid === activeConversation?.convo_uuid
+                  const isRenamingRow = renamingSidebarConvoUuid === convo.convo_uuid
+                  const isWorking =
+                    (sendingMessage &&
+                      (activeTurnRef.current?.convoUuid === convo.convo_uuid ||
+                        activeConvoUuid === convo.convo_uuid)) ||
+                    Boolean(convo.has_active_turn) ||
+                    activeJobs.some(
+                      (j) =>
+                        (j.type === 'research' || j.type === 'artifact') &&
+                        j.payload?.convo_uuid === convo.convo_uuid,
+                    )
+
                   return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={isActive}
-                      data-compact-target="true"
-                      data-testid={`kc-convo-filter-${tab.id}`}
-                      onClick={() => setConvoVisibilityFilter(tab.id)}
+                    <div
+                      key={convo.convo_uuid}
+                      data-working={isWorking ? 'true' : undefined}
                       className={cn(
-                        'rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                        isActive
-                          ? 'bg-secondary text-foreground shadow-2xs'
-                          : 'text-muted-foreground hover:text-foreground',
+                        'group relative flex items-center rounded-lg border px-2.5 py-2 text-left transition-colors',
+                        isSelected
+                          ? 'border-primary/50 bg-secondary text-foreground shadow-xs'
+                          : 'border-transparent hover:bg-sidebar-accent/70 text-muted-foreground hover:text-foreground',
                       )}
                     >
-                      {tab.label}
-                    </button>
+                      {isRenamingRow ? (
+                        <input
+                          type="text"
+                          value={convoTitleDraft}
+                          onChange={(e) => setConvoTitleDraft(e.target.value)}
+                          onBlur={() => void handleSaveConvoTitle(convo.convo_uuid)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              void handleSaveConvoTitle(convo.convo_uuid)
+                            } else if (e.key === 'Escape') {
+                              setRenamingSidebarConvoUuid(null)
+                            }
+                          }}
+                          autoFocus
+                          aria-label="Rename conversation"
+                          className="h-7 min-w-0 flex-1 rounded border border-border bg-card px-2 font-sans text-[13px] font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                        />
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setIsDraftConvo(false)
+                              setActiveConvoUuid(convo.convo_uuid)
+                              if (!isDesktopLayout) setMobileLeftOpen(false)
+                            }}
+                            className="flex min-w-0 flex-1 items-center gap-2 pr-8 text-left focus-visible:outline-none"
+                          >
+                            {isWorking ? (
+                              <Spinner
+                                className="size-3.5 shrink-0 text-primary"
+                                aria-label="Generating response"
+                              />
+                            ) : convo.visibility === 'private' ? (
+                              <LockIcon
+                                className="size-3.5 shrink-0 text-foreground/65"
+                                aria-label="Private conversation"
+                              />
+                            ) : null}
+                            <span className="flex min-w-0 flex-1 flex-col">
+                              <span className="truncate font-sans text-[13px] font-medium leading-snug text-foreground">
+                                {convo.title}
+                              </span>
+                              {isWorking && (
+                                <span className="text-[11px] leading-tight text-primary">
+                                  Generating…
+                                </span>
+                              )}
+                            </span>
+                          </button>
+
+                          <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center opacity-100 transition-opacity focus-within:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="icon-xs"
+                                  aria-label={`Options for ${convo.title}`}
+                                  title="More options"
+                                  data-testid={`kc-convo-menu-${convo.convo_uuid}`}
+                                  className="text-foreground/75 hover:bg-card hover:text-foreground"
+                                >
+                                  <MoreHorizontalIcon className="size-4" />
+                                </Button>
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent
+                                data-workspace-theme={store.theme}
+                                align="end"
+                                className="w-52 font-sans"
+                              >
+                                <DropdownMenuSub>
+                                  <DropdownMenuSubTrigger className="text-sm">
+                                    {convo.visibility === 'private' ? (
+                                      <LockIcon className="size-3.5 text-foreground/80" />
+                                    ) : (
+                                      <Share2Icon className="size-3.5 text-foreground/80" />
+                                    )}
+                                    <span className="flex-1">Visibility</span>
+                                    <span className="text-xs font-medium capitalize text-foreground/70">
+                                      {convo.visibility}
+                                    </span>
+                                  </DropdownMenuSubTrigger>
+                                  <DropdownMenuSubContent
+                                    data-workspace-theme={store.theme}
+                                    className="w-48 font-sans"
+                                  >
+                                    <DropdownMenuRadioGroup
+                                      value={convo.visibility}
+                                      onValueChange={(val) =>
+                                        void handleSetConversationVisibility(
+                                          convo,
+                                          val as ConversationVisibility,
+                                        )
+                                      }
+                                    >
+                                      <DropdownMenuRadioItem value="shared" className="text-sm">
+                                        <UsersIcon className="size-3.5 text-foreground/80" />
+                                        <span>Shared</span>
+                                      </DropdownMenuRadioItem>
+                                      <DropdownMenuRadioItem value="private" className="text-sm">
+                                        <LockIcon className="size-3.5 text-foreground/80" />
+                                        <span>Private</span>
+                                      </DropdownMenuRadioItem>
+                                    </DropdownMenuRadioGroup>
+                                  </DropdownMenuSubContent>
+                                </DropdownMenuSub>
+
+                                <DropdownMenuItem
+                                  onSelect={() => {
+                                    setConvoTitleDraft(convo.title)
+                                    setRenamingSidebarConvoUuid(convo.convo_uuid)
+                                  }}
+                                  className="text-sm"
+                                >
+                                  <PencilIcon className="size-3.5" />
+                                  <span>Rename</span>
+                                </DropdownMenuItem>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  onSelect={() =>
+                                    setPendingDelete({
+                                      kind: 'conversation',
+                                      id: convo.convo_uuid,
+                                      label: convo.title,
+                                    })
+                                  }
+                                  className="text-sm text-destructive focus:text-destructive"
+                                >
+                                  <Trash2Icon className="size-3.5" />
+                                  <span>Delete</span>
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          </div>
+                        </>
+                      )}
+                    </div>
                   )
                 })}
               </div>
-
-              {/* New chat button */}
-              <button
-                type="button"
-                onClick={() => {
-                  handleStartNewConversation()
-                  if (!isDesktopLayout) setMobileLeftOpen(false)
-                }}
-                className="flex w-full items-center gap-2.5 rounded-lg border border-border/90 bg-card/80 px-3 py-2 text-left font-sans text-[13.5px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                aria-label="New chat"
-                title="New chat"
-                data-testid="kc-new-chat-btn"
-              >
-                <MessageSquarePlusIcon className="size-4 shrink-0 text-primary" />
-                <span>New chat</span>
-              </button>
-            </div>
-
-            {/* Conversation Thread List */}
-            <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-2">
-              {filteredConversations.length === 0 ? (
-                <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-                  {convoSearchQuery.trim()
-                    ? `No conversations match "${convoSearchQuery}".`
-                    : convoVisibilityFilter === 'private'
-                      ? 'No private conversations yet.'
-                      : convoVisibilityFilter === 'shared'
-                        ? 'No shared conversations yet.'
-                        : 'No conversations yet. Start a new chat above.'}
-                </div>
-              ) : (
-                <div className="flex flex-col gap-0.5">
-                  {filteredConversations.map((convo) => {
-                    const isSelected =
-                      !isDraftConvo && convo.convo_uuid === activeConversation?.convo_uuid
-                    const isRenamingRow = renamingSidebarConvoUuid === convo.convo_uuid
-                    const isWorking =
-                      (sendingMessage &&
-                        (activeTurnRef.current?.convoUuid === convo.convo_uuid ||
-                          activeConvoUuid === convo.convo_uuid)) ||
-                      Boolean(convo.has_active_turn) ||
-                      activeJobs.some(
-                        (j) =>
-                          (j.type === 'research' || j.type === 'artifact') &&
-                          j.payload?.convo_uuid === convo.convo_uuid,
-                      )
-
-                    return (
-                      <div
-                        key={convo.convo_uuid}
-                        data-working={isWorking ? 'true' : undefined}
-                        className={cn(
-                          'group relative flex items-center rounded-lg border px-2.5 py-2 text-left transition-colors',
-                          isSelected
-                            ? 'border-primary/50 bg-secondary text-foreground shadow-xs'
-                            : 'border-transparent hover:bg-sidebar-accent/70 text-muted-foreground hover:text-foreground',
-                        )}
-                      >
-                        {isRenamingRow ? (
-                          <input
-                            type="text"
-                            value={convoTitleDraft}
-                            onChange={(e) => setConvoTitleDraft(e.target.value)}
-                            onBlur={() => void handleSaveConvoTitle(convo.convo_uuid)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                void handleSaveConvoTitle(convo.convo_uuid)
-                              } else if (e.key === 'Escape') {
-                                setRenamingSidebarConvoUuid(null)
-                              }
-                            }}
-                            autoFocus
-                            aria-label="Rename conversation"
-                            className="h-7 min-w-0 flex-1 rounded border border-border bg-card px-2 font-sans text-[13px] font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                          />
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setIsDraftConvo(false)
-                                setActiveConvoUuid(convo.convo_uuid)
-                                if (!isDesktopLayout) setMobileLeftOpen(false)
-                              }}
-                              className="flex min-w-0 flex-1 items-center gap-2 pr-8 text-left focus-visible:outline-none"
-                            >
-                              {isWorking ? (
-                                <Spinner
-                                  className="size-3.5 shrink-0 text-primary"
-                                  aria-label="Generating response"
-                                />
-                              ) : convo.visibility === 'private' ? (
-                                <LockIcon
-                                  className="size-3.5 shrink-0 text-foreground/65"
-                                  aria-label="Private conversation"
-                                />
-                              ) : null}
-                              <span className="flex min-w-0 flex-1 flex-col">
-                                <span className="truncate font-sans text-[13px] font-medium leading-snug text-foreground">
-                                  {convo.title}
-                                </span>
-                                {isWorking && (
-                                  <span className="text-[11px] leading-tight text-primary">
-                                    Generating…
-                                  </span>
-                                )}
-                              </span>
-                            </button>
-
-                            <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center opacity-100 transition-opacity focus-within:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    aria-label={`Options for ${convo.title}`}
-                                    title="More options"
-                                    data-testid={`kc-convo-menu-${convo.convo_uuid}`}
-                                    className="text-foreground/75 hover:bg-card hover:text-foreground"
-                                  >
-                                    <MoreHorizontalIcon className="size-4" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent
-                                  data-workspace-theme={store.theme}
-                                  align="end"
-                                  className="w-52 font-sans"
-                                >
-                                  <DropdownMenuSub>
-                                    <DropdownMenuSubTrigger className="text-sm">
-                                      {convo.visibility === 'private' ? (
-                                        <LockIcon className="size-3.5 text-foreground/80" />
-                                      ) : (
-                                        <Share2Icon className="size-3.5 text-foreground/80" />
-                                      )}
-                                      <span className="flex-1">Visibility</span>
-                                      <span className="text-xs font-medium capitalize text-foreground/70">
-                                        {convo.visibility}
-                                      </span>
-                                    </DropdownMenuSubTrigger>
-                                    <DropdownMenuSubContent
-                                      data-workspace-theme={store.theme}
-                                      className="w-48 font-sans"
-                                    >
-                                      <DropdownMenuRadioGroup
-                                        value={convo.visibility}
-                                        onValueChange={(val) =>
-                                          void handleSetConversationVisibility(
-                                            convo,
-                                            val as ConversationVisibility,
-                                          )
-                                        }
-                                      >
-                                        <DropdownMenuRadioItem value="shared" className="text-sm">
-                                          <UsersIcon className="size-3.5 text-foreground/80" />
-                                          <span>Shared</span>
-                                        </DropdownMenuRadioItem>
-                                        <DropdownMenuRadioItem value="private" className="text-sm">
-                                          <LockIcon className="size-3.5 text-foreground/80" />
-                                          <span>Private</span>
-                                        </DropdownMenuRadioItem>
-                                      </DropdownMenuRadioGroup>
-                                    </DropdownMenuSubContent>
-                                  </DropdownMenuSub>
-
-                                  <DropdownMenuItem
-                                    onSelect={() => {
-                                      setConvoTitleDraft(convo.title)
-                                      setRenamingSidebarConvoUuid(convo.convo_uuid)
-                                    }}
-                                    className="text-sm"
-                                  >
-                                    <PencilIcon className="size-3.5" />
-                                    <span>Rename</span>
-                                  </DropdownMenuItem>
-                                  <DropdownMenuSeparator />
-                                  <DropdownMenuItem
-                                    onSelect={() =>
-                                      setPendingDelete({
-                                        kind: 'conversation',
-                                        id: convo.convo_uuid,
-                                        label: convo.title,
-                                      })
-                                    }
-                                    className="text-sm text-destructive focus:text-destructive"
-                                  >
-                                    <Trash2Icon className="size-3.5" />
-                                    <span>Delete</span>
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-            </div>
+            )}
+          </div>
         </ResponsiveSidePanel>
 
         {/* CENTER PANEL: Agent Chatbot (shadcn AI Elements, zero Aurora UI) */}
@@ -5265,10 +5485,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                 <Bubble align="end" variant="secondary">
                                   <BubbleContent>{msg.content}</BubbleContent>
                                 </Bubble>
-                                <span className="self-end font-mono text-[10px] text-muted-foreground">
-                                  Scoped to {msg.source_scope.length} source
-                                  {msg.source_scope.length === 1 ? '' : 's'} · {msg.mode.toUpperCase()}
-                                </span>
+                                <div className="flex items-center justify-end gap-2 self-end">
+                                  <span className="font-mono text-[10px] text-muted-foreground">
+                                    Scoped to {msg.source_scope.length} source
+                                    {msg.source_scope.length === 1 ? '' : 's'} · {msg.mode.toUpperCase()}
+                                  </span>
+                                  {msg.content.trim() && (
+                                    <CopyButton
+                                      value={msg.content}
+                                      label="Copy"
+                                      copiedLabel="Copied"
+                                      showLabel
+                                      ariaLabel="Copy prompt"
+                                      data-testid="kc-copy-user-prompt-btn"
+                                      className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                    />
+                                  )}
+                                </div>
                               </MessageContent>
                             </Message>
                           </MessageScrollerItem>
@@ -5281,8 +5514,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       const isThinkingMsg = !linkedResearchState && msg.status === 'streaming'
                       const isResearchActivelyRunning = Boolean(
                         linkedResearchState &&
-                          !isResearchRunTerminal(linkedResearchState.run.status) &&
-                          !linkedResearchState.run.pending_interrupt,
+                        !isResearchRunTerminal(linkedResearchState.run.status) &&
+                        !linkedResearchState.run.pending_interrupt,
                       )
                       const isTokenStreaming = msg.message_uuid === streamingMessageUuid
 
@@ -5419,6 +5652,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                   onStop={handleStopResearchRun}
                                   onRefreshRun={handleRefreshResearchRun}
                                   onInspectCitation={handleInspectResearchCitation}
+                                  onExportReport={handleExportResearchReport}
                                 />
                               ) : (
                                 <>
@@ -5739,8 +5973,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
               setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
             }
             onUploadFiles={(files) => {
-              void handleUploadFiles(files, true)
+              handlePromptChatAttachments(files)
             }}
+            extractingAttachment={extractingTempAttachments}
             onSendMessage={() => {
               void handleSendMessage()
             }}
@@ -5798,702 +6033,702 @@ export function ProjectWorkspacePage(): React.ReactElement {
           theme={store.theme}
           asideClassName="flex w-80 shrink-0 flex-col border-l border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs sm:w-88"
         >
-            {/* Sidebar Segmented Toggle Header (`Sources | Artifacts`) */}
-            <div className="flex flex-col gap-2.5 border-b border-border bg-muted/25 px-3.5 py-3">
-              <div
-                role="tablist"
-                aria-label="Right sidebar mode"
-                className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-card/80 p-1"
+          {/* Sidebar Segmented Toggle Header (`Sources | Artifacts`) */}
+          <div className="flex flex-col gap-2.5 border-b border-border bg-muted/25 px-3.5 py-3">
+            <div
+              role="tablist"
+              aria-label="Right sidebar mode"
+              className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-card/80 p-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'sources'}
+                data-testid="kc-sidebar-tab-sources"
+                onClick={() => setRightSidebarTab('sources')}
+                className={cn(
+                  'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  rightSidebarTab === 'sources'
+                    ? 'bg-primary text-primary-foreground shadow-2xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightSidebarTab === 'sources'}
-                  data-testid="kc-sidebar-tab-sources"
-                  onClick={() => setRightSidebarTab('sources')}
+                <DatabaseIcon className="size-3.5" />
+                <span>Sources</span>
+                <span
                   className={cn(
-                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
                     rightSidebarTab === 'sources'
-                      ? 'bg-primary text-primary-foreground shadow-2xs'
-                      : 'text-muted-foreground hover:text-foreground',
+                      ? 'bg-primary-foreground/20 text-primary-foreground'
+                      : 'bg-muted text-foreground/80',
                   )}
                 >
-                  <DatabaseIcon className="size-3.5" />
-                  <span>Sources</span>
-                  <span
-                    className={cn(
-                      'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
-                      rightSidebarTab === 'sources'
-                        ? 'bg-primary-foreground/20 text-primary-foreground'
-                        : 'bg-muted text-foreground/80',
-                    )}
-                  >
-                    {projectDocuments.length}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightSidebarTab === 'artifacts'}
-                  data-testid="kc-sidebar-tab-artifacts"
-                  onClick={() => setRightSidebarTab('artifacts')}
+                  {projectDocuments.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightSidebarTab === 'artifacts'}
+                data-testid="kc-sidebar-tab-artifacts"
+                onClick={() => setRightSidebarTab('artifacts')}
+                className={cn(
+                  'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  rightSidebarTab === 'artifacts'
+                    ? 'bg-primary text-primary-foreground shadow-2xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {activeJobs.some((j) => j.type === 'artifact') ? (
+                  <Spinner className="size-3.5 shrink-0" />
+                ) : (
+                  <LayersIcon className="size-3.5" />
+                )}
+                <span>Artifacts</span>
+                <span
                   className={cn(
-                    'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
                     rightSidebarTab === 'artifacts'
-                      ? 'bg-primary text-primary-foreground shadow-2xs'
-                      : 'text-muted-foreground hover:text-foreground',
+                      ? 'bg-primary-foreground/20 text-primary-foreground'
+                      : 'bg-muted text-foreground/80',
                   )}
                 >
-                  {activeJobs.some((j) => j.type === 'artifact') ? (
-                    <Spinner className="size-3.5 shrink-0" />
-                  ) : (
-                    <LayersIcon className="size-3.5" />
-                  )}
-                  <span>Artifacts</span>
-                  <span
-                    className={cn(
-                      'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
-                      rightSidebarTab === 'artifacts'
-                        ? 'bg-primary-foreground/20 text-primary-foreground'
-                        : 'bg-muted text-foreground/80',
-                    )}
-                  >
-                    {projectArtifacts.length}
-                  </span>
-                </button>
-              </div>
+                  {projectArtifacts.length}
+                </span>
+              </button>
+            </div>
 
-              {rightSidebarTab === 'artifacts' && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate text-xs text-foreground/75">
-                    Generated workspace documents
-                  </span>
+            {rightSidebarTab === 'artifacts' && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 truncate text-xs text-foreground/75">
+                  Generated workspace documents
+                </span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  data-testid="kc-open-create-artifact-btn"
+                  onClick={() => setCreateArtifactDialogOpen(true)}
+                  className="h-7 shrink-0 px-2.5 text-xs font-medium"
+                >
+                  <PlusIcon data-icon="inline-start" />
+                  New Artifact
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {rightSidebarTab === 'sources' ? (
+            <>
+              {/* Upload Documents Dropzone (`POST /upload`) */}
+              <div className="border-b border-border p-3.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="sr-only"
+                  onChange={(e) => {
+                    void handleUploadFiles(e.target.files, false)
+                    e.target.value = ''
+                  }}
+                />
+
+                <div
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault()
+                    void handleUploadFiles(e.dataTransfer.files, false)
+                  }}
+                  className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/80 px-3.5 py-4 text-center transition-colors hover:border-primary/60 hover:bg-card"
+                >
+                  <div className="flex size-8 items-center justify-center rounded-md bg-muted text-primary">
+                    {uploadingDoc || hasInFlightDocs ? (
+                      <Spinner className="size-4" />
+                    ) : (
+                      <UploadIcon className="size-4" />
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-[13.5px] font-semibold text-foreground">
+                      Upload Source Documents
+                    </span>
+                    <span className="text-xs leading-relaxed text-foreground/75">
+                      {SUPPORTED_EXTENSIONS.join(', ')}
+                    </span>
+                    <span className="text-xs font-medium text-foreground/65">
+                      Max 5 MB
+                    </span>
+                  </div>
                   <Button
                     type="button"
                     variant="secondary"
-                    size="xs"
-                    data-testid="kc-open-create-artifact-btn"
-                    onClick={() => setCreateArtifactDialogOpen(true)}
-                    className="h-7 shrink-0 px-2.5 text-xs font-medium"
+                    size="sm"
+                    disabled={uploadingDoc}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="mt-1 h-8 px-3 text-xs font-medium"
                   >
                     <PlusIcon data-icon="inline-start" />
-                    New Artifact
+                    {uploadingDoc || hasInFlightDocs
+                      ? 'Preprocessing & chunking...'
+                      : 'Select Files'}
                   </Button>
                 </div>
-              )}
-            </div>
 
-            {rightSidebarTab === 'sources' ? (
-              <>
-                {/* Upload Documents Dropzone (`POST /upload`) */}
-                <div className="border-b border-border p-3.5">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    className="sr-only"
-                    onChange={(e) => {
-                      void handleUploadFiles(e.target.files, false)
-                      e.target.value = ''
-                    }}
-                  />
-
+                {uploadBanner && (
                   <div
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault()
-                      void handleUploadFiles(e.dataTransfer.files, false)
-                    }}
-                    className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/80 px-3.5 py-4 text-center transition-colors hover:border-primary/60 hover:bg-card"
+                    role="status"
+                    className={cn(
+                      'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
+                      uploadBanner.kind === 'ok'
+                        ? 'border-primary/30 bg-primary/10 text-foreground'
+                        : 'border-destructive/40 bg-destructive/10 text-destructive',
+                    )}
                   >
-                    <div className="flex size-8 items-center justify-center rounded-md bg-muted text-primary">
-                      {uploadingDoc || hasInFlightDocs ? (
-                        <Spinner className="size-4" />
-                      ) : (
-                        <UploadIcon className="size-4" />
-                      )}
+                    <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{uploadBanner.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setUploadBanner(null)}
+                      className="shrink-0 text-muted-foreground hover:text-foreground"
+                      aria-label="Dismiss upload message"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Source Selection Controls Header (`conversation_excluded_sources`) */}
+              <div className="flex items-center justify-between border-b border-border bg-muted/25 px-3.5 py-2">
+                <span className="text-xs font-medium text-foreground tabular-nums">
+                  Included: {includedDocuments.length} of {projectDocuments.length}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleSelectAllSources}
+                    disabled={excludedDocUuids.length === 0}
+                    className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
+                  >
+                    All
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleClearAllSources}
+                    disabled={includedDocuments.length === 0}
+                    className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
+                  >
+                    None
+                  </Button>
+                </div>
+              </div>
+
+              {/* Uploaded Documents List with Checkboxes */}
+              <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
+                {inFlightProjectDocuments.length > 0 && (
+                  <div
+                    data-testid="kc-sources-processing-queue"
+                    className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium text-primary">
+                      <span className="flex items-center gap-1.5">
+                        <Spinner className="size-3.5" />
+                        Processing ({inFlightProjectDocuments.length})
+                      </span>
+                      <span className="text-[11px] text-foreground/70">Background</span>
                     </div>
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      {inFlightProjectDocuments.map((doc) => {
+                        const matchingJob = activeJobs.find(
+                          (j) =>
+                            j.type === 'ingest' &&
+                            (j.doc_uuid === doc.doc_uuid ||
+                              j.payload?.doc_uuid === doc.doc_uuid),
+                        )
+                        const stageLabel =
+                          matchingJob?.stage ||
+                          matchingJob?.status ||
+                          doc.status
+                        const isCancelling = Boolean(
+                          matchingJob &&
+                          (cancellingJobId === matchingJob.job_id ||
+                            matchingJob.cancel_requested),
+                        )
+                        return (
+                          <div
+                            key={doc.doc_uuid}
+                            className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
+                          >
+                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                              <span
+                                title={doc.filename}
+                                className="truncate font-medium text-foreground"
+                              >
+                                {doc.filename}
+                              </span>
+                              <span className="text-[11px] capitalize text-foreground/70">
+                                {isCancelling
+                                  ? 'Cancelling...'
+                                  : stageLabel.replace(/_/g, ' ')}
+                              </span>
+                            </div>
+                            {matchingJob && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={isCancelling}
+                                onClick={() =>
+                                  void handleCancelBackgroundJob(
+                                    matchingJob.job_id,
+                                  )
+                                }
+                                className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              >
+                                Cancel
+                              </Button>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {projectDocuments.length === 0 &&
+                  inFlightProjectDocuments.length === 0 ? (
+                  <Empty className="border border-dashed border-border bg-card/30 py-8">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <FileTextIcon />
+                      </EmptyMedia>
+                      <EmptyTitle className="text-sm">No sources uploaded</EmptyTitle>
+                      <EmptyDescription className="text-xs">
+                        Upload PDFs, Markdown notes, tables, or architecture diagrams above to ground agent answers.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                ) : projectDocuments.length === 0 ? null : (
+                  <div
+                    role="group"
+                    aria-label="Uploaded source documents"
+                    className="flex min-w-0 flex-col gap-1.5"
+                  >
+                    {projectDocuments.map((doc) => {
+                      const isIncluded = !excludedDocUuids.includes(doc.doc_uuid)
+                      const checkboxId = `source-check-${doc.doc_uuid}`
+                      const DocIcon =
+                        doc.doc_kind === 'architecture_diagram' ||
+                          doc.doc_kind === 'photo' ||
+                          doc.doc_kind === 'screenshot'
+                          ? ImageIcon
+                          : doc.doc_kind === 'table'
+                            ? FileSpreadsheetIcon
+                            : FileTextIcon
+
+                      return (
+                        <div
+                          key={doc.doc_uuid}
+                          className={cn(
+                            'group relative flex w-full min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 transition-colors',
+                            isIncluded
+                              ? 'border-border/80 bg-card text-foreground hover:border-primary/50'
+                              : 'border-border/40 bg-muted/20 text-muted-foreground opacity-65 hover:opacity-95',
+                          )}
+                        >
+                          <Checkbox
+                            id={checkboxId}
+                            checked={isIncluded}
+                            onCheckedChange={(checked) =>
+                              handleToggleSourceDocument(
+                                doc.doc_uuid,
+                                checked === true,
+                              )
+                            }
+                            className="shrink-0"
+                          />
+                          <label
+                            htmlFor={checkboxId}
+                            title={doc.filename}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[13px] font-medium leading-snug text-foreground"
+                          >
+                            <DocIcon className="size-3.5 shrink-0 text-primary" />
+                            <span className="truncate">{doc.filename}</span>
+                          </label>
+
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() =>
+                              setPendingDelete({
+                                kind: 'document',
+                                id: doc.doc_uuid,
+                                label: doc.filename,
+                              })
+                            }
+                            aria-label={`Remove ${doc.filename}`}
+                            title="Delete document from Knowledge Base & Knowledge Graph"
+                            className="shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Sidebar Footer Quota Summary */}
+              <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
+                <div className="flex items-center justify-between tabular-nums">
+                  <span>Project Document Quota</span>
+                  <span className="font-medium text-foreground">
+                    {projectDocuments.length} / {project.max_docs} docs
+                  </span>
+                </div>
+              </div>
+            </>
+          ) : (
+            /* ARTIFACTS TAB PANEL */
+            <>
+              <div className="border-b border-border p-3.5">
+                <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/80 p-3.5">
+                  <div className="flex items-start justify-between gap-2">
                     <div className="flex flex-col gap-1">
                       <span className="text-[13.5px] font-semibold text-foreground">
-                        Upload Source Documents
+                        Project Artifacts
                       </span>
                       <span className="text-xs leading-relaxed text-foreground/75">
-                        {SUPPORTED_EXTENSIONS.join(', ')}
-                      </span>
-                      <span className="text-xs font-medium text-foreground/65">
-                        Max 5 MB
+                        Generate grounded documents in .txt, .md, .pdf, or .docx format. Download locally or add to your Knowledge Base.
                       </span>
                     </div>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={uploadingDoc}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="mt-1 h-8 px-3 text-xs font-medium"
-                    >
-                      <PlusIcon data-icon="inline-start" />
-                      {uploadingDoc || hasInFlightDocs
-                        ? 'Preprocessing & chunking...'
-                        : 'Select Files'}
-                    </Button>
+                    <FileCodeIcon className="size-4 shrink-0 text-primary" />
                   </div>
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    onClick={() => setCreateArtifactDialogOpen(true)}
+                    className="mt-0.5 h-8 w-full justify-center text-xs font-medium"
+                  >
+                    <SparklesIcon data-icon="inline-start" />
+                    Generate Artifact
+                  </Button>
+                </div>
 
-                  {uploadBanner && (
-                    <div
-                      role="status"
-                      className={cn(
-                        'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
-                        uploadBanner.kind === 'ok'
-                          ? 'border-primary/30 bg-primary/10 text-foreground'
-                          : 'border-destructive/40 bg-destructive/10 text-destructive',
-                      )}
-                    >
-                      <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{uploadBanner.text}</span>
+                {artifactBanner && (
+                  <div
+                    role="status"
+                    className={cn(
+                      'mt-2 flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
+                      artifactBanner.kind === 'ok'
+                        ? 'border-primary/30 bg-primary/10 text-foreground'
+                        : 'border-destructive/40 bg-destructive/10 text-destructive',
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
+                        {artifactBanner.text}
+                      </span>
                       <button
                         type="button"
-                        onClick={() => setUploadBanner(null)}
+                        onClick={() => setArtifactBanner(null)}
                         className="shrink-0 text-muted-foreground hover:text-foreground"
-                        aria-label="Dismiss upload message"
+                        aria-label="Dismiss artifact message"
                       >
                         <XIcon className="size-3.5" />
                       </button>
                     </div>
-                  )}
-                </div>
-
-                {/* Source Selection Controls Header (`conversation_excluded_sources`) */}
-                <div className="flex items-center justify-between border-b border-border bg-muted/25 px-3.5 py-2">
-                  <span className="text-xs font-medium text-foreground tabular-nums">
-                    Included: {includedDocuments.length} of {projectDocuments.length}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={handleSelectAllSources}
-                      disabled={excludedDocUuids.length === 0}
-                      className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
-                    >
-                      All
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={handleClearAllSources}
-                      disabled={includedDocuments.length === 0}
-                      className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
-                    >
-                      None
-                    </Button>
-                  </div>
-                </div>
-
-                {/* Uploaded Documents List with Checkboxes */}
-                <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
-                  {inFlightProjectDocuments.length > 0 && (
-                    <div
-                      data-testid="kc-sources-processing-queue"
-                      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
-                    >
-                      <div className="flex items-center justify-between text-xs font-medium text-primary">
-                        <span className="flex items-center gap-1.5">
-                          <Spinner className="size-3.5" />
-                          Processing ({inFlightProjectDocuments.length})
-                        </span>
-                        <span className="text-[11px] text-foreground/70">Background</span>
+                    {artifactBanner.artifact && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() =>
+                            void handleDownloadArtifact(
+                              artifactBanner.artifact!.uuid,
+                              artifactBanner.artifact!.format,
+                            )
+                          }
+                          className="h-7 px-2 text-xs font-medium"
+                        >
+                          <DownloadIcon data-icon="inline-start" />
+                          Download .{artifactBanner.artifact.format.toUpperCase()}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() =>
+                            void handlePreviewArtifact(artifactBanner.artifact!.uuid)
+                          }
+                          className="h-7 px-2 text-xs font-medium"
+                        >
+                          <EyeIcon data-icon="inline-start" />
+                          Preview
+                        </Button>
                       </div>
-                      <div className="flex min-w-0 flex-col gap-1.5">
-                        {inFlightProjectDocuments.map((doc) => {
-                          const matchingJob = activeJobs.find(
-                            (j) =>
-                              j.type === 'ingest' &&
-                              (j.doc_uuid === doc.doc_uuid ||
-                                j.payload?.doc_uuid === doc.doc_uuid),
-                          )
-                          const stageLabel =
-                            matchingJob?.stage ||
-                            matchingJob?.status ||
-                            doc.status
-                          const isCancelling = Boolean(
-                            matchingJob &&
-                              (cancellingJobId === matchingJob.job_id ||
-                                matchingJob.cancel_requested),
-                          )
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
+                {activeJobs.filter((j) => j.type === 'artifact').length > 0 && (
+                  <div
+                    data-testid="kc-artifacts-processing-queue"
+                    className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium text-primary">
+                      <span className="flex items-center gap-1.5">
+                        <Spinner className="size-3.5" />
+                        Synthesizing Artifacts
+                      </span>
+                      <span className="text-[11px] text-foreground/70">Background</span>
+                    </div>
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      {activeJobs
+                        .filter((j) => j.type === 'artifact')
+                        .map((job) => {
+                          const title =
+                            typeof job.payload?.title === 'string' &&
+                              job.payload.title
+                              ? job.payload.title
+                              : 'Project Artifact'
+                          const jobFormat =
+                            typeof job.payload?.format === 'string' && job.payload.format
+                              ? job.payload.format
+                              : typeof job.payload?.preferred_format === 'string' &&
+                                job.payload.preferred_format
+                                ? job.payload.preferred_format
+                                : null
+                          const isCancelling =
+                            cancellingJobId === job.job_id ||
+                            job.cancel_requested
                           return (
                             <div
-                              key={doc.doc_uuid}
+                              key={job.job_id}
                               className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
                             >
                               <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <span
-                                  title={doc.filename}
+                                  title={title}
                                   className="truncate font-medium text-foreground"
                                 >
-                                  {doc.filename}
+                                  {title}
                                 </span>
-                                <span className="text-[11px] capitalize text-foreground/70">
-                                  {isCancelling
-                                    ? 'Cancelling...'
-                                    : stageLabel.replace(/_/g, ' ')}
+                                <span className="text-[11px] text-foreground/70">
+                                  <span className="capitalize">
+                                    {isCancelling
+                                      ? 'Cancelling...'
+                                      : (job.stage || job.status).replace(
+                                        /_/g,
+                                        ' ',
+                                      )}
+                                  </span>
+                                  {jobFormat && (
+                                    <span className="uppercase">
+                                      {' '}
+                                      · .{jobFormat}
+                                    </span>
+                                  )}
                                 </span>
                               </div>
-                              {matchingJob && (
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="xs"
-                                  disabled={isCancelling}
-                                  onClick={() =>
-                                    void handleCancelBackgroundJob(
-                                      matchingJob.job_id,
-                                    )
-                                  }
-                                  className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                >
-                                  Cancel
-                                </Button>
-                              )}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={isCancelling}
+                                onClick={() =>
+                                  void handleCancelBackgroundJob(job.job_id)
+                                }
+                                className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              >
+                                Cancel
+                              </Button>
                             </div>
                           )
                         })}
-                      </div>
                     </div>
-                  )}
+                  </div>
+                )}
 
-                  {projectDocuments.length === 0 &&
-                  inFlightProjectDocuments.length === 0 ? (
-                    <Empty className="border border-dashed border-border bg-card/30 py-8">
-                      <EmptyHeader>
-                        <EmptyMedia variant="icon">
-                          <FileTextIcon />
-                        </EmptyMedia>
-                        <EmptyTitle className="text-sm">No sources uploaded</EmptyTitle>
-                        <EmptyDescription className="text-xs">
-                          Upload PDFs, Markdown notes, tables, or architecture diagrams above to ground agent answers.
-                        </EmptyDescription>
-                      </EmptyHeader>
-                    </Empty>
-                  ) : projectDocuments.length === 0 ? null : (
-                    <div
-                      role="group"
-                      aria-label="Uploaded source documents"
-                      className="flex min-w-0 flex-col gap-1.5"
-                    >
-                      {projectDocuments.map((doc) => {
-                        const isIncluded = !excludedDocUuids.includes(doc.doc_uuid)
-                        const checkboxId = `source-check-${doc.doc_uuid}`
-                        const DocIcon =
-                          doc.doc_kind === 'architecture_diagram' ||
-                            doc.doc_kind === 'photo' ||
-                            doc.doc_kind === 'screenshot'
-                            ? ImageIcon
-                            : doc.doc_kind === 'table'
-                              ? FileSpreadsheetIcon
-                              : FileTextIcon
-
-                        return (
-                          <div
-                            key={doc.doc_uuid}
-                            className={cn(
-                              'group relative flex w-full min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 transition-colors',
-                              isIncluded
-                                ? 'border-border/80 bg-card text-foreground hover:border-primary/50'
-                                : 'border-border/40 bg-muted/20 text-muted-foreground opacity-65 hover:opacity-95',
-                            )}
-                          >
-                            <Checkbox
-                              id={checkboxId}
-                              checked={isIncluded}
-                              onCheckedChange={(checked) =>
-                                handleToggleSourceDocument(
-                                  doc.doc_uuid,
-                                  checked === true,
-                                )
-                              }
-                              className="shrink-0"
-                            />
-                            <label
-                              htmlFor={checkboxId}
-                              title={doc.filename}
-                              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[13px] font-medium leading-snug text-foreground"
+                {projectArtifacts.length === 0 &&
+                  activeJobs.filter((j) => j.type === 'artifact').length === 0 ? (
+                  <Empty className="border border-dashed border-border bg-card/30 py-8">
+                    <EmptyHeader>
+                      <EmptyMedia variant="icon">
+                        <LayersIcon />
+                      </EmptyMedia>
+                      <EmptyTitle className="text-sm">No artifacts yet</EmptyTitle>
+                      <EmptyDescription className="text-xs">
+                        Ask the agent in chat to create a document, or click &ldquo;Generate Artifact&rdquo; above.
+                      </EmptyDescription>
+                    </EmptyHeader>
+                  </Empty>
+                ) : projectArtifacts.length === 0 ? null : (
+                  <div className="flex min-w-0 flex-col gap-2.5">
+                    {projectArtifacts.map((art) => {
+                      const isPromoting = promotingArtifactId === art.artifact_uuid
+                      const preferredFmt = (
+                        art.preferred_format ||
+                        art.format ||
+                        'md'
+                      ).toUpperCase()
+                      return (
+                        <div
+                          key={art.artifact_uuid}
+                          className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/50"
+                        >
+                          <div className="flex min-w-0 items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
+                              className="flex min-w-0 flex-1 flex-col gap-1 text-left"
                             >
-                              <DocIcon className="size-3.5 shrink-0 text-primary" />
-                              <span className="truncate">{doc.filename}</span>
-                            </label>
-
+                              <span
+                                title={art.title}
+                                className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-foreground hover:text-primary [overflow-wrap:anywhere]"
+                              >
+                                {art.title}
+                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-foreground/75 tabular-nums">
+                                <Badge
+                                  variant="secondary"
+                                  className="border border-border/80 px-1.5 py-0.5 text-[11px] font-medium uppercase text-foreground/90"
+                                >
+                                  .{preferredFmt}
+                                </Badge>
+                                <span>v{art.current_version}</span>
+                              </div>
+                            </button>
                             <Button
                               type="button"
                               variant="ghost"
                               size="icon-xs"
                               onClick={() =>
                                 setPendingDelete({
-                                  kind: 'document',
-                                  id: doc.doc_uuid,
-                                  label: doc.filename,
+                                  kind: 'artifact',
+                                  id: art.artifact_uuid,
+                                  label: art.title,
                                 })
                               }
-                              aria-label={`Remove ${doc.filename}`}
-                              title="Delete document from Knowledge Base & Knowledge Graph"
-                              className="shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+                              aria-label={`Delete ${art.title}`}
+                              title="Delete artifact"
+                              className="shrink-0 text-muted-foreground hover:text-destructive"
                             >
                               <Trash2Icon />
                             </Button>
                           </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
 
-                {/* Sidebar Footer Quota Summary */}
-                <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
-                  <div className="flex items-center justify-between tabular-nums">
-                    <span>Project Document Quota</span>
-                    <span className="font-medium text-foreground">
-                      {projectDocuments.length} / {project.max_docs} docs
-                    </span>
-                  </div>
-                </div>
-              </>
-            ) : (
-              /* ARTIFACTS TAB PANEL */
-              <>
-                <div className="border-b border-border p-3.5">
-                  <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/80 p-3.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[13.5px] font-semibold text-foreground">
-                          Project Artifacts
-                        </span>
-                        <span className="text-xs leading-relaxed text-foreground/75">
-                          Generate grounded documents in .txt, .md, .pdf, or .docx format. Download locally or add to your Knowledge Base.
-                        </span>
-                      </div>
-                      <FileCodeIcon className="size-4 shrink-0 text-primary" />
-                    </div>
-                    <Button
-                      type="button"
-                      variant="default"
-                      size="sm"
-                      onClick={() => setCreateArtifactDialogOpen(true)}
-                      className="mt-0.5 h-8 w-full justify-center text-xs font-medium"
-                    >
-                      <SparklesIcon data-icon="inline-start" />
-                      Generate Artifact
-                    </Button>
-                  </div>
+                          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
+                              className="h-7 px-2.5 text-xs font-medium"
+                            >
+                              <EyeIcon data-icon="inline-start" />
+                              Preview
+                            </Button>
 
-                  {artifactBanner && (
-                    <div
-                      role="status"
-                      className={cn(
-                        'mt-2 flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
-                        artifactBanner.kind === 'ok'
-                          ? 'border-primary/30 bg-primary/10 text-foreground'
-                          : 'border-destructive/40 bg-destructive/10 text-destructive',
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
-                          {artifactBanner.text}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setArtifactBanner(null)}
-                          className="shrink-0 text-muted-foreground hover:text-foreground"
-                          aria-label="Dismiss artifact message"
-                        >
-                          <XIcon className="size-3.5" />
-                        </button>
-                      </div>
-                      {artifactBanner.artifact && (
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="xs"
-                            onClick={() =>
-                              void handleDownloadArtifact(
-                                artifactBanner.artifact!.uuid,
-                                artifactBanner.artifact!.format,
-                              )
-                            }
-                            className="h-7 px-2 text-xs font-medium"
-                          >
-                            <DownloadIcon data-icon="inline-start" />
-                            Download .{artifactBanner.artifact.format.toUpperCase()}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="xs"
-                            onClick={() =>
-                              void handlePreviewArtifact(artifactBanner.artifact!.uuid)
-                            }
-                            className="h-7 px-2 text-xs font-medium"
-                          >
-                            <EyeIcon data-icon="inline-start" />
-                            Preview
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
-                  {activeJobs.filter((j) => j.type === 'artifact').length > 0 && (
-                    <div
-                      data-testid="kc-artifacts-processing-queue"
-                      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
-                    >
-                      <div className="flex items-center justify-between text-xs font-medium text-primary">
-                        <span className="flex items-center gap-1.5">
-                          <Spinner className="size-3.5" />
-                          Synthesizing Artifacts
-                        </span>
-                        <span className="text-[11px] text-foreground/70">Background</span>
-                      </div>
-                      <div className="flex min-w-0 flex-col gap-1.5">
-                        {activeJobs
-                          .filter((j) => j.type === 'artifact')
-                          .map((job) => {
-                            const title =
-                              typeof job.payload?.title === 'string' &&
-                              job.payload.title
-                                ? job.payload.title
-                                : 'Project Artifact'
-                            const jobFormat =
-                              typeof job.payload?.format === 'string' && job.payload.format
-                                ? job.payload.format
-                                : typeof job.payload?.preferred_format === 'string' &&
-                                    job.payload.preferred_format
-                                  ? job.payload.preferred_format
-                                  : null
-                            const isCancelling =
-                              cancellingJobId === job.job_id ||
-                              job.cancel_requested
-                            return (
-                              <div
-                                key={job.job_id}
-                                className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
-                              >
-                                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                  <span
-                                    title={title}
-                                    className="truncate font-medium text-foreground"
-                                  >
-                                    {title}
-                                  </span>
-                                  <span className="text-[11px] text-foreground/70">
-                                    <span className="capitalize">
-                                      {isCancelling
-                                        ? 'Cancelling...'
-                                        : (job.stage || job.status).replace(
-                                            /_/g,
-                                            ' ',
-                                          )}
-                                    </span>
-                                    {jobFormat && (
-                                      <span className="uppercase">
-                                        {' '}
-                                        · .{jobFormat}
-                                      </span>
-                                    )}
-                                  </span>
-                                </div>
+                            {/* Install / Download Dropdown (TXT / MD / PDF / DOCX) */}
+                            <DropdownMenu>
+                              <DropdownMenuTrigger asChild>
                                 <Button
                                   type="button"
-                                  variant="ghost"
+                                  variant="outline"
                                   size="xs"
-                                  disabled={isCancelling}
-                                  onClick={() =>
-                                    void handleCancelBackgroundJob(job.job_id)
+                                  className="h-7 px-2.5 text-xs font-medium"
+                                  disabled={
+                                    exportingArtifactKey !== null &&
+                                    exportingArtifactKey.startsWith(art.artifact_uuid)
                                   }
-                                  className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
                                 >
-                                  Cancel
+                                  <DownloadIcon data-icon="inline-start" />
+                                  Install
+                                  <ChevronDownIcon data-icon="inline-end" />
                                 </Button>
-                              </div>
-                            )
-                          })}
-                      </div>
-                    </div>
-                  )}
-
-                  {projectArtifacts.length === 0 &&
-                  activeJobs.filter((j) => j.type === 'artifact').length === 0 ? (
-                    <Empty className="border border-dashed border-border bg-card/30 py-8">
-                      <EmptyHeader>
-                        <EmptyMedia variant="icon">
-                          <LayersIcon />
-                        </EmptyMedia>
-                        <EmptyTitle className="text-sm">No artifacts yet</EmptyTitle>
-                        <EmptyDescription className="text-xs">
-                          Ask the agent in chat to create a document, or click &ldquo;Generate Artifact&rdquo; above.
-                        </EmptyDescription>
-                      </EmptyHeader>
-                    </Empty>
-                  ) : projectArtifacts.length === 0 ? null : (
-                    <div className="flex min-w-0 flex-col gap-2.5">
-                      {projectArtifacts.map((art) => {
-                        const isPromoting = promotingArtifactId === art.artifact_uuid
-                        const preferredFmt = (
-                          art.preferred_format ||
-                          art.format ||
-                          'md'
-                        ).toUpperCase()
-                        return (
-                          <div
-                            key={art.artifact_uuid}
-                            className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/50"
-                          >
-                            <div className="flex min-w-0 items-start justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                                className="flex min-w-0 flex-1 flex-col gap-1 text-left"
+                              </DropdownMenuTrigger>
+                              <DropdownMenuContent
+                                data-workspace-theme={store.theme}
+                                align="start"
+                                className="w-48 font-sans"
                               >
-                                <span
-                                  title={art.title}
-                                  className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-foreground hover:text-primary [overflow-wrap:anywhere]"
+                                <DropdownMenuLabel className="text-xs text-foreground/75">
+                                  Download Format
+                                </DropdownMenuLabel>
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    void handleDownloadArtifact(art.artifact_uuid, 'txt')
+                                  }
                                 >
-                                  {art.title}
-                                </span>
-                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-foreground/75 tabular-nums">
-                                  <Badge
-                                    variant="secondary"
-                                    className="border border-border/80 px-1.5 py-0.5 text-[11px] font-medium uppercase text-foreground/90"
-                                  >
-                                    .{preferredFmt}
-                                  </Badge>
-                                  <span>v{art.current_version}</span>
-                                </div>
-                              </button>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="icon-xs"
-                                onClick={() =>
-                                  setPendingDelete({
-                                    kind: 'artifact',
-                                    id: art.artifact_uuid,
-                                    label: art.title,
-                                  })
-                                }
-                                aria-label={`Delete ${art.title}`}
-                                title="Delete artifact"
-                                className="shrink-0 text-muted-foreground hover:text-destructive"
-                              >
-                                <Trash2Icon />
-                              </Button>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="xs"
-                                onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                                className="h-7 px-2.5 text-xs font-medium"
-                              >
-                                <EyeIcon data-icon="inline-start" />
-                                Preview
-                              </Button>
-
-                              {/* Install / Download Dropdown (TXT / MD / PDF / DOCX) */}
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    type="button"
-                                    variant="outline"
-                                    size="xs"
-                                    className="h-7 px-2.5 text-xs font-medium"
-                                    disabled={
-                                      exportingArtifactKey !== null &&
-                                      exportingArtifactKey.startsWith(art.artifact_uuid)
-                                    }
-                                  >
-                                    <DownloadIcon data-icon="inline-start" />
-                                    Install
-                                    <ChevronDownIcon data-icon="inline-end" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent
-                                  data-workspace-theme={store.theme}
-                                  align="start"
-                                  className="w-48 font-sans"
+                                  Plain Text (.txt)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    void handleDownloadArtifact(art.artifact_uuid, 'md')
+                                  }
                                 >
-                                  <DropdownMenuLabel className="text-xs text-foreground/75">
-                                    Download Format
-                                  </DropdownMenuLabel>
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      void handleDownloadArtifact(art.artifact_uuid, 'txt')
-                                    }
-                                  >
-                                    Plain Text (.txt)
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      void handleDownloadArtifact(art.artifact_uuid, 'md')
-                                    }
-                                  >
-                                    Markdown (.md)
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      void handleDownloadArtifact(art.artifact_uuid, 'pdf')
-                                    }
-                                  >
-                                    PDF Document (.pdf)
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() =>
-                                      void handleDownloadArtifact(art.artifact_uuid, 'docx')
-                                    }
-                                  >
-                                    Word Document (.docx)
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
+                                  Markdown (.md)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    void handleDownloadArtifact(art.artifact_uuid, 'pdf')
+                                  }
+                                >
+                                  PDF Document (.pdf)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() =>
+                                    void handleDownloadArtifact(art.artifact_uuid, 'docx')
+                                  }
+                                >
+                                  Word Document (.docx)
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
 
-                              {/* Add to Knowledge Base button */}
-                              <Button
-                                type="button"
-                                variant="secondary"
-                                size="xs"
-                                disabled={isPromoting}
-                                onClick={() => void handlePromoteArtifactToKb(art)}
-                                className="h-7 px-2.5 text-xs font-medium"
-                                title="Index this artifact into the project Knowledge Base"
-                              >
-                                {isPromoting ? (
-                                  <Spinner className="size-3" />
-                                ) : (
-                                  <DatabaseIcon data-icon="inline-start" />
-                                )}
-                                Add to KB
-                              </Button>
-                            </div>
+                            {/* Add to Knowledge Base button */}
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="xs"
+                              disabled={isPromoting}
+                              onClick={() => void handlePromoteArtifactToKb(art)}
+                              className="h-7 px-2.5 text-xs font-medium"
+                              title="Index this artifact into the project Knowledge Base"
+                            >
+                              {isPromoting ? (
+                                <Spinner className="size-3" />
+                              ) : (
+                                <DatabaseIcon data-icon="inline-start" />
+                              )}
+                              Add to KB
+                            </Button>
                           </div>
-                        )
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
-                  <div className="flex items-center justify-between tabular-nums">
-                    <span>Project Artifacts</span>
-                    <span className="font-medium text-foreground">{projectArtifacts.length} saved</span>
+                        </div>
+                      )
+                    })}
                   </div>
+                )}
+              </div>
+
+              <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
+                <div className="flex items-center justify-between tabular-nums">
+                  <span>Project Artifacts</span>
+                  <span className="font-medium text-foreground">{projectArtifacts.length} saved</span>
                 </div>
-              </>
-            )}
+              </div>
+            </>
+          )}
         </ResponsiveSidePanel>
       </div>
 
@@ -6869,17 +7104,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         open={Boolean(trainingWarningModel)}
         onOpenChange={(open) => {
           if (!open) {
-            if (trainingWarningModel) {
-              try {
-                window.sessionStorage.setItem(
-                  `kc_training_notice_ack:${trainingWarningModel.id}`,
-                  '1',
-                )
-              } catch {
-                // ignore storage errors
-              }
-            }
-            setTrainingWarningModel(null)
+            dismissTrainingWarning()
           }
         }}
       >
@@ -6901,17 +7126,39 @@ export function ProjectWorkspacePage(): React.ReactElement {
               this model is configured.
             </DialogDescription>
           </DialogHeader>
+          <div className="flex items-center gap-2 pt-1">
+            <Checkbox
+              id="kc-training-dont-ask-again"
+              data-testid="kc-training-dont-ask-checkbox"
+              checked={dontAskTrainingAgain}
+              onCheckedChange={(checked) => setDontAskTrainingAgain(checked === true)}
+            />
+            <label
+              htmlFor="kc-training-dont-ask-again"
+              className="cursor-pointer select-none text-xs text-muted-foreground hover:text-foreground"
+            >
+              Don&apos;t ask again when switching to free models
+            </label>
+          </div>
           <DialogFooter className="gap-2 sm:justify-end">
             <Button
               type="button"
               variant="outline"
               size="sm"
               onClick={() => {
+                if (dontAskTrainingAgain) {
+                  try {
+                    window.localStorage.setItem(TRAINING_NOTICE_DONT_ASK_KEY, '1')
+                  } catch {
+                    // ignore storage errors
+                  }
+                }
                 if (trainingWarningModel?.id === 'suite-nvidia') {
                   setSelectedResearchSuite('gemini')
                 } else {
                   setSelectedModel('gemini-3.1-flash-lite')
                 }
+                setDontAskTrainingAgain(false)
                 setTrainingWarningModel(null)
               }}
             >
@@ -6922,21 +7169,99 @@ export function ProjectWorkspacePage(): React.ReactElement {
             <Button
               type="button"
               size="sm"
-              onClick={() => {
-                if (trainingWarningModel) {
-                  try {
-                    window.sessionStorage.setItem(
-                      `kc_training_notice_ack:${trainingWarningModel.id}`,
-                      '1',
-                    )
-                  } catch {
-                    // ignore storage errors
-                  }
-                }
-                setTrainingWarningModel(null)
-              }}
+              onClick={dismissTrainingWarning}
             >
               I Understand
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Chat Attachment Ingest vs Temporary Prompt */}
+      <Dialog
+        open={pendingChatFiles.length > 0}
+        onOpenChange={(open) => {
+          if (!open) setPendingChatFiles([])
+        }}
+      >
+        <DialogContent
+          data-workspace-theme={store.theme}
+          data-testid="kc-chat-attachment-choice-dialog"
+          className="sm:max-w-md"
+        >
+          <DialogHeader>
+            <DialogTitle>Ingest attached file{pendingChatFiles.length === 1 ? '' : 's'}?</DialogTitle>
+            <DialogDescription>
+              Choose whether to use {pendingChatFiles.length === 1 ? 'this file' : 'these files'} temporarily for this chat message only, or permanently ingest and index {pendingChatFiles.length === 1 ? 'it' : 'them'} into the workspace Knowledge Base.
+            </DialogDescription>
+          </DialogHeader>
+
+          <ul className="flex max-h-40 flex-col gap-1.5 overflow-y-auto rounded-lg border border-border bg-muted/30 p-2.5 text-xs">
+            {pendingChatFiles.map((file, idx) => (
+              <li
+                key={`${file.name}-${file.size}-${idx}`}
+                className="flex items-center justify-between gap-2 text-foreground"
+              >
+                <span className="truncate font-medium">{file.name}</span>
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  {file.size >= 1024 * 1024
+                    ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(file.size / 1024))} KB`}
+                </span>
+              </li>
+            ))}
+          </ul>
+
+          {researchMode !== 'deep_research' &&
+            pendingChatFiles.some((f) => /\.(png|jpe?g|webp)$/i.test(f.name)) &&
+            !modelSupportsVision(selectedModel) && (
+              <div
+                role="alert"
+                data-testid="kc-attach-modal-non-vision-warning"
+                className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+              >
+                <TriangleAlertIcon
+                  aria-hidden="true"
+                  className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+                />
+                <span>
+                  Your selected model (
+                  <strong className="font-semibold">
+                    {MODELS.find((m) => m.id === selectedModel)?.label ?? selectedModel}
+                  </strong>
+                  ) cannot read images directly. Switch to a vision model (such as{' '}
+                  <strong className="font-semibold">Nemotron 3.5 Super VL</strong> or{' '}
+                  <strong className="font-semibold">Gemini 3.8 Flash</strong>) so the LLM can inspect this image.
+                </span>
+              </div>
+            )}
+
+          <DialogFooter className="flex-col gap-2 sm:flex-row sm:justify-end">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="kc-attach-cancel-btn"
+              onClick={() => setPendingChatFiles([])}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="kc-attach-ingest-btn"
+              onClick={handleConfirmIngestChatFiles}
+            >
+              Ingest to Knowledge Base
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="kc-attach-temp-btn"
+              onClick={() => void handleAttachTemporaryFiles([...pendingChatFiles])}
+            >
+              Use temporarily (chat only)
             </Button>
           </DialogFooter>
         </DialogContent>

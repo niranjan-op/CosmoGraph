@@ -353,3 +353,66 @@ async def test_usage_summary_reports_monthly_deep_research_quota(monkeypatch: py
     assert dr["used"] == 1
     assert dr["limit"] == settings.research_monthly_runs
     assert dr["window"] == "monthly"
+
+
+@pytest.mark.asyncio
+async def test_export_research_run_route_supports_all_formats_and_rejects_unfinished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj_id = str(uuid.uuid4())
+    run_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    sess = _DummySession()
+    state: dict[str, Any] = {
+        "run": {
+            "run_uuid": run_id,
+            "project_uuid": proj_id,
+            "user_uuid": user_id,
+            "question": "Write an SRS",
+            "status": "completed",
+            "mode": "managed",
+            "model_set": "nvidia",
+            "report": {
+                "title": "System Requirements Spec",
+                "markdown": "# System Requirements Spec\n\n## Overview\n\nGrounded summary.",
+                "citations": [{"id": "c1", "type": "chunk", "title": "arch.pdf", "page": 2, "text": "Excerpt"}],
+            },
+        }
+    }
+
+    async def fake_member(*_a: Any, **_kw: Any) -> str:
+        return "owner"
+
+    async def fake_get_run(session: Any, *, run_uuid: str, user_uuid: str) -> dict[str, Any]:
+        return state["run"]
+
+    monkeypatch.setattr(main, "_ensure_member", fake_member)
+    monkeypatch.setattr(main, "get_research_run", fake_get_run)
+    _override_auth_and_session(user_id, sess)
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as ac:
+            r_md = await ac.get(f"/projects/{proj_id}/research/runs/{run_id}/export?format=md")
+            assert r_md.status_code == 200
+            assert "text/markdown" in r_md.headers["content-type"]
+            assert "# System Requirements Spec" in r_md.text
+
+            r_txt = await ac.get(f"/projects/{proj_id}/research/runs/{run_id}/export?format=txt")
+            assert r_txt.status_code == 200
+            assert "System Requirements Spec" in r_txt.text
+
+            r_pdf = await ac.get(f"/projects/{proj_id}/research/runs/{run_id}/export?format=pdf")
+            assert r_pdf.status_code == 200
+            assert r_pdf.headers["content-type"] == "application/pdf"
+            assert r_pdf.content.startswith(b"%PDF")
+
+            r_docx = await ac.get(f"/projects/{proj_id}/research/runs/{run_id}/export?format=docx")
+            assert r_docx.status_code == 200
+            assert "wordprocessingml" in r_docx.headers["content-type"]
+            assert r_docx.content[:2] == b"PK"
+
+            state["run"] = {**state["run"], "status": "running", "report": None}
+            r_409 = await ac.get(f"/projects/{proj_id}/research/runs/{run_id}/export?format=pdf")
+            assert r_409.status_code == 409
+    finally:
+        main.app.dependency_overrides.clear()

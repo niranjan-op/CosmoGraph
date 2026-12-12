@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
@@ -34,6 +35,28 @@ from src.kc.modules.research.state import ResearchContext
 logger = logging.getLogger(__name__)
 
 _VALID_MODEL_SETS = frozenset({"nvidia", "gemini"})
+_EXPORT_FORMAT_PATTERNS: tuple[tuple[re.Pattern[str], Literal["pdf", "docx", "txt", "md"]], ...] = (
+    (re.compile(r"(?:\b|\.)pdf\b", re.IGNORECASE), "pdf"),
+    (re.compile(r"(?:\b|\.)docx\b|\bword\s+doc(?:ument)?\b", re.IGNORECASE), "docx"),
+    (re.compile(r"(?:\b|\.)txt\b|\bplain\s+text\b", re.IGNORECASE), "txt"),
+    (re.compile(r"(?:\b|\.)md\b|\bmarkdown\b", re.IGNORECASE), "md"),
+)
+
+
+def _infer_preferred_format(
+    question: str,
+    clarifications: list[dict[str, Any]] | None = None,
+) -> Literal["txt", "md", "pdf", "docx"]:
+    haystack = " ".join(
+        [
+            str(question or ""),
+            *(str(c.get("answer") or "") for c in (clarifications or []) if isinstance(c, dict)),
+        ]
+    )
+    for pattern, fmt in _EXPORT_FORMAT_PATTERNS:
+        if pattern.search(haystack):
+            return fmt
+    return "md"
 
 
 class ResearchConflictError(RuntimeError):
@@ -427,6 +450,26 @@ def _validate_interrupt_payload(
                 f"Invalid payload for cap_hit interrupt: choice {choice!r} not in {sorted(allowed)}"
             )
         return f"cap_hit_{choice}", {"action": choice}
+
+    if intr_type == "resolve_conflicts":
+        action = str(payload.get("action") or "").strip().lower()
+        if action in ("skip", "proceed"):
+            out_rc: dict[str, Any] = {"action": "proceed"}
+            if payload.get("source_priority"):
+                out_rc["source_priority"] = str(payload["source_priority"]).strip()
+            return "resolve_conflicts", out_rc
+        resolutions = payload.get("resolutions")
+        source_priority = str(payload.get("source_priority") or "").strip()
+        if isinstance(resolutions, list) or source_priority:
+            out_rc = {}
+            if isinstance(resolutions, list):
+                out_rc["resolutions"] = list(resolutions)
+            if source_priority:
+                out_rc["source_priority"] = source_priority
+            return "resolve_conflicts", out_rc
+        raise InvalidInterruptPayloadError(
+            "Invalid payload for resolve_conflicts interrupt: expected 'resolutions', 'source_priority', or action 'proceed'"
+        )
 
     if intr_type == "keys_required":
         return "keys_required", {}
@@ -919,6 +962,40 @@ async def advance_run(
         else:
             report = res_map.get("report")
             stop_reason = str(res_map.get("stop_reason") or "satisfied")
+            if isinstance(report, dict) and str(report.get("markdown") or "").strip():
+                plan_meta = _parse_json(run.get("plan"))
+                run_clarifications = plan_meta.get("clarifications") if isinstance(plan_meta, dict) else []
+                pref_fmt = _infer_preferred_format(str(run.get("question") or ""), run_clarifications)
+                try:
+                    from src.kc.modules.artifacts.service import (
+                        generate_project_artifact,
+                    )
+
+                    art = await generate_project_artifact(
+                        session,
+                        project_uuid=str(run["project_uuid"]),
+                        user_uuid=str(run["user_uuid"]),
+                        artifact_type="report",
+                        title=str(report.get("title") or "").strip() or None,
+                        instructions=str(run.get("question") or ""),
+                        preferred_format=pref_fmt,
+                        prewritten_content=str(report.get("deliverable_markdown") or report["markdown"]),
+                        convo_uuid=str(run["convo_uuid"]) if run.get("convo_uuid") else None,
+                        mode=mode,
+                        model=keys.get("byok_model") if mode == "byok" else tier_map.get("reasoning"),
+                        consume_quota=False,
+                    )
+                    report = {
+                        **report,
+                        "artifact_uuid": str(art["artifact_uuid"]),
+                        "preferred_format": art.get("preferred_format", pref_fmt),
+                    }
+                except Exception as art_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Auto-saving downloadable artifact for research run %s skipped: %s",
+                        run_uuid,
+                        scrub_secrets(str(art_exc)),
+                    )
             await session.execute(
                 text(
                     """

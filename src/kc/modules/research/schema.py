@@ -163,7 +163,7 @@ class FindingsV1(_Strict):
 
 class EvidenceItem(_Strict):
     id: str
-    type: Literal["chunk", "node", "url"]
+    type: Literal["chunk", "node", "url", "user"]
     doc_uuid: str | None = None
     page: int | None = None
     url: str | None = None

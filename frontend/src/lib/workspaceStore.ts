@@ -21,6 +21,7 @@ import {
   type ConversationApiRecord,
   type ConversationCitationApiRecord,
   type ConversationMessageApiRecord,
+  type EphemeralAttachmentPayload,
   type ProjectDocumentRecord,
   type ProjectRecord,
   type ResearchClarification,
@@ -104,7 +105,7 @@ export interface WorkspaceDocument {
 
 export interface MessageCitation {
   citation_id: string
-  source_kind: 'chunk' | 'node' | 'url'
+  source_kind: 'chunk' | 'node' | 'url' | 'user'
   source_id: string
   doc_uuid?: string
   filename: string
@@ -1332,11 +1333,14 @@ export function applyResearchEventToState(
           task_id: tid,
           escalated: true,
         }
+        const rawReason = typeof p.reason === 'string' ? p.reason.split('\n')[0].trim() : ''
+        const shortReason =
+          rawReason.length > 140 ? `${rawReason.slice(0, 139)}…` : rawReason || undefined
         traceSteps = upsertTraceStep(traceSteps, {
           id: `dr-task-${tid}`,
           kind: 'reasoning',
           title: `${tid}: Escalated to reasoning tier`,
-          description: typeof p.reason === 'string' ? p.reason : undefined,
+          description: shortReason,
           status: 'running',
         })
       }
@@ -1393,6 +1397,30 @@ export function applyResearchEventToState(
       })
       break
     }
+    case 'conflicts_detected': {
+      const count = Number(p.count ?? (Array.isArray(p.conflicts) ? p.conflicts.length : 0))
+      traceSteps = upsertTraceStep(traceSteps, {
+        id: `dr-conflicts-${event.event_id}`,
+        kind: 'reasoning',
+        title: `Conflicting sources detected (${count}) — awaiting your input`,
+        status: 'pending',
+      })
+      break
+    }
+    case 'conflicts_resolved': {
+      const resolvedCount = Number(p.resolved_count ?? 0)
+      const hasPriority = Boolean(p.has_source_priority)
+      traceSteps = upsertTraceStep(traceSteps, {
+        id: `dr-conflicts-resolved-${event.event_id}`,
+        kind: 'reasoning',
+        title: hasPriority
+          ? 'Applied source priority & resumed'
+          : resolvedCount > 0
+            ? `Resolved ${resolvedCount} conflict${resolvedCount === 1 ? '' : 's'} — resuming`
+            : 'Proceeding with noted conflicts',
+      })
+      break
+    }
     case 'cap_hit': {
       const reason = p.reason === 'global' ? 'Global daily cap' : 'Per-run LLM budget'
       traceSteps = upsertTraceStep(traceSteps, {
@@ -1442,6 +1470,15 @@ export function applyResearchEventToState(
         id: 'dr-report-verify',
         kind: 'reasoning',
         title: `Verified report citations (${kept} claims · ${citationCount} sources)`,
+      })
+      break
+    }
+    case 'report_polished': {
+      const docType = typeof p.document_type === 'string' && p.document_type ? p.document_type : 'document'
+      traceSteps = upsertTraceStep(traceSteps, {
+        id: 'dr-report-polish',
+        kind: 'reasoning',
+        title: `Formatted submission-ready ${docType}`,
       })
       break
     }
@@ -1501,11 +1538,13 @@ export function formatResearchReportCitations(
     const pageLabel =
       item.type === 'url'
         ? 'web'
-        : item.page !== null && item.page !== undefined
-          ? `p. ${item.page}`
-          : item.type === 'node'
-            ? 'graph'
-            : 'excerpt'
+        : item.type === 'user'
+          ? 'prompt'
+          : item.page !== null && item.page !== undefined
+            ? `p. ${item.page}`
+            : item.type === 'node'
+              ? 'graph'
+              : 'excerpt'
     return {
       citation_id: `dr-cit-${item.id}-${idx + 1}`,
       source_kind: item.type,
@@ -1517,7 +1556,9 @@ export function formatResearchReportCitations(
           ? 'Knowledge Graph Entity'
           : item.type === 'url'
             ? 'Web Source'
-            : 'Verified Passage',
+            : item.type === 'user'
+              ? 'User-Provided Context'
+              : 'Verified Passage',
       page_label: pageLabel,
       page_start: item.page ?? undefined,
       page_end: item.page ?? undefined,
@@ -1529,6 +1570,9 @@ export function formatResearchReportCitations(
 }
 
 export function buildResearchReportMarkdownBody(report: ResearchReport): string {
+  if (report.deliverable_markdown && report.deliverable_markdown.trim()) {
+    return report.deliverable_markdown.trim()
+  }
   if (report.sections && report.sections.length > 0) {
     const parts: string[] = []
     if (report.title) parts.push(`# ${report.title}`)
@@ -1551,6 +1595,7 @@ const SNAPSHOT_REFRESH_EVENT_KINDS = new Set([
   'clarify_requested',
   'approval_requested',
   'plan_approved',
+  'conflicts_detected',
   'cap_hit',
   'run_paused_for_reset',
   'run_finished',
@@ -1565,6 +1610,8 @@ function snapshotMatchesEvent(run: ResearchRun, eventKind?: string): boolean {
       return run.pending_interrupt?.type === 'clarify' || isResearchRunTerminal(run.status)
     case 'approval_requested':
       return run.pending_interrupt?.type === 'approve_plan' || isResearchRunTerminal(run.status)
+    case 'conflicts_detected':
+      return run.pending_interrupt?.type === 'resolve_conflicts' || isResearchRunTerminal(run.status)
     case 'cap_hit':
       return run.pending_interrupt?.type === 'cap_hit' || isResearchRunTerminal(run.status)
     case 'run_paused_for_reset':
@@ -1688,6 +1735,8 @@ export async function queryWorkspaceAgent(params: {
   webEnabled?: boolean
   effort: EffortLevel
   researchMode: AgentQueryMode
+  ephemeralAttachments?: EphemeralAttachmentPayload[]
+  attachedDocNames?: string[]
   signal?: AbortSignal
   onInit?: (init: {
     message_uuid?: string | null
@@ -1841,6 +1890,14 @@ export async function queryWorkspaceAgent(params: {
       research_mode: (researchMode === 'web' ? 'web' : 'quick') as 'web' | 'quick',
       history: historySlice,
       search_limits: searchLimits as unknown as Record<string, number>,
+      ephemeral_attachments:
+        params.ephemeralAttachments && params.ephemeralAttachments.length > 0
+          ? params.ephemeralAttachments
+          : undefined,
+      attached_doc_names:
+        params.attachedDocNames && params.attachedDocNames.length > 0
+          ? params.attachedDocNames
+          : undefined,
       byokKey,
       serpKey,
     }

@@ -35,10 +35,13 @@ from src.kc.modules.exports.markdown_model import (
 logger = logging.getLogger(__name__)
 
 _TEXT = (28, 31, 38)
+_HEADING = (15, 23, 42)
 _MUTED = (91, 97, 110)
 _ACCENT = (2, 132, 199)
+_CLEAN_ACCENT = (30, 58, 95)
 _CODE_BG = (241, 243, 247)
 _HEAD_BG = (238, 242, 248)
+_ALT_ROW_BG = (248, 250, 252)
 _RULE = (200, 205, 214)
 
 _BODY_SIZE = 10.5
@@ -88,19 +91,39 @@ def _unicode_font_files() -> tuple[Path, ...] | None:
 
 class _KcPdf(FPDF):
     body_family = "helvetica"
+    branded = True
+    running_title = ""
+
+    def header(self) -> None:
+        if self.branded or self.page_no() <= 1 or not self.running_title:
+            return
+        self.set_y(10)
+        self.set_font(self.body_family, "", 8)
+        self.set_text_color(*_MUTED)
+        self.cell(0, 4, self.running_title[:90], align="L")
+        y = 15.2
+        self.set_draw_color(*_RULE)
+        self.set_line_width(0.2)
+        self.line(self.l_margin, y, self.w - self.r_margin, y)
+        self.set_y(18)
 
     def footer(self) -> None:
         self.set_y(-12)
         self.set_font(self.body_family, "", 8)
         self.set_text_color(*_MUTED)
-        self.cell(0, 5, f"CosmoGraph   {self.page_no()}", align="R")
+        if self.branded:
+            self.cell(0, 5, f"CosmoGraph   {self.page_no()}", align="R")
+        else:
+            self.cell(0, 5, f"Page {self.page_no()} of {{nb}}", align="R")
 
 
 class _PdfRenderer:
-    def __init__(self) -> None:
+    def __init__(self, *, branded: bool = True) -> None:
         pdf = _KcPdf(format="A4", unit="mm")
+        pdf.branded = branded
         pdf.set_margins(20, 18, 20)
         pdf.set_auto_page_break(True, margin=18)
+        pdf.alias_nb_pages()
         fonts = _unicode_font_files()
         if fonts:
             for style, path in zip(("", "B", "I", "BI"), fonts[:4], strict=True):
@@ -110,9 +133,13 @@ class _PdfRenderer:
         else:
             self.body, self.mono, self.unicode = "helvetica", "courier", False
         pdf.body_family = self.body
-        pdf.set_title("CosmoGraph answer")
+        if branded:
+            pdf.set_title("CosmoGraph answer")
+        else:
+            pdf.set_creator("")
         pdf.add_page()
         self.pdf = pdf
+        self.branded = branded
         self.base_left = pdf.l_margin
 
     # --- helpers -------------------------------------------------------------------------
@@ -141,21 +168,51 @@ class _PdfRenderer:
             pdf.write(line_h, self.t(r.text), link=r.link or "")
 
     # --- document ------------------------------------------------------------------------
-    def header_block(self, title: str, meta: str) -> None:
+    def header_block(self, doc: ExportDocument) -> None:
         pdf = self.pdf
-        pdf.set_font(self.body, "B", 18)
-        pdf.set_text_color(*_TEXT)
-        pdf.multi_cell(0, 8.2, self.t(title), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.ln(1.5)
-        pdf.set_font(self.body, "", 9)
-        pdf.set_text_color(*_MUTED)
-        pdf.multi_cell(0, 4.6, self.t(meta), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-        pdf.ln(2.5)
+        accent = _ACCENT if doc.branded else _CLEAN_ACCENT
+        pdf.set_font(self.body, "B", 18 if doc.branded else 20)
+        pdf.set_text_color(*(_TEXT if doc.branded else _HEADING))
+        pdf.multi_cell(0, 8.6, self.t(doc.title), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        if not doc.branded and doc.subtitle:
+            pdf.ln(1.2)
+            pdf.set_font(self.body, "I", 11)
+            pdf.set_text_color(*_MUTED)
+            pdf.multi_cell(0, 5.2, self.t(doc.subtitle), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        meta_parts: list[str] = []
+        if not doc.branded:
+            if doc.author:
+                meta_parts.append(f"Author: {doc.author}")
+            if doc.organization:
+                meta_parts.append(doc.organization)
+            if doc.version:
+                meta_parts.append(f"Version {doc.version}" if not doc.version.lower().startswith("v") else doc.version)
+            if doc.date_label:
+                meta_parts.append(doc.date_label)
+        meta_line = "   |   ".join(meta_parts) if meta_parts else doc.meta
+
+        if meta_line:
+            pdf.ln(1.8)
+            pdf.set_font(self.body, "", 9)
+            pdf.set_text_color(*_MUTED)
+            pdf.multi_cell(0, 4.6, self.t(meta_line), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+        pdf.ln(2.8)
         y = pdf.get_y()
-        pdf.set_draw_color(*_ACCENT)
-        pdf.set_line_width(0.6)
-        pdf.line(pdf.l_margin, y, pdf.l_margin + 24, y)
-        pdf.ln(6)
+        if doc.branded:
+            pdf.set_draw_color(*accent)
+            pdf.set_line_width(0.6)
+            pdf.line(pdf.l_margin, y, pdf.l_margin + 24, y)
+        else:
+            pdf.set_draw_color(*_RULE)
+            pdf.set_line_width(0.25)
+            pdf.line(pdf.l_margin, y, pdf.w - pdf.r_margin, y)
+            pdf.set_draw_color(*accent)
+            pdf.set_line_width(0.8)
+            pdf.line(pdf.l_margin, y, pdf.l_margin + 32, y)
+        pdf.ln(6.5)
 
     def blocks(self, blocks: list[Block], indent: float = 0.0, quote: bool = False) -> None:
         for block in blocks:
@@ -177,10 +234,15 @@ class _PdfRenderer:
 
     def heading(self, block: Heading, indent: float) -> None:
         size = _HEADING_SIZES.get(block.level, _BODY_SIZE)
-        self.pdf.ln(3.5 if block.level <= 2 else 2)
+        # Keep headings with the content below them instead of orphaning near the page bottom.
+        remaining = self.pdf.h - self.pdf.b_margin - self.pdf.get_y()
+        if remaining < (28 if block.level <= 2 else 22):
+            self.pdf.add_page()
+        self.pdf.ln(4.2 if block.level <= 2 else 2.4)
         self._left(indent)
-        self._runs(block.runs, size=size, line_h=size * 0.5, bold=True)
-        self.pdf.ln(size * 0.5 + 2)
+        color = _TEXT if self.branded else _HEADING
+        self._runs(block.runs, size=size, line_h=size * 0.5, bold=True, color=color)
+        self.pdf.ln(size * 0.5 + 2.2)
 
     def paragraph(self, runs: list[Run], indent: float, quote: bool = False) -> None:
         self._left(indent)
@@ -244,9 +306,11 @@ class _PdfRenderer:
                 text_align=aligns,
                 line_height=4.8,
                 first_row_as_headings=bool(block.header),
-                headings_style=FontFace(emphasis="BOLD", color=_TEXT, fill_color=_HEAD_BG),
+                headings_style=FontFace(emphasis="BOLD", color=_HEADING, fill_color=_HEAD_BG),
+                cell_fill_color=_ALT_ROW_BG,
+                cell_fill_mode="ROWS",
                 borders_layout="HORIZONTAL_LINES",
-                padding=1.4,
+                padding=1.6,
             ) as pdf_table:
                 for row in rows:
                     pdf_row = pdf_table.row()
@@ -271,7 +335,7 @@ class _PdfRenderer:
     def sources(self, doc: ExportDocument) -> None:
         if not doc.sources:
             return
-        self.heading(Heading(2, [Run("Sources")]), 0)
+        self.heading(Heading(2, [Run(doc.sources_heading or "Sources")]), 0)
         for idx, src in enumerate(doc.sources, start=1):
             self._left(0)
             runs = [Run(f"[{idx}] ", bold=True), Run(src.label, link=src.url)]
@@ -282,9 +346,12 @@ class _PdfRenderer:
 
 
 def render_pdf(doc: ExportDocument) -> bytes:
-    renderer = _PdfRenderer()
+    renderer = _PdfRenderer(branded=doc.branded)
+    renderer.pdf.running_title = renderer.t(doc.title)
     renderer.pdf.set_title(renderer.t(doc.title))
-    renderer.header_block(doc.title, doc.meta)
+    if doc.author:
+        renderer.pdf.set_author(renderer.t(doc.author))
+    renderer.header_block(doc)
     renderer.blocks(doc.blocks)
     renderer.sources(doc)
     return bytes(renderer.pdf.output())

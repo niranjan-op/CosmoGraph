@@ -51,6 +51,7 @@ import {
   MODELS,
   RESEARCH_MODEL_SUITES,
   getResearchSuiteById,
+  modelSupportsVision,
   type ModelSuiteId,
 } from '../../lib/modelCatalog'
 import type { ModelSetsResponse } from '../../lib/api'
@@ -65,6 +66,10 @@ export interface StagedAttachment {
   id: string
   name: string
   size_bytes: number
+  temporary?: boolean
+  content?: string
+  image_data_url?: string
+  raw_file?: File
 }
 
 export interface ChatComposerProps {
@@ -75,6 +80,7 @@ export interface ChatComposerProps {
   stagedAttachments: StagedAttachment[]
   onRemoveStagedAttachment: (id: string) => void
   onUploadFiles: (files: FileList | null) => void
+  extractingAttachment?: boolean
   onSendMessage: () => void
   onStopResponse: () => void
   sendingMessage: boolean
@@ -121,6 +127,7 @@ export function ChatComposer({
   stagedAttachments,
   onRemoveStagedAttachment,
   onUploadFiles,
+  extractingAttachment = false,
   onSendMessage,
   onStopResponse,
   sendingMessage,
@@ -166,6 +173,21 @@ export function ChatComposer({
   const currentEffortLabel =
     EFFORTS.find((e) => e.id === selectedEffort)?.label ?? selectedEffort
 
+  const hasAttachedImage = stagedAttachments.some(
+    (att) =>
+      Boolean(att.image_data_url) ||
+      /\.(png|jpe?g|webp)$/i.test(att.name.trim()),
+  )
+  const showNonVisionImageWarning =
+    !isDeepResearch && hasAttachedImage && !modelSupportsVision(selectedModel)
+  const recommendedVisionModelId =
+    selectedModelMeta?.family === 'gemini'
+      ? 'gemini-3.8-flash'
+      : 'nvidia/nemotron-3.5-super-vl:free'
+  const recommendedVisionLabel =
+    MODELS.find((m) => m.id === recommendedVisionModelId)?.label ??
+    'Nemotron 3.5 Super VL'
+
   const hasNonDefaultMode = researchMode !== 'normal' || executionMode === 'byok'
   const activeModeCount =
     (researchMode !== 'normal' ? 1 : 0) + (executionMode === 'byok' ? 1 : 0)
@@ -200,7 +222,8 @@ export function ChatComposer({
     !promptInput.trim() ||
     isConvoWindowFull ||
     promptInput.length > 8000 ||
-    needsSuiteChoice
+    needsSuiteChoice ||
+    extractingAttachment
 
   return (
     <div className="shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-6 sm:pb-4">
@@ -298,6 +321,39 @@ export function ChatComposer({
           </section>
         )}
 
+        {showNonVisionImageWarning && (
+          <div
+            role="alert"
+            data-testid="kc-non-vision-image-warning"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+          >
+            <div className="flex items-start gap-2">
+              <TriangleAlertIcon
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400"
+              />
+              <span>
+                <strong className="font-semibold">{currentModelLabel}</strong> cannot read images directly.
+                {executionMode === 'managed'
+                  ? ` Switch to a vision model (e.g. ${recommendedVisionLabel}), or this message will automatically use the vision tier.`
+                  : ' Switch to a vision-capable model before sending so the LLM can read your attached image.'}
+              </span>
+            </div>
+            {executionMode === 'managed' && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="kc-switch-vision-model-btn"
+                onClick={() => onSelectModel(recommendedVisionModelId)}
+                className="h-7 shrink-0 text-[11px]"
+              >
+                Switch to {recommendedVisionLabel}
+              </Button>
+            )}
+          </div>
+        )}
+
         {(isWebMode || (isDeepResearch && deepResearchWebEnabled)) && !webSearchConfigured && (
           <div
             role="status"
@@ -334,11 +390,31 @@ export function ChatComposer({
             <InputGroupAddon align="block-start">
               <AttachmentGroup>
                 {stagedAttachments.map((file) => (
-                  <Attachment key={file.id} size="sm">
+                  <Attachment
+                    key={file.id}
+                    size="sm"
+                    data-testid={file.temporary ? 'kc-staged-temp-attachment' : 'kc-staged-indexed-attachment'}
+                  >
                     <AttachmentMedia>
-                      <FileTextIcon aria-hidden="true" />
+                      {file.image_data_url ? (
+                        <img
+                          src={file.image_data_url}
+                          alt={file.name}
+                          className="size-4 rounded object-cover"
+                        />
+                      ) : (
+                        <FileTextIcon aria-hidden="true" />
+                      )}
                     </AttachmentMedia>
                     <AttachmentTitle>{file.name}</AttachmentTitle>
+                    {file.temporary && (
+                      <Badge
+                        variant="outline"
+                        className="h-4 border-amber-500/40 bg-amber-500/10 px-1 font-mono text-[9px] text-amber-700 dark:text-amber-300"
+                      >
+                        Temp
+                      </Badge>
+                    )}
                     <AttachmentAction
                       aria-label={`Remove ${file.name}`}
                       onClick={() => onRemoveStagedAttachment(file.id)}
@@ -378,9 +454,11 @@ export function ChatComposer({
                 type="button"
                 size="icon-sm"
                 variant="ghost"
+                data-testid="kc-composer-attach-btn"
                 className="shrink-0 rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
-                aria-label="Upload and attach source file"
-                title="Upload file to project sources"
+                aria-label="Attach file to chat"
+                title="Attach file to chat (temporary or ingest to Knowledge Base)"
+                disabled={extractingAttachment}
                 onClick={() => composerFileInputRef.current?.click()}
               >
                 <PlusIcon aria-hidden="true" />

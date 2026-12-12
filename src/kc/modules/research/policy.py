@@ -19,7 +19,7 @@ from src.kc.core.models import (
 
 Step = Literal[
     "analyse", "clarify", "requirements", "plan", "plan_qa", "assess",
-    "subagent", "subagent_escalated", "summarize", "report", "verify",
+    "subagent", "subagent_escalated", "summarize", "report", "verify", "polish",
 ]
 
 STEP_TIERS: dict[Step, Tier] = {
@@ -31,6 +31,7 @@ STEP_TIERS: dict[Step, Tier] = {
     "report": "reasoning",
     "subagent": "medium",
     "subagent_escalated": "reasoning",
+    "polish": "medium",
     "plan_qa": "light",
     "verify": "light",
     "summarize": "light",
@@ -75,6 +76,7 @@ def model_for_step(
     byok_api_key: str | None,
     base_url: str | None,
     reasoning: bool = True,
+    max_output_tokens: int | None = None,
 ) -> BaseChatModel:
     tier = STEP_TIERS[step]
     if mode == "byok":
@@ -84,9 +86,15 @@ def model_for_step(
             byok_api_key=byok_api_key,
             base_url=base_url,
             tier=tier,
+            max_output_tokens=max_output_tokens,
             reasoning=reasoning,
         )[0]
     provider = resolve_model(tier=tier, set_name=set_name).provider
     spec = ModelSpec(provider=provider, model=tier_map[tier])
     fallback = _fallback_ids(tier, tier_map, spec.model) if provider == "openrouter" else None
-    return build_chat_model(spec, fallback_models=fallback, reasoning=reasoning)
+    return build_chat_model(
+        spec,
+        fallback_models=fallback,
+        max_output_tokens=max_output_tokens,
+        reasoning=reasoning,
+    )

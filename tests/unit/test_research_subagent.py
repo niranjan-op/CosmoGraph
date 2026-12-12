@@ -968,3 +968,59 @@ async def test_subagent_keeps_full_upstream_page_text_when_urls_are_seeded() -> 
     assert len(outcome.result.findings) == 1
     assert outcome.result.findings[0].verified is True
     assert len(model.calls) == 1  # no citation-repair turn was needed
+
+
+@pytest.mark.asyncio
+async def test_subagent_search_accepts_filenames_and_cites_user_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_excluded: list[list[str] | None] = []
+
+    async def fake_search_chunks(session, project_uuid, query, *, k=12, excluded_docs=None, search_mode="hybrid"):
+        seen_excluded.append(list(excluded_docs) if excluded_docs is not None else None)
+        return [{"chunk_id": "chunk-1", "doc_uuid": "doc-1", "page_start": 1, "text": "Uses Postgres."}]
+
+    monkeypatch.setattr(tools_mod, "search_chunks", fake_search_chunks)
+    monkeypatch.setattr(tools_mod, "SessionLocal", lambda: _DummySessionCtx())
+
+    ctx = _make_ctx(
+        source_scope=["doc-1", "doc-2"],
+        docs_meta={
+            "doc-1": {"filename": "design.pdf", "doc_kind": "pdf", "page_count": 5},
+            "doc-2": {"filename": "notes.pdf", "doc_kind": "pdf", "page_count": 2},
+        },
+    )
+    model = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "search", "args": {"query": "database", "files": ["design.pdf"]}, "id": "s-file"}
+                ],
+            ),
+            _submit_findings_msg(
+                _valid_findings_payload(
+                    evidence_id="user_context",
+                    quote="Our system targets 10k concurrent users.",
+                )
+            ),
+        ]
+    )
+
+    async def emit(kind: str, data: dict[str, Any]) -> None:
+        pass
+
+    outcome = await run_subagent(
+        _make_task(),
+        requirements=_reqs(),
+        read_context="",
+        ctx=ctx,
+        model_factory=lambda _step: model,
+        session=None,
+        emit=emit,
+        question="Design our backend. Our system targets 10k concurrent users.",
+    )
+    assert seen_excluded == [["doc-2"]]
+    assert len(outcome.result.findings) == 1
+    assert outcome.result.findings[0].verified is True
+    assert outcome.result.findings[0].evidence[0].id == "user_context"

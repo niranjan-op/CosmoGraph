@@ -530,23 +530,25 @@ async def delete_project_artifact(
 def build_artifact_export(detail: dict[str, Any]) -> Any:
     """Convert an artifact detail payload into an `ExportDocument` for PDF or DOCX rendering."""
     from src.kc.modules.exports.markdown_model import ExportDocument, parse_markdown
+    from src.kc.modules.exports.service import _strip_leading_duplicate_h1
 
     versions = list(detail.get("versions") or [])
     if not versions:
         raise LookupError("Artifact has no versions to export")
     latest = versions[0]
     content = str(latest.get("content") or "").strip()
-    title = str(detail.get("title") or "Project Artifact")
-    art_type = str(detail.get("type") or "other")
-    type_label = "Document" if art_type in ("other", "document") else f"Artifact ({art_type})"
+    title = str(detail.get("title") or "Document")
     ver_num = int(latest.get("version") or detail.get("current_version") or 1)
-    exported = datetime.now(UTC).strftime("%d %b %Y")
-    meta = f"{type_label} · v{ver_num} · Exported {exported} · Model: {latest.get('model') or 'managed'}"
+    date_label = datetime.now(UTC).strftime("%B %d, %Y")
+    blocks = _strip_leading_duplicate_h1(parse_markdown(content), title)
     return ExportDocument(
         title=title,
-        meta=meta,
-        blocks=parse_markdown(content),
+        meta="",
+        blocks=blocks,
         sources=[],
+        version=f"v{ver_num}" if ver_num > 1 else "",
+        date_label=date_label,
+        branded=False,
     )
 
 

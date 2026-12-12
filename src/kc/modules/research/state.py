@@ -59,6 +59,9 @@ class ResearchState(TypedDict, total=False):
     wave_baseline_verified: int
     open_conflicts: list[str]
     reconciled_conflict_keys: list[str]
+    conflicts_asked_keys: list[str]
+    conflict_resolutions: list[dict[str, str]]
+    source_priority: str | None
     cap_hit: Annotated[dict[str, Any] | None, _keep_latest]
     llm_calls: Annotated[int, operator.add]
     stop_reason: str | None

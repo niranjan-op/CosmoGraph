@@ -107,17 +107,31 @@ def render_txt(doc: ExportDocument) -> bytes:
     if title:
         lines.append(title)
         lines.append("=" * min(len(title), 72))
-    meta = (doc.meta or "").strip()
+    subtitle = (doc.subtitle or "").strip()
+    if subtitle:
+        lines.append(subtitle)
+    meta_parts: list[str] = []
+    if not doc.branded:
+        if doc.author:
+            meta_parts.append(f"Author: {doc.author}")
+        if doc.organization:
+            meta_parts.append(doc.organization)
+        if doc.version:
+            meta_parts.append(f"Version {doc.version}" if not doc.version.lower().startswith("v") else doc.version)
+        if doc.date_label:
+            meta_parts.append(doc.date_label)
+    meta = " | ".join(meta_parts) if meta_parts else (doc.meta or "").strip()
     if meta:
         lines.append(meta)
-    if title or meta:
+    if title or subtitle or meta:
         lines.append("")
 
     lines.extend(_render_blocks(doc.blocks))
 
     if doc.sources:
-        lines.append("Sources")
-        lines.append("-------")
+        heading = doc.sources_heading or "Sources"
+        lines.append(heading)
+        lines.append("-" * len(heading))
         for idx, src in enumerate(doc.sources, start=1):
             parts = [src.label]
             if src.detail:

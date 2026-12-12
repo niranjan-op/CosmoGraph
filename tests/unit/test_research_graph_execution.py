@@ -592,8 +592,8 @@ async def test_report_cites_only_verified_findings(monkeypatch: pytest.MonkeyPat
 async def test_open_conflicts_spawn_at_most_one_reconciliation_task_and_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Ruling 1: conflict triggers at most ONE reconciliation task; if conflict persists afterward,
-    # the run stops and reports the conflict instead of looping.
+    # When order of relevance / source priority is ALREADY provided, conflicts proceed automatically
+    # without pausing, spawn at most ONE reconciliation task, and report any persistent conflict.
     ran_ids: list[str] = []
 
     async def fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
@@ -604,7 +604,9 @@ async def test_open_conflicts_spawn_at_most_one_reconciliation_task_and_report(
         return _outcome("T2", req_id=None, status="complete", conflicts=["Doc A says 50ms; Doc B says 500ms"])
 
     models = {
-        "analyse": ScriptedChatModel(responses=[AnalyseOutput(questions=[])]),
+        "analyse": ScriptedChatModel(
+            responses=[AnalyseOutput(questions=[], source_priority="Prefer Doc A over Doc B")]
+        ),
         "requirements": ScriptedChatModel(responses=[RequirementsOutput(requirements=[_req("R1")])]),
         "plan": ScriptedChatModel(responses=[PlanOutput(tasks=[_task("T1", owns=["R1"])])]),
         "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
@@ -630,6 +632,146 @@ async def test_open_conflicts_spawn_at_most_one_reconciliation_task_and_report(
     assert final["stop_reason"] == "satisfied"
     assert "Doc A says 50ms; Doc B says 500ms" in final["report"]["conflicts"]
     assert "Conflicts" in final["report"]["markdown"]
+
+
+@pytest.mark.asyncio
+async def test_open_conflicts_interrupt_user_when_no_source_priority_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
+        return _outcome(
+            task.task_id,
+            req_id="R1",
+            ev_id="ev-T1",
+            conflicts=["Doc A says 50ms; Doc B says 500ms"],
+        )
+
+    models = {
+        "analyse": ScriptedChatModel(responses=[AnalyseOutput(questions=[])]),
+        "requirements": ScriptedChatModel(responses=[RequirementsOutput(requirements=[_req("R1")])]),
+        "plan": ScriptedChatModel(responses=[PlanOutput(tasks=[_task("T1", owns=["R1"])])]),
+        "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
+        "report": ScriptedChatModel(responses=[_simple_report_draft(["R1"], {"R1": ["ev-T1"]})]),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
+    }
+    emitted, _ = _patch_deps(monkeypatch, models, fake_subagent)
+
+    graph = build_research_graph(InMemorySaver())
+    cfg = {"configurable": {"thread_id": "conflict-ask-1"}}
+    ctx = _make_context()
+
+    paused = await _run_past_approval(graph, cfg, ctx)
+    intr = paused["__interrupt__"][0].value
+    assert intr == {
+        "type": "resolve_conflicts",
+        "conflicts": ["Doc A says 50ms; Doc B says 500ms"],
+    }
+    assert any(kind == "conflicts_detected" for _, kind, _ in emitted)
+
+    final = await graph.ainvoke(
+        Command(
+            resume={
+                "source_priority": "Prefer Doc A (production spec)",
+                "resolutions": [
+                    {"conflict": "Doc A says 50ms; Doc B says 500ms", "resolution": "Use 50ms from Doc A"}
+                ],
+            }
+        ),
+        config=cfg,
+        context=ctx,
+    )
+    assert "__interrupt__" not in final
+    assert final["stop_reason"] == "satisfied"
+    assert final["report"]["conflicts"] == []
+    report_prompt = str(models["report"].calls[0][-1].content)
+    assert "Use 50ms from Doc A" in report_prompt
+    assert "Prefer Doc A (production spec)" in report_prompt
+
+
+@pytest.mark.asyncio
+async def test_report_synthesizes_from_given_context_and_normalizes_evidence_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
+        if task.task_id == "T1":
+            return _outcome("T1", req_id="R1", ev_id="ev-T1")
+        # T2 finds no new chunk for R2, but user provided context directly in the question.
+        return _outcome("T2", req_id=None, status="partial")
+
+    draft = ReportDraftOutput(
+        title="Platform Spec",
+        executive_summary="Platform uses Postgres and targets 10k daily users.",
+        sections=[
+            ReportSection(
+                requirement_id="R1",
+                heading="Storage",
+                sentences=[ReportSentence(text="Uses Postgres.", evidence_ids=["chunk_id: ev-T1"])],
+            ),
+            ReportSection(
+                requirement_id="R2",
+                heading="Target Scale",
+                sentences=[ReportSentence(text="Targets 10k daily users.", evidence_ids=["user_context"])],
+            ),
+        ],
+        evidence_gaps=[],
+        conflicts=[],
+    )
+    models = {
+        "analyse": ScriptedChatModel(responses=[AnalyseOutput(questions=[])]),
+        "requirements": ScriptedChatModel(
+            responses=[RequirementsOutput(requirements=[_req("R1", "Storage"), _req("R2", "Target scale")])]
+        ),
+        "plan": ScriptedChatModel(
+            responses=[PlanOutput(tasks=[_task("T1", owns=["R1"]), _task("T2", owns=["R2"])])]
+        ),
+        "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
+        "assess": ScriptedChatModel(responses=[FollowupPlanOutput(tasks=[])]),
+        "report": ScriptedChatModel(responses=[draft]),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
+    }
+    _patch_deps(monkeypatch, models, fake_subagent)
+
+    graph = build_research_graph(InMemorySaver())
+    final = await _run_past_approval(
+        graph,
+        {"configurable": {"thread_id": "given-ctx-1"}},
+        _make_context(),
+        question="Write a spec. Our platform targets 10k daily users.",
+    )
+    report = final["report"]
+    kept_texts = [s["text"] for sec in report["sections"] for s in sec["sentences"]]
+    assert kept_texts == ["Uses Postgres.", "Targets 10k daily users."]
+    assert report["evidence_gaps"] == []
+    assert {c["id"] for c in report["citations"]} == {"ev-T1", "user_context"}
+
+
+@pytest.mark.asyncio
+async def test_write_report_preserves_verified_requirements_omitted_by_writer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_subagent(task: ResearchTask, **kwargs: Any) -> SubagentOutcome:
+        return _outcome(task.task_id, req_id=task.owns[0], ev_id=f"ev-{task.task_id}")
+
+    # Writer only drafts R1 and silently omits R2 even though T2 verified findings for R2.
+    models = {
+        "analyse": ScriptedChatModel(responses=[AnalyseOutput(questions=[])]),
+        "requirements": ScriptedChatModel(
+            responses=[RequirementsOutput(requirements=[_req("R1", "Vision"), _req("R2", "Non-functional reqs")])]
+        ),
+        "plan": ScriptedChatModel(
+            responses=[PlanOutput(tasks=[_task("T1", owns=["R1"]), _task("T2", owns=["R2"])])]
+        ),
+        "plan_qa": ScriptedChatModel(responses=[PlanQAOutput(violations=[])]),
+        "report": ScriptedChatModel(responses=[_simple_report_draft(["R1"], {"R1": ["ev-T1"]})]),
+        "verify": ScriptedChatModel(responses=[ReportVerificationOutput(verdicts=[])]),
+    }
+    _patch_deps(monkeypatch, models, fake_subagent)
+
+    graph = build_research_graph(InMemorySaver())
+    final = await _run_past_approval(graph, {"configurable": {"thread_id": "preserve-r2"}}, _make_context())
+    sec_ids = [sec["requirement_id"] for sec in final["report"]["sections"]]
+    assert sec_ids == ["R1", "R2"]
+    assert "Verified claim for R2" in final["report"]["markdown"]
 
 
 @pytest.mark.asyncio

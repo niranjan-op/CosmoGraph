@@ -1944,3 +1944,171 @@ async def test_finalize_never_overwrites_a_terminal_message():
 
     await agent._finalize_ai_message(SqlSession(), message_uuid="a1", status="cancelled")  # type: ignore[arg-type]
     assert "WHERE message_uuid = :m AND status IN ('pending', 'streaming')" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_extract_temporary_attachment_route_stateless_and_validates(monkeypatch):
+    import io
+
+    import docx
+    import httpx
+
+    import main
+    from src.kc.core.auth import get_current_user
+    from src.kc.core.db import get_session
+
+    proj_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    db_writes: list[str] = []
+
+    class ReadOnlySession:
+        async def execute(self, stmt, _params=None):
+            sql = str(stmt)
+            if any(k in sql.upper() for k in ("INSERT", "UPDATE", "DELETE")):
+                db_writes.append(sql)
+            return FakeScalarResult()
+
+    async def fake_member(*_a, **_kw):
+        return "owner"
+
+    async def override_user():
+        return {"user_uuid": user_id, "email": "dev@example.com"}
+
+    async def override_sess():
+        yield ReadOnlySession()
+
+    monkeypatch.setattr(main, "_ensure_member", fake_member)
+    main.app.dependency_overrides[get_current_user] = override_user
+    main.app.dependency_overrides[get_session] = override_sess
+
+    buf = io.BytesIO()
+    d = docx.Document()
+    d.add_paragraph("Temporary scratch note: target latency is 45ms.")
+    d.save(buf)
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as ac:
+            r_docx = await ac.post(
+                f"/projects/{proj_id}/extract-temporary",
+                files={
+                    "file": (
+                        "scratch.docx",
+                        buf.getvalue(),
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    )
+                },
+            )
+            assert r_docx.status_code == 200
+            body = r_docx.json()
+            assert body["name"] == "scratch.docx"
+            assert "target latency is 45ms" in body["content"]
+            assert db_writes == []
+
+            r_bad = await ac.post(
+                f"/projects/{proj_id}/extract-temporary",
+                files={"file": ("malware.exe", b"MZ...", "application/octet-stream")},
+            )
+            assert r_bad.status_code == 415
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_agent_turn_uses_ephemeral_attachments_without_indexing(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from tests.unit.fakes import ScriptedChatModel
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {"answer": "The temporary note specifies 45ms latency.", "citations": []},
+                        "id": "call_submit_temp",
+                    }
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (scripted, "m"))
+    monkeypatch.setattr(agent, "compute_source_scope", lambda *a, **kw: _async_val(([], [], {})))
+
+    res = await agent.run_agentic_turn(
+        session=None,
+        project_uuid="p1",
+        user_uuid="u1",
+        query="What target latency is in my attached note?",
+        mode="managed",
+        consume_quota=False,
+        ephemeral_attachments=[
+            {"name": "scratch.txt", "content": "Target p95 latency is 45ms for the checkout API."}
+        ],
+    )
+    assert "45ms" in res["answer"]
+    sys_prompt = str(scripted.calls[0][0].content)
+    assert "<temporary_attachments>" in sys_prompt
+    assert "scratch.txt" in sys_prompt
+    assert "45ms" in sys_prompt
+
+
+@pytest.mark.asyncio
+async def test_agent_turn_passes_multimodal_temporary_image_and_upgrades_vision_tier(monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    from tests.unit.fakes import ScriptedChatModel
+
+    captured_model_req: dict[str, object] = {}
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_answer",
+                        "args": {
+                            "answer": "The attached poster shows ProofPath architecture accurately.",
+                            "cited_chunk_ids": [],
+                            "uses_project_facts": True,
+                        },
+                        "id": "call_submit_img",
+                    }
+                ],
+            )
+        ]
+    )
+
+    def fake_chat_model(**kw):
+        captured_model_req.update(kw)
+        return scripted, "nvidia/nemotron-3.5-super-vl:free"
+
+    monkeypatch.setattr(agent, "chat_model_for_request", fake_chat_model)
+    monkeypatch.setattr(agent, "compute_source_scope", lambda *a, **kw: _async_val(([], [], {})))
+
+    tiny_png_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    res = await agent.run_agentic_turn(
+        session=None,
+        project_uuid="p1",
+        user_uuid="u1",
+        query="Is this accurate?",
+        mode="managed",
+        model="nvidia/nemotron-3.5-lightning:free",
+        consume_quota=False,
+        ephemeral_attachments=[{"name": "poster.png", "image_data_url": tiny_png_url}],
+    )
+    assert captured_model_req["tier"] == "medium"
+    assert captured_model_req["model"] is None  # upgraded off text-only lightning model
+    human_msg = scripted.calls[0][-1]
+    assert isinstance(human_msg.content, list)
+    assert any(
+        isinstance(b, dict) and b.get("type") == "image_url" and b["image_url"]["url"] == tiny_png_url
+        for b in human_msg.content
+    )
+    assert any(
+        isinstance(b, dict) and b.get("type") == "text" and "poster.png" in str(b.get("text"))
+        for b in human_msg.content
+    )
+    assert len(scripted.calls) == 1  # citation gate did NOT reject answer about temporary image
+    assert "ProofPath architecture" in res["answer"]

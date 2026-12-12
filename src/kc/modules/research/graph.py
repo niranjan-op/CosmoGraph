@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from typing import Any, Literal, cast
 
@@ -20,12 +21,20 @@ from src.kc.modules.chat.citations import humanize_answer_references
 from src.kc.modules.chat.manifest import build_workspace_manifest
 from src.kc.modules.chat.tools import TurnToolContext
 from src.kc.modules.research import events
+from src.kc.modules.research.deslop import (
+    clean_document_title,
+    deslop_markdown,
+    infer_document_genre,
+    strip_internal_report_sections,
+)
+from src.kc.modules.research.evidence import _lookup_ledger_item
 from src.kc.modules.research.policy import Step, model_for_step
 from src.kc.modules.research.prompts import (
     ANALYSE_SYSTEM_PROMPT,
     FOLLOWUP_PLAN_SYSTEM_PROMPT,
     PLAN_QA_SYSTEM_PROMPT,
     PLAN_SYSTEM_PROMPT,
+    REPORT_POLISH_SYSTEM_PROMPT,
     REPORT_VERIFIER_SYSTEM_PROMPT,
     REPORT_WRITER_SYSTEM_PROMPT,
     REQUIREMENTS_SYSTEM_PROMPT,
@@ -33,6 +42,7 @@ from src.kc.modules.research.prompts import (
     build_followup_plan_prompt,
     build_plan_prompt,
     build_plan_qa_prompt,
+    build_report_polish_prompt,
     build_report_verifier_prompt,
     build_report_writer_prompt,
     build_requirements_prompt,
@@ -70,9 +80,21 @@ def _drop_run_semaphore(run_uuid: str) -> None:
     _RUN_SEMAPHORES.pop(run_uuid, None)
 
 
+_PRIORITY_HINT_RE = re.compile(
+    r"\b(priority|prioritiz\w*|precedence|order of relevance|relevance order|"
+    r"supersede\w*|authoritative|source\s+ranking|conflicting\s+sources?|if\s+sources?\s+conflict)\b",
+    re.IGNORECASE,
+)
+_DEFAULT_PRIORITY_QUESTION = (
+    "If sources contain conflicting information, what order of relevance or source priority "
+    "should take precedence?"
+)
+
+
 class AnalyseOutput(BaseModel):
     questions: list[str] = Field(default_factory=list, max_length=5)
     rationale: str = ""
+    source_priority: str = ""
 
 
 class RequirementsOutput(BaseModel):
@@ -121,6 +143,16 @@ class ReportVerificationOutput(BaseModel):
     verdicts: list[SentenceVerdict] = Field(default_factory=list)
 
 
+class PolishedDocumentOutput(BaseModel):
+    title: str
+    subtitle: str = ""
+    document_type: str = ""
+    markdown: str
+
+
+logger = logging.getLogger(__name__)
+
+
 def allowed_tools_for_context(ctx: ResearchContext) -> set[str]:
     """Allowed planner/sub-agent tool keys for this run (spec §9.8)."""
     tools = {"search", "graph_search_tools"}
@@ -129,17 +161,25 @@ def allowed_tools_for_context(ctx: ResearchContext) -> set[str]:
     return tools
 
 
-def _build_model(step: Step, ctx: ResearchContext, *, reasoning: bool = True) -> BaseChatModel:
-    return model_for_step(
-        step,
-        tier_map=ctx.tier_map,
-        set_name=ctx.model_set,
-        mode=ctx.mode,
-        byok_model=ctx.byok_model,
-        byok_api_key=ctx.byok_api_key,
-        base_url=ctx.base_url,
-        reasoning=reasoning,
-    )
+def _build_model(
+    step: Step,
+    ctx: ResearchContext,
+    *,
+    reasoning: bool = True,
+    max_output_tokens: int | None = None,
+) -> BaseChatModel:
+    kwargs: dict[str, Any] = {
+        "tier_map": ctx.tier_map,
+        "set_name": ctx.model_set,
+        "mode": ctx.mode,
+        "byok_model": ctx.byok_model,
+        "byok_api_key": ctx.byok_api_key,
+        "base_url": ctx.base_url,
+        "reasoning": reasoning,
+    }
+    if max_output_tokens is not None:
+        kwargs["max_output_tokens"] = max_output_tokens
+    return model_for_step(step, **kwargs)
 
 
 async def invoke_structured[TModel: BaseModel](
@@ -287,6 +327,75 @@ def _build_read_context(
     return "\n\n".join(blocks)
 
 
+def _build_user_context_item(
+    question: str,
+    clarifications: list[dict[str, Any]] | None = None,
+    *,
+    source_priority: str | None = None,
+    conflict_resolutions: list[dict[str, str]] | None = None,
+) -> EvidenceItem | None:
+    parts: list[str] = []
+    if question and question.strip():
+        parts.append(question.strip())
+    for item in clarifications or []:
+        q_txt = str(item.get("question") or "").strip()
+        a_txt = str(item.get("answer") or "").strip()
+        if a_txt:
+            parts.append(f"{q_txt}: {a_txt}" if q_txt else a_txt)
+    if source_priority and source_priority.strip():
+        parts.append(f"Source priority: {source_priority.strip()}")
+    for res in conflict_resolutions or []:
+        c_txt = str(res.get("conflict") or "").strip()
+        r_txt = str(res.get("resolution") or "").strip()
+        if r_txt:
+            parts.append(f"Conflict resolution ({c_txt}): {r_txt}" if c_txt else f"Conflict resolution: {r_txt}")
+    if not parts:
+        return None
+    return EvidenceItem(
+        id="user_context",
+        type="user",
+        title="User-provided context",
+        text="\n".join(parts),
+    )
+
+
+def _normalize_conflict_resolutions(
+    conflicts: list[str],
+    resume_val: Any,
+) -> tuple[list[dict[str, str]], str | None]:
+    if resume_val in ("skip", "proceed") or resume_val is None:
+        return [], None
+    source_priority: str | None = None
+    raw_resolutions: Any = None
+    if isinstance(resume_val, dict):
+        if str(resume_val.get("action") or "").strip().lower() in ("skip", "proceed"):
+            sp = str(resume_val.get("source_priority") or "").strip()
+            return [], sp or None
+        sp = str(resume_val.get("source_priority") or "").strip()
+        if sp:
+            source_priority = sp
+        raw_resolutions = resume_val.get("resolutions")
+    elif isinstance(resume_val, list):
+        raw_resolutions = resume_val
+    elif isinstance(resume_val, str) and resume_val.strip():
+        source_priority = resume_val.strip()
+
+    out: list[dict[str, str]] = []
+    if isinstance(raw_resolutions, list):
+        for idx, item in enumerate(raw_resolutions):
+            if isinstance(item, dict):
+                c_txt = str(item.get("conflict") or (conflicts[idx] if idx < len(conflicts) else "")).strip()
+                r_txt = str(item.get("resolution") or item.get("answer") or "").strip()
+                if r_txt:
+                    out.append({"conflict": c_txt, "resolution": r_txt})
+            else:
+                r_txt = str(item or "").strip()
+                if r_txt:
+                    c_txt = conflicts[idx] if idx < len(conflicts) else f"Conflict {idx + 1}"
+                    out.append({"conflict": c_txt, "resolution": r_txt})
+    return out, source_priority
+
+
 def _collect_open_conflicts(results: dict[str, FindingsV1]) -> list[str]:
     conflicts: list[str] = []
     for res in results.values():
@@ -399,6 +508,7 @@ async def _analyse_node(
     runtime: Runtime[ResearchContext],
 ) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
+    question_str = str(state.get("question") or "")
     manifest = await _workspace_manifest(ctx)
     model = _build_model("analyse", ctx)
     try:
@@ -407,7 +517,7 @@ async def _analyse_node(
             AnalyseOutput,
             [
                 SystemMessage(content=ANALYSE_SYSTEM_PROMPT),
-                HumanMessage(content=build_analyse_prompt(str(state.get("question") or ""), manifest)),
+                HumanMessage(content=build_analyse_prompt(question_str, manifest)),
             ],
             session=ctx.session,
             meter_standalone=ctx.meter_global,
@@ -416,12 +526,34 @@ async def _analyse_node(
         return await _global_cap_command(ctx, exc, return_node="analyse")
 
     questions = [q.strip() for q in out.questions if q and q.strip()][:5]
+    source_priority: str | None = (out.source_priority or "").strip() or None
+    if source_priority is None and _PRIORITY_HINT_RE.search(question_str):
+        # User already stated source priority / order of relevance directly in their prompt.
+        source_priority = question_str.strip()
+
+    has_multiple_sources = len(ctx.source_scope) >= 2 or (len(ctx.source_scope) >= 1 and ctx.web_enabled)
+    if (
+        source_priority is None
+        and has_multiple_sources
+        and not any(_PRIORITY_HINT_RE.search(q) for q in questions)
+    ):
+        # Guarantee an order-of-relevance question (within the 5-question cap) when multiple sources exist.
+        questions = [*questions[:4], _DEFAULT_PRIORITY_QUESTION] if len(questions) >= 5 else [*questions, _DEFAULT_PRIORITY_QUESTION]
+
     await events.emit(
         ctx.run_uuid,
         "analyse_completed",
-        {"question_count": len(questions), "questions": questions},
+        {
+            "question_count": len(questions),
+            "questions": questions,
+            "has_source_priority": source_priority is not None,
+        },
     )
-    return {"clarifying_questions": questions, "llm_calls": 1}
+    return {
+        "clarifying_questions": questions,
+        "source_priority": source_priority,
+        "llm_calls": 1,
+    }
 
 
 def _route_after_analyse(state: ResearchState) -> Literal["clarify", "extract_requirements"]:
@@ -436,6 +568,11 @@ async def _clarify_node(state: ResearchState, runtime: Runtime[ResearchContext])
     await events.emit(ctx.run_uuid, "clarify_requested", {"questions": questions})
     resume_val = interrupt({"type": "clarify", "questions": questions})
     clarifications = _normalize_clarifications(questions, resume_val)
+    source_priority = state.get("source_priority")
+    for item in clarifications:
+        if _PRIORITY_HINT_RE.search(item.get("question", "")) and item.get("answer", "").strip():
+            source_priority = item["answer"].strip()
+            break
     await events.emit(
         ctx.run_uuid,
         "clarify_completed",
@@ -443,9 +580,10 @@ async def _clarify_node(state: ResearchState, runtime: Runtime[ResearchContext])
             "skipped": len(clarifications) == 0,
             "answer_count": len(clarifications),
             "clarifications": clarifications,
+            "has_source_priority": bool(source_priority),
         },
     )
-    return {"clarifications": clarifications}
+    return {"clarifications": clarifications, "source_priority": source_priority}
 
 
 async def _extract_requirements_node(
@@ -554,8 +692,9 @@ async def _validate_node(
     qa_violations: list[PlanViolation] = []
     qa_calls = 0
     if not det_violations:
-        # Light-tier QA check disables hidden reasoning (Ruling 3).
-        qa_model = _build_model("plan_qa", ctx, reasoning=False)
+        # Light-tier QA check disables hidden reasoning (Ruling 3) and caps output tokens
+        # so a runaway structured-output loop cannot stall or crash the run.
+        qa_model = _build_model("plan_qa", ctx, reasoning=False, max_output_tokens=2048)
         try:
             qa_out = await invoke_structured(
                 qa_model,
@@ -573,10 +712,12 @@ async def _validate_node(
                 session=ctx.session,
                 meter_standalone=ctx.meter_global,
             )
+            qa_violations = list(qa_out.violations)
+            qa_calls = 1
         except AppShutdownError as exc:
             return await _global_cap_command(ctx, exc, return_node="validate")
-        qa_violations = list(qa_out.violations)
-        qa_calls = 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Advisory plan_qa skipped after error: %s", exc)
 
     all_violations = [*det_violations, *qa_violations]
     should_repair = bool(all_violations) and repair_round < settings.research_max_repair_rounds
@@ -658,6 +799,8 @@ async def _approve_node(
             "wave_baseline_verified": 0,
             "open_conflicts": [],
             "reconciled_conflict_keys": [],
+            "conflicts_asked_keys": [],
+            "conflict_resolutions": [],
             "cap_hit": None,
         },
     )
@@ -695,6 +838,9 @@ def _route_after_dispatch(state: ResearchState) -> list[Send] | Literal["assess"
     requirements = list(state.get("requirements") or [])
     results = dict(state.get("results") or {})
     ledger = dict(state.get("ledger") or {})
+    question = str(state.get("question") or "")
+    clarifications = list(state.get("clarifications") or [])
+    source_priority = state.get("source_priority")
     return [
         Send(
             "subagent",
@@ -704,6 +850,9 @@ def _route_after_dispatch(state: ResearchState) -> list[Send] | Literal["assess"
                 "requirements": [r for r in requirements if r.id in t.owns],
                 "read_context": _build_read_context(t, results, ledger=ledger),
                 "upstream_ledger": ledger if t.reads else {},
+                "question": question,
+                "clarifications": clarifications,
+                "source_priority": source_priority,
             },
         )
         for t in ready
@@ -716,6 +865,9 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
     reqs: list[Requirement] = list(payload.get("requirements") or [])
     read_context: str = str(payload.get("read_context") or "")
     upstream_ledger: dict[str, EvidenceItem] = dict(payload.get("upstream_ledger") or {})
+    question: str = str(payload.get("question") or "")
+    clarifications: list[dict[str, str]] = list(payload.get("clarifications") or [])
+    source_priority: str | None = payload.get("source_priority")
 
     tool_ctx = TurnToolContext(
         project_uuid=ctx.project_uuid,
@@ -757,6 +909,9 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
                 emit=_emit_sub,
                 meter_standalone=ctx.meter_global,
                 upstream_ledger=upstream_ledger or None,
+                question=question or None,
+                clarifications=clarifications or None,
+                source_priority=source_priority,
             )
     except AppShutdownError as exc:
         await events.emit(
@@ -786,7 +941,7 @@ async def _subagent_node(payload: dict[str, Any], runtime: Runtime[ResearchConte
 async def _assess_node(
     state: ResearchState,
     runtime: Runtime[ResearchContext],
-) -> Command[Literal["dispatch", "write_report", "cap_hit"]]:
+) -> Command[Literal["dispatch", "resolve_conflicts", "write_report", "cap_hit"]]:
     ctx = runtime.context
     # If any sub-agent hit the global cap during the wave, pause immediately without advancing wave count.
     if state.get("cap_hit"):
@@ -797,15 +952,30 @@ async def _assess_node(
     results_map: dict[str, FindingsV1] = dict(state.get("results") or {})
     all_findings = [f for f in (state.get("findings") or []) if f.verified]
 
-    wave = int(state.get("wave") or 0) + 1
-    baseline = int(state.get("wave_baseline_verified") or 0)
-    new_verified = max(0, len(all_findings) - baseline)
-    llm_calls = int(state.get("llm_calls") or 0)
-
     all_conflicts = _collect_open_conflicts(results_map)
     reconciled_keys = list(state.get("reconciled_conflict_keys") or [])
     reconciled_set = set(reconciled_keys)
     unreconciled_conflicts = [c for c in all_conflicts if c not in reconciled_set]
+    asked_keys = list(state.get("conflicts_asked_keys") or [])
+    unasked_conflicts = [c for c in unreconciled_conflicts if c not in set(asked_keys)]
+    source_priority = (state.get("source_priority") or "").strip() or None
+
+    # Pause and ask the user whenever conflicting responses are found and no order of relevance was provided.
+    if unasked_conflicts and not source_priority:
+        await events.emit(
+            ctx.run_uuid,
+            "conflicts_detected",
+            {"conflicts": unasked_conflicts, "count": len(unasked_conflicts)},
+        )
+        return Command(
+            goto="resolve_conflicts",
+            update={"open_conflicts": all_conflicts},
+        )
+
+    wave = int(state.get("wave") or 0) + 1
+    baseline = int(state.get("wave_baseline_verified") or 0)
+    new_verified = max(0, len(all_findings) - baseline)
+    llm_calls = int(state.get("llm_calls") or 0)
 
     # Planned tasks whose dependencies just finished always run next (budget permitting): the plan
     # was approved, and skipping its deepest tasks would report their requirements as evidence gaps.
@@ -903,6 +1073,7 @@ async def _assess_node(
                         max_new_tasks=remaining_slots,
                         max_tool_calls_per_task=settings.research_max_tool_calls_per_task,
                         gaps_summary=gaps_summary,
+                        source_priority=source_priority,
                     )
                 ),
             ],
@@ -948,6 +1119,44 @@ async def _assess_node(
     )
 
 
+async def _resolve_conflicts_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> Command[Literal["assess"]]:
+    ctx = runtime.context
+    all_conflicts = list(state.get("open_conflicts") or [])
+    asked_keys = list(state.get("conflicts_asked_keys") or [])
+    reconciled_keys = list(state.get("reconciled_conflict_keys") or [])
+    pending_conflicts = [c for c in all_conflicts if c not in set(asked_keys)]
+
+    resume_val = interrupt({"type": "resolve_conflicts", "conflicts": pending_conflicts})
+    new_resolutions, new_priority = _normalize_conflict_resolutions(pending_conflicts, resume_val)
+
+    merged_resolutions = [*list(state.get("conflict_resolutions") or []), *new_resolutions]
+    effective_priority = new_priority or state.get("source_priority")
+    next_asked = list(dict.fromkeys([*asked_keys, *pending_conflicts]))
+    next_reconciled = list(dict.fromkeys([*reconciled_keys, *pending_conflicts]))
+
+    await events.emit(
+        ctx.run_uuid,
+        "conflicts_resolved",
+        {
+            "resolved_count": len(new_resolutions),
+            "has_source_priority": bool(effective_priority),
+            "proceeded": len(new_resolutions) == 0 and not new_priority,
+        },
+    )
+    return Command(
+        goto="assess",
+        update={
+            "conflicts_asked_keys": next_asked,
+            "reconciled_conflict_keys": next_reconciled,
+            "conflict_resolutions": merged_resolutions,
+            "source_priority": effective_priority,
+        },
+    )
+
+
 async def _cap_hit_node(
     state: ResearchState,
     runtime: Runtime[ResearchContext],
@@ -961,6 +1170,7 @@ async def _cap_hit_node(
         "assess",
         "write_report",
         "verify_report",
+        "polish_report",
     ]
 ]:
     ctx = runtime.context
@@ -1011,12 +1221,17 @@ async def _write_report_node(
     runtime: Runtime[ResearchContext],
 ) -> dict[str, Any] | Command[Literal["cap_hit"]]:
     ctx = runtime.context
+    question_str = str(state.get("question") or "")
+    clarifications = list(state.get("clarifications") or [])
     requirements = list(state.get("requirements") or [])
     verified_findings = [f for f in (state.get("findings") or []) if f.verified]
     covered_reqs = {f.requirement for f in verified_findings}
     unmet_reqs = [r for r in requirements if r.id not in covered_reqs]
     open_conflicts = list(state.get("open_conflicts") or [])
+    source_priority = (state.get("source_priority") or "").strip() or None
+    conflict_resolutions = list(state.get("conflict_resolutions") or [])
     stop_reason = str(state.get("stop_reason") or "satisfied")
+    ledger = dict(state.get("ledger") or {})
 
     model = _build_model("report", ctx)
     try:
@@ -1027,13 +1242,16 @@ async def _write_report_node(
                 SystemMessage(content=REPORT_WRITER_SYSTEM_PROMPT),
                 HumanMessage(
                     content=build_report_writer_prompt(
-                        question=str(state.get("question") or ""),
+                        question=question_str,
                         requirements=requirements,
                         verified_findings=verified_findings,
                         unmet_requirements=unmet_reqs,
                         open_conflicts=open_conflicts,
                         stop_reason=stop_reason,
-                        clarifications=list(state.get("clarifications") or []),
+                        clarifications=clarifications,
+                        ledger=ledger,
+                        source_priority=source_priority,
+                        conflict_resolutions=conflict_resolutions,
                     )
                 ),
             ],
@@ -1043,15 +1261,52 @@ async def _write_report_node(
     except AppShutdownError as exc:
         return await _global_cap_command(ctx, exc, return_node="write_report")
 
-    # Guarantee unmet requirements and open conflicts are never silently omitted from the report.
+    # Ensure no requirement with verified findings is silently dropped if the writer stops early.
+    drafted_req_ids = {
+        sec.requirement_id
+        for sec in draft.sections
+        if any(s.text.strip() for s in sec.sentences)
+    }
+    sections_list = list(draft.sections)
+    for req in requirements:
+        if req.id in covered_reqs and req.id not in drafted_req_ids:
+            req_findings = [f for f in verified_findings if f.requirement == req.id]
+            fallback_sentences = [
+                ReportSentence(
+                    text=f.claim.strip(),
+                    evidence_ids=[e.id for e in f.evidence],
+                )
+                for f in req_findings
+                if f.claim.strip() and f.evidence
+            ]
+            if fallback_sentences:
+                sections_list.append(
+                    ReportSection(
+                        requirement_id=req.id,
+                        heading=f"{req.id}: {req.text[:100].rstrip('.')}",
+                        sentences=fallback_sentences,
+                    )
+                )
+                drafted_req_ids.add(req.id)
+
     gaps = list(draft.evidence_gaps)
     existing_gaps_blob = "\n".join(gaps)
     for req in unmet_reqs:
-        if req.id not in existing_gaps_blob:
-            gaps.append(f"{req.id}: {req.text} (insufficient verified evidence)")
-    conflicts = list(dict.fromkeys([*draft.conflicts, *open_conflicts]))
+        if req.id not in drafted_req_ids and req.id not in existing_gaps_blob:
+            gaps.append(f"{req.id}: {req.text} (limited source coverage)")
 
-    normalized = draft.model_copy(update={"evidence_gaps": gaps, "conflicts": conflicts})
+    # Drop conflicts that the user explicitly resolved; keep unresolved conflicts documented.
+    resolved_conflict_keys = {
+        str(r.get("conflict") or "").strip()
+        for r in conflict_resolutions
+        if str(r.get("resolution") or "").strip()
+    }
+    remaining_open = [c for c in open_conflicts if c not in resolved_conflict_keys]
+    conflicts = list(dict.fromkeys([*draft.conflicts, *remaining_open]))
+
+    normalized = draft.model_copy(
+        update={"sections": sections_list, "evidence_gaps": gaps, "conflicts": conflicts}
+    )
     await events.emit(
         ctx.run_uuid,
         "report_drafted",
@@ -1071,12 +1326,17 @@ async def _verify_report_node(
     ctx = runtime.context
     draft = ReportDraftOutput.model_validate(state.get("draft_report") or {})
     ledger: dict[str, EvidenceItem] = dict(state.get("ledger") or {})
-    verified_findings = [f for f in (state.get("findings") or []) if f.verified]
-    allowed_verified_ids = {
-        ref.id for f in verified_findings for ref in f.evidence if ref.id in ledger
-    }
+    user_ev = _build_user_context_item(
+        str(state.get("question") or ""),
+        list(state.get("clarifications") or []),
+        source_priority=state.get("source_priority"),
+        conflict_resolutions=list(state.get("conflict_resolutions") or []),
+    )
+    if user_ev is not None and user_ev.id not in ledger:
+        ledger[user_ev.id] = user_ev
 
-    # Step 1: Deterministic ledger gate strips any sentence citing unretrieved/unverified evidence IDs.
+    # Step 1: Deterministic ledger gate strips any sentence citing unretrieved/fabricated evidence IDs,
+    # while allowing normalized IDs from the retrieved evidence ledger and user-provided context.
     pre_sections: list[dict[str, Any]] = []
     candidates: list[dict[str, object]] = []
     removed_count = 0
@@ -1084,7 +1344,11 @@ async def _verify_report_node(
     for sec_idx, sec in enumerate(draft.sections):
         surviving: list[dict[str, Any]] = []
         for sent in sec.sentences:
-            valid_ids = [eid for eid in sent.evidence_ids if eid in allowed_verified_ids]
+            valid_ids: list[str] = []
+            for raw_eid in sent.evidence_ids:
+                hit = _lookup_ledger_item(str(raw_eid), ledger)
+                if hit is not None and hit[0] not in valid_ids:
+                    valid_ids.append(hit[0])
             if not valid_ids:
                 removed_count += 1
                 continue
@@ -1117,7 +1381,7 @@ async def _verify_report_node(
     llm_calls = 0
     rejected_pairs: set[tuple[int, int]] = set()
     if candidates:
-        verify_model = _build_model("verify", ctx, reasoning=False)
+        verify_model = _build_model("verify", ctx, reasoning=False, max_output_tokens=4096)
         try:
             ver_out = await invoke_structured(
                 verify_model,
@@ -1136,12 +1400,14 @@ async def _verify_report_node(
                 session=ctx.session,
                 meter_standalone=ctx.meter_global,
             )
+            llm_calls = 1
+            for verdict in ver_out.verdicts:
+                if not verdict.supported:
+                    rejected_pairs.add((verdict.section_index, verdict.sentence_index))
         except AppShutdownError as exc:
             return await _global_cap_command(ctx, exc, return_node="verify_report")
-        llm_calls = 1
-        for verdict in ver_out.verdicts:
-            if not verdict.supported:
-                rejected_pairs.add((verdict.section_index, verdict.sentence_index))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Report LLM verifier fell back to ledger gate after error: %s", exc)
 
     verified_sections: list[dict[str, Any]] = []
     used_evidence_ids: set[str] = set()
@@ -1225,6 +1491,116 @@ async def _verify_report_node(
     return {"draft_report": verified_report, "llm_calls": llm_calls}
 
 
+def _render_clean_deliverable_fallback(
+    *,
+    title: str,
+    executive_summary: str,
+    sections: list[dict[str, Any]],
+) -> str:
+    """Deterministic fallback deliverable when the LLM polish pass is unavailable."""
+    parts: list[str] = []
+    if title.strip():
+        parts.append(f"# {title.strip()}")
+    if executive_summary.strip():
+        parts.append(f"## Executive Summary\n\n{executive_summary.strip()}")
+    for sec in sections:
+        heading = re.sub(r"^R\d+\s*[:\-–—]\s*", "", str(sec.get("heading") or "").strip(), flags=re.IGNORECASE)
+        sents = [str(s.get("text") or "").strip() for s in (sec.get("sentences") or []) if str(s.get("text") or "").strip()]
+        if not sents:
+            continue
+        # Group into readable 3-sentence paragraphs instead of one giant wall of text.
+        paragraphs = [" ".join(sents[i : i + 3]) for i in range(0, len(sents), 3)]
+        body = "\n\n".join(paragraphs)
+        parts.append(f"## {heading or 'Overview'}\n\n{body}")
+    return deslop_markdown(strip_internal_report_sections("\n\n".join(parts)))
+
+
+async def _polish_report_node(
+    state: ResearchState,
+    runtime: Runtime[ResearchContext],
+) -> dict[str, Any] | Command[Literal["cap_hit"]]:
+    ctx = runtime.context
+    report = dict(state.get("draft_report") or {})
+    question_str = str(state.get("question") or "")
+    clarifications = list(state.get("clarifications") or [])
+    verified_sections = list(report.get("sections") or [])
+    summary = str(report.get("executive_summary") or "").strip()
+    raw_title = str(report.get("title") or question_str or "Technical Report")
+    genre = infer_document_genre(question_str, raw_title, clarifications)
+    clean_title = clean_document_title(raw_title, fallback=raw_title or genre)
+
+    deliverable_md = _render_clean_deliverable_fallback(
+        title=clean_title,
+        executive_summary=summary,
+        sections=verified_sections,
+    )
+    subtitle = ""
+    doc_type = genre
+    used_llm = False
+    llm_calls = 0
+
+    if verified_sections or summary:
+        try:
+            polish_model = _build_model("polish", ctx, reasoning=False)
+        except KeyError:
+            polish_model = None
+
+        if polish_model is not None:
+            try:
+                polished = await invoke_structured(
+                    polish_model,
+                    PolishedDocumentOutput,
+                    [
+                        SystemMessage(content=REPORT_POLISH_SYSTEM_PROMPT),
+                        HumanMessage(
+                            content=build_report_polish_prompt(
+                                question=question_str,
+                                title=clean_title,
+                                document_type=genre,
+                                executive_summary=summary,
+                                sections=verified_sections,
+                                clarifications=clarifications,
+                            )
+                        ),
+                    ],
+                    session=ctx.session,
+                    meter_standalone=ctx.meter_global,
+                )
+                llm_calls = 1
+                candidate_body = deslop_markdown(strip_internal_report_sections(polished.markdown))
+                if candidate_body:
+                    clean_title = clean_document_title(polished.title or clean_title, fallback=clean_title)
+                    subtitle = deslop_markdown(polished.subtitle or "").strip()
+                    if subtitle.lower() == clean_title.lower():
+                        subtitle = ""
+                    doc_type = (polished.document_type or "").strip() or genre
+                    # Ensure Markdown begins with a single clean H1 title for standalone `.md` & preview.
+                    first_line = candidate_body.splitlines()[0].strip() if candidate_body else ""
+                    if first_line.startswith("# "):
+                        deliverable_md = candidate_body
+                    else:
+                        deliverable_md = f"# {clean_title}\n\n{candidate_body}"
+                    used_llm = True
+            except AppShutdownError as exc:
+                return await _global_cap_command(ctx, exc, return_node="polish_report")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Report polish pass fell back to deterministic formatting: %s", exc)
+
+    updated_report = {
+        **report,
+        "title": clean_title,
+        "subtitle": subtitle,
+        "document_type": doc_type,
+        "deliverable_markdown": deliverable_md,
+    }
+    await events.emit(
+        ctx.run_uuid,
+        "report_polished",
+        {"document_type": doc_type, "llm_polished": used_llm},
+    )
+    return {"draft_report": updated_report, "llm_calls": llm_calls}
+
+
 async def _finish_node(state: ResearchState, runtime: Runtime[ResearchContext]) -> dict[str, Any]:
     ctx = runtime.context
     report = dict(state.get("draft_report") or {})
@@ -1254,9 +1630,11 @@ def build_research_graph(checkpointer: Any) -> CompiledStateGraph[ResearchState,
     builder.add_node("dispatch", _dispatch_node)
     builder.add_node("subagent", cast(Any, _subagent_node))
     builder.add_node("assess", _assess_node)
+    builder.add_node("resolve_conflicts", _resolve_conflicts_node)
     builder.add_node("cap_hit", _cap_hit_node)
     builder.add_node("write_report", _write_report_node)
     builder.add_node("verify_report", _verify_report_node)
+    builder.add_node("polish_report", _polish_report_node)
     builder.add_node("finish", _finish_node)
 
     builder.add_edge(START, "analyse")
@@ -1275,7 +1653,8 @@ def build_research_graph(checkpointer: Any) -> CompiledStateGraph[ResearchState,
     )
     builder.add_edge("subagent", "assess")
     builder.add_edge("write_report", "verify_report")
-    builder.add_edge("verify_report", "finish")
+    builder.add_edge("verify_report", "polish_report")
+    builder.add_edge("polish_report", "finish")
     builder.add_edge("finish", END)
 
     return builder.compile(checkpointer=checkpointer)

@@ -417,6 +417,28 @@ async def _run_attempt(
     return None, llm_calls, val_err or "invalid submit_findings after tool budget exhausted"
 
 
+def _build_user_context_evidence(
+    question: str | None,
+    clarifications: list[dict[str, str]] | None = None,
+) -> EvidenceItem | None:
+    parts: list[str] = []
+    if question and question.strip():
+        parts.append(question.strip())
+    for item in clarifications or []:
+        q_txt = str(item.get("question") or "").strip()
+        a_txt = str(item.get("answer") or "").strip()
+        if a_txt:
+            parts.append(f"{q_txt}: {a_txt}" if q_txt else a_txt)
+    if not parts:
+        return None
+    return EvidenceItem(
+        id="user_context",
+        type="user",
+        title="User-provided context",
+        text="\n".join(parts),
+    )
+
+
 async def run_subagent(
     task: ResearchTask,
     *,
@@ -428,11 +450,25 @@ async def run_subagent(
     emit: Callable[[str, dict[str, Any]], Awaitable[None]],
     meter_standalone: bool = False,
     upstream_ledger: dict[str, EvidenceItem] | None = None,
+    question: str | None = None,
+    clarifications: list[dict[str, str]] | None = None,
+    source_priority: str | None = None,
 ) -> SubagentOutcome:
     """Run one research sub-agent task with fixed harness, single escalation retry, and ledger verification."""
     system_prompt = build_subagent_system_prompt(task.specialty)
-    task_brief = build_subagent_task_brief(task, requirements, read_context)
-    _seed_upstream_urls(ctx, upstream_ledger, task.tools)
+    task_brief = build_subagent_task_brief(
+        task,
+        requirements,
+        read_context,
+        question=question,
+        clarifications=clarifications,
+        source_priority=source_priority,
+    )
+    effective_upstream = dict(upstream_ledger or {})
+    user_ev = _build_user_context_evidence(question, clarifications)
+    if user_ev is not None and user_ev.id not in effective_upstream:
+        effective_upstream[user_ev.id] = user_ev
+    _seed_upstream_urls(ctx, effective_upstream or None, task.tools)
 
     await emit("subagent_started", {"task_id": task.task_id, "specialty": task.specialty})
 
@@ -446,7 +482,7 @@ async def run_subagent(
         session=session,
         emit=emit,
         meter_standalone=meter_standalone,
-        upstream_ledger=upstream_ledger,
+        upstream_ledger=effective_upstream or None,
     )
     total_llm_calls = calls_1
     active_ctx = ctx
@@ -459,7 +495,7 @@ async def run_subagent(
             {"task_id": task.task_id, "reason": scrub_secrets(fail_reason or "invalid findings")},
         )
         retry_ctx = _clone_fresh_context(ctx, max_tool_calls=max(0, int(task.budget.max_tool_calls)))
-        _seed_upstream_urls(retry_ctx, upstream_ledger, task.tools)
+        _seed_upstream_urls(retry_ctx, effective_upstream or None, task.tools)
         escalated_model = model_factory("subagent_escalated")
         raw_result, calls_2, _ = await _run_attempt(
             task=task,
@@ -470,7 +506,7 @@ async def run_subagent(
             session=session,
             emit=emit,
             meter_standalone=meter_standalone,
-            upstream_ledger=upstream_ledger,
+            upstream_ledger=effective_upstream or None,
         )
         total_llm_calls += calls_2
         active_ctx = retry_ctx
@@ -481,7 +517,7 @@ async def run_subagent(
     if raw_result is None:
         final_result = FindingsV1(task_id=task.task_id, status="failed", findings=[], criteria=[])
     else:
-        combined_ledger = _with_upstream(evidence, upstream_ledger)
+        combined_ledger = _with_upstream(evidence, effective_upstream or None)
         verified, drop_reasons, _samples = verify_findings_detailed(raw_result.findings, combined_ledger)
         dropped_findings = len(raw_result.findings) - len(verified)
         final_result = raw_result.model_copy(update={"task_id": task.task_id, "findings": verified})

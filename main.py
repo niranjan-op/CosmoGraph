@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import logging
 import os
@@ -74,8 +75,11 @@ from src.kc.modules.exports import (
     MEDIA_TYPES,
     ArtifactExportFormat,
     ExportFormat,
+    ExportVariant,
     MessageNotExportableError,
     build_message_export,
+    build_research_report_export,
+    build_research_report_markdown,
     export_filename,
     render_docx,
     render_pdf,
@@ -1423,6 +1427,133 @@ async def update_conversation_excluded_sources(
         _raise_domain_http_error(exc)
 
 
+_MAX_TEMP_EXTRACT_CHARS = 16000
+
+
+def _extract_binary_file_text_sync(data: bytes, ext: str) -> str:
+    """Stateless in-memory text extraction for temporary chat attachments (no S3/DB/indexing)."""
+    if ext in (".txt", ".md", ".csv"):
+        return data.decode("utf-8", errors="replace")
+    if ext == ".pdf":
+        import pypdfium2
+
+        pdf = pypdfium2.PdfDocument(data)
+        try:
+            pages: list[str] = []
+            for idx in range(len(pdf)):
+                page = pdf[idx]
+                textpage = page.get_textpage()
+                txt = (textpage.get_text_bounded() or "").strip()
+                textpage.close()
+                page.close()
+                if txt:
+                    pages.append(f"[Page {idx + 1}]\n{txt}")
+                if sum(len(p) for p in pages) >= _MAX_TEMP_EXTRACT_CHARS + 2000:
+                    break
+            return "\n\n".join(pages)
+        finally:
+            pdf.close()
+    if ext == ".docx":
+        import docx
+
+        doc = docx.Document(io.BytesIO(data))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                if any(cells):
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts)
+    if ext == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            lines: list[str] = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                lines.append(f"## Sheet: {sheet_name}")
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                    if vals:
+                        lines.append(" | ".join(vals))
+                    if sum(len(line) for line in lines) >= _MAX_TEMP_EXTRACT_CHARS + 2000:
+                        break
+            return "\n".join(lines)
+        finally:
+            wb.close()
+    return ""
+
+
+@app.post("/projects/{project_uuid}/extract-temporary")
+async def extract_temporary_attachment(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    file: UploadFile = File(...),  # noqa: B008
+):
+    """Extract text from a temporary chat attachment in memory without storing or indexing it."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    ext = await verify_file_type(file)
+    size, _doc_hash = await verify_file_size(file)
+    data = await file.read()
+    filename = file.filename or f"attachment{ext}"
+
+    if ext in (".png", ".jpg", ".jpeg"):
+        import base64
+
+        from langchain_core.messages import HumanMessage
+
+        from src.kc.core.models import message_text
+        from src.kc.modules.ingestion.images import _build_vision_model, describe_image
+
+        mime = file.content_type or "image/png"
+        label = await describe_image(data, mime, filename)
+        parts = [label.description.strip()] if label.description else []
+        if label.mermaid:
+            parts.append(f"```mermaid\n{label.mermaid}\n```")
+        raw_text = "\n\n".join(p for p in parts if p)
+        if not raw_text:
+            # Plain-text vision fallback when structured output fails on free vision models.
+            try:
+                b64 = base64.b64encode(data).decode()
+                vis = _build_vision_model()
+                reply = await vis.ainvoke(
+                    [
+                        HumanMessage(
+                            content=[
+                                {
+                                    "type": "text",
+                                    "text": f"Transcribe all visible text, headings, labels, numbers, and diagram structure from this image ({filename}) accurately and completely.",
+                                },
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                            ]
+                        )
+                    ]
+                )
+                raw_text = message_text(reply).strip()
+            except Exception as vis_exc:  # noqa: BLE001
+                logging.warning("Plain-text temporary image fallback failed for %s: %s", filename, scrub_secrets(str(vis_exc)))
+        raw_text = raw_text or f"Image file: {filename}"
+    else:
+        raw_text = await asyncio.to_thread(_extract_binary_file_text_sync, data, ext)
+
+    clean_text = raw_text.strip()
+    truncated = len(clean_text) > _MAX_TEMP_EXTRACT_CHARS
+    return {
+        "name": filename,
+        "size_bytes": size,
+        "content": clean_text[:_MAX_TEMP_EXTRACT_CHARS],
+        "truncated": truncated,
+    }
+
+
+class EphemeralAttachment(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    content: str = Field(default="", max_length=_MAX_TEMP_EXTRACT_CHARS)
+    image_data_url: str | None = Field(default=None, max_length=7_500_000)
+
+
 class MessageTurnRequest(BaseModel):
     query: str = Field(min_length=1, max_length=settings.chat_max_query_chars)
     excluded_doc_uuids: list[uuid.UUID] | None = None
@@ -1438,6 +1569,8 @@ class MessageTurnRequest(BaseModel):
     history: list[dict[str, Any]] | None = None
     base_url: str | None = None
     search_limits: dict[str, int] | None = None
+    ephemeral_attachments: list[EphemeralAttachment] | None = Field(default=None, max_length=5)
+    attached_doc_names: list[str] | None = Field(default=None, max_length=10)
 
 
 @app.post("/projects/{project_uuid}/conversations/{convo_uuid}/messages")
@@ -1482,6 +1615,10 @@ async def post_conversation_message(
             base_url=body.base_url,
             history=body.history,
             search_limits_override=body.search_limits,
+            ephemeral_attachments=[a.model_dump() for a in body.ephemeral_attachments]
+            if body.ephemeral_attachments
+            else None,
+            attached_doc_names=body.attached_doc_names,
         )
         await session.commit()
         return res
@@ -1588,6 +1725,10 @@ async def stream_conversation_message(
                     "base_url": body.base_url,
                     "history": body.history,
                     "search_limits_override": body.search_limits,
+                    "ephemeral_attachments": [a.model_dump() for a in body.ephemeral_attachments]
+                    if body.ephemeral_attachments
+                    else None,
+                    "attached_doc_names": body.attached_doc_names,
                     "on_trace": _on_trace,
                 }
                 if pre_human_uuid and pre_ai_uuid:
@@ -2191,6 +2332,81 @@ async def stop_project_research_run(
         _raise_research_route_error(exc)
 
 
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}/export")
+async def export_research_run_report(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    fmt: Annotated[ArtifactExportFormat, Query(alias="format")] = "md",
+    variant: Annotated[ExportVariant, Query()] = "clean",
+    include_references: Annotated[bool, Query()] = False,
+    author: Annotated[str | None, Query(max_length=120)] = None,
+    organization: Annotated[str | None, Query(max_length=120)] = None,
+    version: Annotated[str | None, Query(max_length=40)] = None,
+):
+    """Download a completed deep-research report as Plain Text (.txt), Markdown (.md), PDF (.pdf), or Word (.docx)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    is_branded = variant == "audit"
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        export_doc = build_research_report_export(
+            run,
+            variant=variant,
+            include_references=include_references,
+            author=author,
+            organization=organization,
+            version=version,
+        )
+        if hasattr(session, "execute"):
+            await consume_global_resource(
+                session,
+                kind="doc_export",
+                amount=1,
+                cap=settings.global_daily_exports,
+                cost_micros=usd_to_micros(settings.cost_per_export_usd),
+            )
+            await session.commit()
+    except MessageNotExportableError as exc:
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_research_route_error(exc)
+
+    if fmt == "md":
+        md_title, markdown = build_research_report_markdown(
+            run,
+            variant=variant,
+            include_references=include_references,
+            author=author,
+            organization=organization,
+            version=version,
+        )
+        return Response(
+            content=markdown.encode("utf-8"),
+            media_type=MEDIA_TYPES["md"],
+            headers={
+                "Content-Disposition": f'attachment; filename="{export_filename(md_title, "md", branded=is_branded)}"'
+            },
+        )
+    renderer = render_txt if fmt == "txt" else (render_pdf if fmt == "pdf" else render_docx)
+    content = await asyncio.to_thread(renderer, export_doc)
+    return Response(
+        content=content,
+        media_type=MEDIA_TYPES[fmt],
+        headers={
+            "Content-Disposition": f'attachment; filename="{export_filename(export_doc.title, fmt, branded=is_branded)}"'
+        },
+    )
+
+
 @app.get("/projects/{project_uuid}/research/runs/{run_uuid}/events")
 async def stream_research_run_events(
     project_uuid: uuid.UUID,
@@ -2684,8 +2900,8 @@ async def export_artifact(
         if fmt == "md":
             versions = list(detail.get("versions") or [])
             content_str = str(versions[0].get("content") if versions else "")
-            title = str(detail.get("title") or "artifact")
-            fname = export_filename(title, "md")
+            title = str(detail.get("title") or "document")
+            fname = export_filename(title, "md", branded=False)
             return Response(
                 content=content_str.encode("utf-8"),
                 media_type=MEDIA_TYPES["md"],
@@ -2706,7 +2922,9 @@ async def export_artifact(
     return Response(
         content=content,
         media_type=MEDIA_TYPES[fmt],
-        headers={"Content-Disposition": f'attachment; filename="{export_filename(export_doc.title, fmt)}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{export_filename(export_doc.title, fmt, branded=False)}"'
+        },
     )
 
 

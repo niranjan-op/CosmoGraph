@@ -545,7 +545,7 @@ export interface PlanViolation {
 
 export interface ResearchEvidenceItem {
   id: string
-  type: 'chunk' | 'node' | 'url'
+  type: 'chunk' | 'node' | 'url' | 'user'
   doc_uuid?: string | null
   page?: number | null
   url?: string | null
@@ -566,12 +566,25 @@ export interface ResearchReportSection {
 
 export interface ResearchReport {
   title: string
+  subtitle?: string | null
+  document_type?: string | null
   executive_summary: string
   sections: ResearchReportSection[]
   evidence_gaps: string[]
   conflicts: string[]
   citations: ResearchEvidenceItem[]
   markdown: string
+  deliverable_markdown?: string | null
+  artifact_uuid?: string | null
+  preferred_format?: ArtifactExportFormat
+}
+
+export interface ResearchExportOptions {
+  variant?: 'clean' | 'audit'
+  includeReferences?: boolean
+  author?: string
+  organization?: string
+  version?: string
 }
 
 export type PendingInterrupt =
@@ -584,6 +597,10 @@ export type PendingInterrupt =
       requirements: ResearchRequirement[]
       tasks: ResearchTask[]
       violations: PlanViolation[]
+    }
+  | {
+      type: 'resolve_conflicts'
+      conflicts: string[]
     }
   | {
       type: 'cap_hit'
@@ -640,6 +657,13 @@ export type ResearchRespondPayload =
       action: 'edit'
       requirements: Array<{ id?: string; text: string; source?: string }>
       note?: string
+      model?: string
+      base_url?: string
+    }
+  | {
+      action?: 'proceed'
+      resolutions?: Array<{ conflict: string; resolution: string }>
+      source_priority?: string
       model?: string
       base_url?: string
     }
@@ -1155,6 +1179,37 @@ export async function updateExcludedSourcesApi(
   )
 }
 
+export interface EphemeralAttachmentPayload {
+  name: string
+  content?: string
+  image_data_url?: string
+}
+
+export interface TemporaryAttachmentExtractResponse {
+  name: string
+  size_bytes: number
+  content: string
+  truncated: boolean
+}
+
+export async function extractTemporaryFileApi(
+  idToken: string,
+  projectUuid: string,
+  file: File,
+): Promise<TemporaryAttachmentExtractResponse> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/extract-temporary`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+    body: form,
+  })
+  return readApiResponse<TemporaryAttachmentExtractResponse>(
+    res,
+    `Failed to read temporary attachment ${file.name}`,
+  )
+}
+
 export async function sendConversationMessageApi(
   idToken: string,
   projectUuid: string,
@@ -1173,6 +1228,8 @@ export async function sendConversationMessageApi(
     research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
     history?: Array<{ type: string; content: string }>
     search_limits?: Record<string, number>
+    ephemeral_attachments?: EphemeralAttachmentPayload[]
+    attached_doc_names?: string[]
     byokKey?: string | null
     serpKey?: string | null
   },
@@ -1200,6 +1257,8 @@ export async function sendConversationMessageApi(
         research_mode: payload.research_mode ?? 'quick',
         history: payload.history,
         search_limits: payload.search_limits,
+        ephemeral_attachments: payload.ephemeral_attachments,
+        attached_doc_names: payload.attached_doc_names,
       }),
     },
   )
@@ -1332,6 +1391,8 @@ export async function sendConversationMessageStreamApi(
     research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
     history?: Array<{ type: string; content: string }>
     search_limits?: Record<string, number>
+    ephemeral_attachments?: EphemeralAttachmentPayload[]
+    attached_doc_names?: string[]
     byokKey?: string | null
     serpKey?: string | null
   },
@@ -1368,6 +1429,8 @@ export async function sendConversationMessageStreamApi(
         research_mode: payload.research_mode ?? 'quick',
         history: payload.history,
         search_limits: payload.search_limits,
+        ephemeral_attachments: payload.ephemeral_attachments,
+        attached_doc_names: payload.attached_doc_names,
       }),
     },
   )
@@ -1609,6 +1672,34 @@ export async function stopResearchRunApi(
     headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<ResearchRun>(res, 'Failed to stop deep research run')
+}
+
+export async function exportResearchRunApi(
+  idToken: string,
+  projectUuid: string,
+  runUuid: string,
+  format: ArtifactExportFormat,
+  options?: ResearchExportOptions,
+): Promise<ExportedFile> {
+  const params = new URLSearchParams({ format })
+  if (options?.variant) params.set('variant', options.variant)
+  if (options?.includeReferences) params.set('include_references', 'true')
+  if (options?.author?.trim()) params.set('author', options.author.trim())
+  if (options?.organization?.trim()) params.set('organization', options.organization.trim())
+  if (options?.version?.trim()) params.set('version', options.version.trim())
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/research/runs/${runUuid}/export?${params.toString()}`,
+    { headers: buildRuntimeHeaders(idToken) },
+  )
+  if (!res.ok) {
+    await readApiResponse<never>(
+      res,
+      `Failed to export deep research report as ${format.toUpperCase()}`,
+    )
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const match = /filename="([^"]+)"/.exec(disposition)
+  return { blob: await res.blob(), filename: match?.[1] ?? `document.${format}` }
 }
 
 const TERMINAL_RESEARCH_EVENT_KINDS = new Set(['run_finished', 'run_failed', 'run_cancelled'])

@@ -86,6 +86,13 @@ class ExportDocument:
     meta: str
     blocks: list[Block]
     sources: list[SourceRef] = field(default_factory=list)
+    subtitle: str = ""
+    author: str = ""
+    organization: str = ""
+    version: str = ""
+    date_label: str = ""
+    branded: bool = True
+    sources_heading: str = "Sources"
 
 
 def safe_link(href: str | None) -> str | None:

@@ -1,13 +1,19 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircleIcon,
   BookOpenIcon,
   CheckCircle2Icon,
+  CheckIcon,
   ChevronDownIcon,
   ClockIcon,
+  CopyIcon,
   CpuIcon,
   DatabaseIcon,
+  DownloadIcon,
+  FileCodeIcon,
   FileSearchIcon,
+  FileTextIcon,
+  FileTypeIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayersIcon,
@@ -16,6 +22,7 @@ import {
   RefreshCwIcon,
   SearchCheckIcon,
   ShieldAlertIcon,
+  SlidersHorizontalIcon,
   SparklesIcon,
   SquareIcon,
   Trash2Icon,
@@ -26,13 +33,23 @@ import { PasswordInput } from '../shared/PasswordInput'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../ui/collapsible'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '../ui/dropdown-menu'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '../ui/hover-card'
 import { Input } from '../ui/input'
+import { Progress } from '../ui/progress'
 import { Spinner } from '../ui/spinner'
 import { Textarea } from '../ui/textarea'
 import { Trace, TraceDescription, TraceIcon, TraceLine, TraceTitle } from '../ui/trace'
 import {
   ApiError,
+  type ArtifactExportFormat,
+  type ResearchExportOptions,
   type ResearchRequirement,
   type ResearchRespondPayload,
   type ResearchTaskStatus,
@@ -67,6 +84,11 @@ export interface DeepResearchPanelProps {
   onStop: (runUuid: string) => Promise<void>
   onRefreshRun: (runUuid: string) => Promise<void>
   onInspectCitation: (cit: MessageCitation) => void
+  onExportReport?: (
+    runUuid: string,
+    format: ArtifactExportFormat,
+    options?: ResearchExportOptions,
+  ) => Promise<void>
 }
 
 interface EditableRequirementRow {
@@ -152,6 +174,209 @@ function runStatusLabel(
   }
 }
 
+function formatDurationShort(totalSeconds: number): string {
+  const sec = Math.max(0, Math.round(totalSeconds))
+  if (sec < 60) return `${sec}s`
+  const mins = Math.floor(sec / 60)
+  const rem = sec % 60
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`
+}
+
+function parseIsoMs(iso?: string | null): number | null {
+  if (!iso) return null
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function computeResearchProgress(
+  liveState: ResearchRunLiveState,
+  nowMs: number,
+): {
+  percent: number
+  stageLabel: string
+  etaLabel: string
+  elapsedLabel: string | null
+  visible: boolean
+} {
+  const { run, events, tasks } = liveState
+  if (run.status === 'cancelled' || run.status === 'failed') {
+    return { percent: 0, stageLabel: '', etaLabel: '', elapsedLabel: null, visible: false }
+  }
+
+  const createdMs = parseIsoMs(run.created_at)
+  const approvedMs = parseIsoMs(run.approved_at)
+  const finishedMs = parseIsoMs(run.finished_at)
+  const pending = run.pending_interrupt
+
+  if (run.status === 'completed') {
+    const startRef = approvedMs ?? createdMs
+    const totalSec =
+      startRef !== null && finishedMs !== null ? Math.max(1, (finishedMs - startRef) / 1000) : null
+    return {
+      percent: 100,
+      stageLabel: 'Research report ready',
+      etaLabel: totalSec !== null ? `Completed in ${formatDurationShort(totalSec)}` : 'Completed',
+      elapsedLabel: null,
+      visible: true,
+    }
+  }
+
+  const eventKinds = new Set(events.map((e) => e.kind))
+  const taskArr = Object.values(tasks)
+  const totalTasks = taskArr.length
+  const doneTasks = taskArr.filter(
+    (t) => t.status !== 'pending' && t.status !== 'running',
+  ).length
+  const runningTasks = taskArr.filter((t) => t.status === 'running').length
+
+  // Waiting on user input
+  if (pending) {
+    if (pending.type === 'clarify') {
+      return {
+        percent: 12,
+        stageLabel: 'Waiting for clarification',
+        etaLabel: 'Paused for your input',
+        elapsedLabel: null,
+        visible: true,
+      }
+    }
+    if (pending.type === 'approve_plan') {
+      const plannedCount = pending.tasks.length || totalTasks || 1
+      // Baseline estimate: ~22s per planned task (parallelism factored in) + ~25s for report & verification
+      const estRunSec = Math.max(30, Math.round(plannedCount * 22 + 25))
+      return {
+        percent: 25,
+        stageLabel: 'Waiting for plan approval',
+        etaLabel: `Est. ~${formatDurationShort(estRunSec)} to run ${plannedCount} task${plannedCount === 1 ? '' : 's'}`,
+        elapsedLabel: null,
+        visible: true,
+      }
+    }
+    if (pending.type === 'resolve_conflicts') {
+      const taskFrac = totalTasks > 0 ? doneTasks / totalTasks : 0.7
+      return {
+        percent: Math.round(25 + taskFrac * 55),
+        stageLabel: 'Conflicting sources found — awaiting resolution',
+        etaLabel: 'Paused for your input',
+        elapsedLabel: null,
+        visible: true,
+      }
+    }
+    return {
+      percent: totalTasks > 0 ? Math.round(25 + (doneTasks / totalTasks) * 55) : 30,
+      stageLabel: 'Paused — action needed',
+      etaLabel: 'Waiting for your input',
+      elapsedLabel: null,
+      visible: true,
+    }
+  }
+
+  if (run.status === 'paused') {
+    return {
+      percent: totalTasks > 0 ? Math.round(25 + (doneTasks / totalTasks) * 55) : 30,
+      stageLabel: run.resume_after ? 'Paused until daily capacity reset' : 'Paused',
+      etaLabel: run.resume_after ? `Resumes ${formatResetTimestamp(run.resume_after)}` : 'Paused',
+      elapsedLabel: null,
+      visible: true,
+    }
+  }
+
+  // Active planning phase (before plan approval)
+  if (run.status === 'drafting') {
+    const elapsedSec = createdMs !== null ? Math.max(0, (nowMs - createdMs) / 1000) : 0
+    let percent = 6
+    let stageLabel = 'Analysing question...'
+    let estRemaining = 24
+    if (eventKinds.has('plan_validated') || eventKinds.has('plan_created')) {
+      percent = 22
+      stageLabel = 'Validating research plan...'
+      estRemaining = 8
+    } else if (eventKinds.has('requirements_extracted')) {
+      percent = 17
+      stageLabel = 'Drafting research plan...'
+      estRemaining = 14
+    } else if (eventKinds.has('analyse_completed')) {
+      percent = 12
+      stageLabel = 'Extracting requirements...'
+      estRemaining = 18
+    }
+    const etaSec = Math.max(5, estRemaining - Math.min(elapsedSec * 0.35, estRemaining - 5))
+    return {
+      percent,
+      stageLabel,
+      etaLabel: `Est. ~${formatDurationShort(etaSec)} for plan`,
+      elapsedLabel: elapsedSec >= 2 ? `${formatDurationShort(elapsedSec)} elapsed` : null,
+      visible: true,
+    }
+  }
+
+  // Active execution phase (running)
+  const execStartMs = approvedMs ?? createdMs
+  const elapsedSec = execStartMs !== null ? Math.max(0, (nowMs - execStartMs) / 1000) : 0
+  const elapsedLabel = elapsedSec >= 2 ? `${formatDurationShort(elapsedSec)} elapsed` : null
+
+  if (eventKinds.has('report_polished')) {
+    return {
+      percent: 97,
+      stageLabel: 'Finalizing & saving document...',
+      etaLabel: 'Est. < 5s left',
+      elapsedLabel,
+      visible: true,
+    }
+  }
+  if (eventKinds.has('report_verified')) {
+    return {
+      percent: 93,
+      stageLabel: 'Formatting & polishing document...',
+      etaLabel: 'Est. ~10s left',
+      elapsedLabel,
+      visible: true,
+    }
+  }
+  if (eventKinds.has('report_drafted')) {
+    return {
+      percent: 88,
+      stageLabel: 'Verifying report citations...',
+      etaLabel: 'Est. ~18s left',
+      elapsedLabel,
+      visible: true,
+    }
+  }
+
+  const allTasksDone = totalTasks > 0 && doneTasks >= totalTasks && runningTasks === 0
+  if (allTasksDone) {
+    return {
+      percent: 83,
+      stageLabel: 'Drafting final research document...',
+      etaLabel: 'Est. ~25s left',
+      elapsedLabel,
+      visible: true,
+    }
+  }
+
+  const effectiveTotal = Math.max(totalTasks, 1)
+  // Give partial credit for currently running tasks so the bar advances smoothly during waves.
+  const effectiveDone = Math.min(effectiveTotal, doneTasks + runningTasks * 0.35)
+  const percent = Math.min(80, Math.max(28, Math.round(25 + (effectiveDone / effectiveTotal) * 55)))
+  const remainingTasks = Math.max(0, effectiveTotal - doneTasks)
+
+  // Blend observed per-task pace with a conservative prior (~24s/task + 25s report/verify)
+  const observedPace = doneTasks > 0 && elapsedSec > 4 ? elapsedSec / doneTasks : null
+  const perTaskSec = observedPace !== null ? observedPace * 0.65 + 24 * 0.35 : 24
+  const rawEta = remainingTasks * perTaskSec + 25 - (runningTasks > 0 ? Math.min(elapsedSec * 0.25, 15) : 0)
+  const etaLabel =
+    rawEta <= 12
+      ? 'Wrapping up…'
+      : `Est. ~${formatDurationShort(Math.min(rawEta, 1800))} left`
+
+  const stageLabel =
+    totalTasks > 0
+      ? `Researching (${doneTasks}/${totalTasks} task${totalTasks === 1 ? '' : 's'} complete)`
+      : 'Running research agents...'
+
+  return { percent, stageLabel, etaLabel, elapsedLabel, visible: true }
+}
+
 function nextRequirementId(rows: EditableRequirementRow[]): string {
   let maxNum = 0
   for (const r of rows) {
@@ -175,6 +400,7 @@ export function DeepResearchPanel({
   onStop,
   onRefreshRun,
   onInspectCitation,
+  onExportReport,
 }: DeepResearchPanelProps): React.ReactElement {
   const {
     run,
@@ -286,6 +512,63 @@ export function DeepResearchPanel({
   const [reenterSerpKey, setReenterSerpKey] = useState('')
   const [reenterModel, setReenterModel] = useState(defaultByokModel || '')
   const [reenterBaseUrl, setReenterBaseUrl] = useState('')
+
+  // Conflict-resolution form state (keyed to current conflict list)
+  const pendingConflicts = useMemo(
+    () => (pending?.type === 'resolve_conflicts' ? pending.conflicts : []),
+    [pending],
+  )
+  const conflictKey = useMemo(
+    () => (pending?.type === 'resolve_conflicts' ? pendingConflicts.join('|') : ''),
+    [pending, pendingConflicts],
+  )
+  const [conflictDraft, setConflictDraft] = useState<{
+    key: string
+    priority: string
+    resolutions: string[]
+  }>({ key: '', priority: '', resolutions: [] })
+  const conflictPriority = conflictDraft.key === conflictKey ? conflictDraft.priority : ''
+  const conflictResolutions = useMemo(
+    () =>
+      conflictDraft.key === conflictKey
+        ? conflictDraft.resolutions
+        : pendingConflicts.map(() => ''),
+    [conflictDraft, conflictKey, pendingConflicts],
+  )
+  const updateConflictPriority = (val: string) => {
+    setConflictDraft((prev) => ({
+      key: conflictKey,
+      priority: val,
+      resolutions: prev.key === conflictKey ? prev.resolutions : pendingConflicts.map(() => ''),
+    }))
+  }
+  const updateConflictResolution = (idx: number, val: string) => {
+    setConflictDraft((prev) => {
+      const base = prev.key === conflictKey ? prev.resolutions : pendingConflicts.map(() => '')
+      const next = [...base]
+      next[idx] = val
+      return {
+        key: conflictKey,
+        priority: prev.key === conflictKey ? prev.priority : '',
+        resolutions: next,
+      }
+    })
+  }
+
+  // Report copy / download state
+  const [copiedReport, setCopiedReport] = useState(false)
+  const [exportingFormat, setExportingFormat] = useState<ArtifactExportFormat | null>(null)
+  const [exportOptionsOpen, setExportOptionsOpen] = useState(false)
+  const [exportVariant, setExportVariant] = useState<'clean' | 'audit'>('clean')
+  const [exportIncludeRefs, setExportIncludeRefs] = useState(false)
+  const [exportAuthor, setExportAuthor] = useState('')
+  const [exportOrganization, setExportOrganization] = useState('')
+  const [exportVersion, setExportVersion] = useState('')
+  useEffect(() => {
+    if (!copiedReport) return
+    const timer = window.setTimeout(() => setCopiedReport(false), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copiedReport])
 
   // Action submission + error feedback (keyed to run phase so stale errors clear automatically)
   const [submittingAction, setSubmittingAction] = useState<string | null>(null)
@@ -457,6 +740,73 @@ export function DeepResearchPanel({
   const showActiveSpinner =
     !isTerminal && !pending && !(run.status === 'paused' && run.resume_after)
 
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!showActiveSpinner) return
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [showActiveSpinner])
+
+  const progress = useMemo(
+    () => computeResearchProgress(liveState, nowMs),
+    [liveState, nowMs],
+  )
+
+  const handleResolveConflictsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const pairs = pendingConflicts
+      .map((conflict, idx) => ({
+        conflict,
+        resolution: (conflictResolutions[idx] ?? '').trim(),
+      }))
+      .filter((item) => item.resolution.length > 0)
+    const priority = conflictPriority.trim()
+    if (!priority && pairs.length === 0) {
+      await submitRespond('conflicts_proceed', { action: 'proceed' })
+      return
+    }
+    await submitRespond('conflicts_submit', {
+      ...(pairs.length > 0 ? { resolutions: pairs } : {}),
+      ...(priority ? { source_priority: priority } : {}),
+    })
+  }
+
+  const handleCopyReport = () => {
+    const text =
+      exportVariant === 'audit'
+        ? run.report?.markdown || reportMarkdown
+        : run.report?.deliverable_markdown || reportMarkdown || run.report?.markdown
+    if (!text) return
+    navigator.clipboard
+      .writeText(text)
+      .then(() => setCopiedReport(true))
+      .catch(() =>
+        setActionError({
+          kind: 'error',
+          message: 'Clipboard access was blocked. Select the report text and copy it manually.',
+        }),
+      )
+  }
+
+  const handleExportReportClick = async (format: ArtifactExportFormat) => {
+    if (!onExportReport) return
+    setExportingFormat(format)
+    setActionError(null)
+    try {
+      await onExportReport(run.run_uuid, format, {
+        variant: exportVariant,
+        includeReferences: exportVariant === 'clean' ? exportIncludeRefs : true,
+        author: exportAuthor.trim() || undefined,
+        organization: exportOrganization.trim() || undefined,
+        version: exportVersion.trim() || undefined,
+      })
+    } catch (err) {
+      handleActionError(err, `Failed to download report as ${format.toUpperCase()}.`)
+    } finally {
+      setExportingFormat(null)
+    }
+  }
+
   return (
     <section
       aria-label="Deep Research Run"
@@ -525,6 +875,32 @@ export function DeepResearchPanel({
           </Button>
         )}
       </header>
+
+      {/* Progress Bar & Estimated Time */}
+      {progress.visible && (
+        <div
+          data-testid="kc-research-progress"
+          className="flex flex-col gap-1.5 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-foreground">{progress.stageLabel}</span>
+            <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums text-muted-foreground">
+              {progress.elapsedLabel && <span>{progress.elapsedLabel}</span>}
+              <span data-testid="kc-research-eta" className="text-foreground/85">
+                {progress.etaLabel}
+              </span>
+              <span data-testid="kc-research-percent" className="font-semibold text-primary">
+                {progress.percent}%
+              </span>
+            </div>
+          </div>
+          <Progress
+            value={progress.percent}
+            aria-label="Deep research progress"
+            className="h-1.5"
+          />
+        </div>
+      )}
 
       {/* Action / HTTP 402 / HTTP 409 Error Notice */}
       {actionError && (
@@ -989,6 +1365,93 @@ export function DeepResearchPanel({
         </div>
       )}
 
+      {/* INTERRUPT 2.5: Conflicting Sources Resolution */}
+      {pending?.type === 'resolve_conflicts' && (
+        <form
+          onSubmit={(e) => void handleResolveConflictsSubmit(e)}
+          data-testid="kc-research-conflicts-form"
+          className="flex flex-col gap-3 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3.5 text-xs"
+        >
+          <div className="flex items-start gap-2">
+            <ShieldAlertIcon
+              aria-hidden="true"
+              className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+            />
+            <div className="flex flex-col gap-0.5">
+              <h4 className="text-sm font-semibold text-foreground">
+                Conflicting information found ({pending.conflicts.length})
+              </h4>
+              <p className="leading-relaxed text-muted-foreground">
+                Specify your preferred order of relevance or clarify how to resolve these conflicts before Deep Research resumes.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor={`dr-conflict-priority-${run.run_uuid}`}
+              className="text-xs font-medium text-foreground"
+            >
+              Order of relevance / source priority (applies across conflicts)
+            </label>
+            <Input
+              id={`dr-conflict-priority-${run.run_uuid}`}
+              data-testid="kc-conflict-priority-input"
+              placeholder="e.g. Prioritize design-v2.pdf over older notes, or prefer uploaded docs over web sources..."
+              value={conflictPriority}
+              disabled={submittingAction !== null}
+              onChange={(e) => updateConflictPriority(e.target.value)}
+              className="text-xs"
+            />
+          </div>
+
+          <div className="flex flex-col gap-2.5">
+            {pending.conflicts.map((conflict, idx) => (
+              <div
+                key={`pending-conflict-${idx}`}
+                className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-background/85 p-2.5"
+              >
+                <p className="text-xs font-medium leading-snug text-foreground">
+                  {idx + 1}. {conflict}
+                </p>
+                <Input
+                  aria-label={`Resolution for conflict ${idx + 1}`}
+                  data-testid={`kc-conflict-resolution-input-${idx}`}
+                  placeholder="Optional specific ruling for this conflict..."
+                  value={conflictResolutions[idx] ?? ''}
+                  disabled={submittingAction !== null}
+                  onChange={(e) => updateConflictResolution(idx, e.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="kc-conflict-proceed-btn"
+              disabled={submittingAction !== null}
+              onClick={() => void submitRespond('conflicts_proceed', { action: 'proceed' })}
+            >
+              {submittingAction === 'conflicts_proceed'
+                ? 'Resuming...'
+                : 'Proceed (note conflicts in report)'}
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              data-testid="kc-conflict-submit-btn"
+              disabled={submittingAction !== null}
+            >
+              {submittingAction === 'conflicts_submit' ? 'Applying...' : 'Apply & resume'}
+            </Button>
+          </div>
+        </form>
+      )}
+
       {/* INTERRUPT 3: Cap-hit Prompt (global vs run_budget) */}
       {pending?.type === 'cap_hit' && (
         <div
@@ -1264,12 +1727,202 @@ export function DeepResearchPanel({
         </div>
       )}
 
-      {/* Final Report + Citations + Evidence Gaps + Conflicts */}
+      {/* Final Report + Download Actions + Citations + Evidence Gaps + Conflicts */}
       {run.status === 'completed' && run.report && (
         <div
           data-testid="kc-research-final-report"
           className="flex flex-col gap-4 border-t border-border/70 pt-3"
         >
+          <div className="flex flex-col gap-2 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                {run.report.artifact_uuid && (
+                  <Badge
+                    variant="secondary"
+                    data-testid="kc-research-saved-doc-badge"
+                    className="font-mono text-[10px]"
+                  >
+                    Saved to Documents
+                  </Badge>
+                )}
+                <span>
+                  {exportVariant === 'clean'
+                    ? 'Clean deliverable (submission-ready)'
+                    : 'Annotated audit copy (with sources & gaps)'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1" role="group" aria-label="Research report actions">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  data-testid="kc-research-copy-btn"
+                  onClick={handleCopyReport}
+                >
+                  {copiedReport ? (
+                    <CheckIcon data-icon="inline-start" aria-hidden="true" className="size-3.5" />
+                  ) : (
+                    <CopyIcon data-icon="inline-start" aria-hidden="true" className="size-3.5" />
+                  )}
+                  {copiedReport ? 'Copied' : 'Copy'}
+                </Button>
+                {onExportReport && (
+                  <>
+                    <Button
+                      type="button"
+                      variant={exportOptionsOpen ? 'secondary' : 'ghost'}
+                      size="xs"
+                      data-testid="kc-research-export-options-btn"
+                      aria-expanded={exportOptionsOpen}
+                      onClick={() => setExportOptionsOpen((prev) => !prev)}
+                    >
+                      <SlidersHorizontalIcon data-icon="inline-start" aria-hidden="true" className="size-3.5" />
+                      Options
+                    </Button>
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          data-testid="kc-research-download-btn"
+                          disabled={exportingFormat !== null}
+                        >
+                          {exportingFormat ? (
+                            <Spinner data-icon="inline-start" className="size-3" />
+                          ) : (
+                            <DownloadIcon data-icon="inline-start" aria-hidden="true" className="size-3.5" />
+                          )}
+                          {exportingFormat
+                            ? `Preparing .${exportingFormat}...`
+                            : 'Download doc'}
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end" data-workspace-theme={theme}>
+                        <DropdownMenuGroup>
+                          <DropdownMenuItem
+                            data-testid="kc-research-download-pdf"
+                            onSelect={() => void handleExportReportClick('pdf')}
+                          >
+                            <FileTextIcon aria-hidden="true" />
+                            Download as PDF (.pdf)
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="kc-research-download-docx"
+                            onSelect={() => void handleExportReportClick('docx')}
+                          >
+                            <FileTypeIcon aria-hidden="true" />
+                            Download as Word (.docx)
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="kc-research-download-md"
+                            onSelect={() => void handleExportReportClick('md')}
+                          >
+                            <FileCodeIcon aria-hidden="true" />
+                            Download as Markdown (.md)
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid="kc-research-download-txt"
+                            onSelect={() => void handleExportReportClick('txt')}
+                          >
+                            <FileTextIcon aria-hidden="true" />
+                            Download as Plain Text (.txt)
+                          </DropdownMenuItem>
+                        </DropdownMenuGroup>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {exportOptionsOpen && onExportReport && (
+              <div
+                data-testid="kc-research-export-options-panel"
+                className="flex flex-col gap-2.5 border-t border-border/60 pt-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded-md border border-border bg-background p-0.5">
+                    <button
+                      type="button"
+                      data-testid="kc-export-variant-clean"
+                      onClick={() => setExportVariant('clean')}
+                      className={cn(
+                        'rounded px-2 py-1 text-[11px] font-medium transition-colors',
+                        exportVariant === 'clean'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      Clean deliverable
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="kc-export-variant-audit"
+                      onClick={() => setExportVariant('audit')}
+                      className={cn(
+                        'rounded px-2 py-1 text-[11px] font-medium transition-colors',
+                        exportVariant === 'audit'
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      Annotated audit copy
+                    </button>
+                  </div>
+
+                  {exportVariant === 'clean' && (
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        data-testid="kc-export-include-refs"
+                        checked={exportIncludeRefs}
+                        onChange={(e) => setExportIncludeRefs(e.target.checked)}
+                        className="size-3.5 rounded border-border accent-primary"
+                      />
+                      <span>Include References section</span>
+                    </label>
+                  )}
+                </div>
+
+                {exportVariant === 'clean' && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <Input
+                      type="text"
+                      value={exportAuthor}
+                      onChange={(e) => setExportAuthor(e.target.value)}
+                      placeholder="Author (optional)"
+                      aria-label="Document author"
+                      data-testid="kc-export-author-input"
+                      maxLength={120}
+                      className="h-7 bg-background text-xs"
+                    />
+                    <Input
+                      type="text"
+                      value={exportOrganization}
+                      onChange={(e) => setExportOrganization(e.target.value)}
+                      placeholder="Organization (optional)"
+                      aria-label="Organization"
+                      data-testid="kc-export-org-input"
+                      maxLength={120}
+                      className="h-7 bg-background text-xs"
+                    />
+                    <Input
+                      type="text"
+                      value={exportVersion}
+                      onChange={(e) => setExportVersion(e.target.value)}
+                      placeholder="Version, e.g. 1.0 (optional)"
+                      aria-label="Document version"
+                      data-testid="kc-export-version-input"
+                      maxLength={40}
+                      className="h-7 bg-background text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <AgentMarkdown content={reportMarkdown} />
 
           {/* Evidence Gaps */}

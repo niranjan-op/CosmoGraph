@@ -499,3 +499,67 @@ async def test_clarify_skip_and_edit_preserves_unchanged_source_and_returns_viol
     sources = {r["id"]: r["source"] for r in payload["requirements"]}
     assert sources == {"R1": "question", "R2": "user_edit"}
     assert any(v["rule"] == "completeness" and "R2" in v["requirement_ids"] for v in payload["violations"])
+
+
+@pytest.mark.asyncio
+async def test_multi_source_adds_order_of_relevance_question_unless_already_provided(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = {
+        "analyse": ScriptedChatModel(
+            responses=[
+                AnalyseOutput(questions=["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]),
+                AnalyseOutput(questions=[], source_priority="spec_v2.pdf overrides notes.pdf"),
+            ]
+        ),
+        "requirements": ScriptedChatModel(
+            responses=[
+                RequirementsOutput(requirements=[_req("R1")]),
+                RequirementsOutput(requirements=[_req("R1")]),
+            ]
+        ),
+        "plan": ScriptedChatModel(
+            responses=[
+                PlanOutput(tasks=[_task("T1", owns=["R1"])]),
+                PlanOutput(tasks=[_task("T1", owns=["R1"])]),
+            ]
+        ),
+        "plan_qa": ScriptedChatModel(
+            responses=[PlanQAOutput(violations=[]), PlanQAOutput(violations=[])]
+        ),
+    }
+    _patch_graph_deps(monkeypatch, models)
+    ctx_multi = _make_context(
+        source_scope=["doc-1", "doc-2"],
+        docs_meta={
+            "doc-1": {"filename": "spec_v2.pdf", "doc_kind": "pdf", "page_count": 5},
+            "doc-2": {"filename": "notes.pdf", "doc_kind": "pdf", "page_count": 3},
+        },
+    )
+
+    # Case 1: multiple sources, no priority stated -> caps at 5 and ensures priority question is included.
+    g1 = build_research_graph(InMemorySaver())
+    cfg1 = {"configurable": {"thread_id": "prio-q-1"}}
+    p1 = await g1.ainvoke({"question": "Write an SRS for our platform"}, config=cfg1, context=ctx_multi)
+    intr = p1["__interrupt__"][0].value
+    assert intr["type"] == "clarify"
+    assert len(intr["questions"]) == 5
+    assert any("order of relevance" in q.lower() or "priority" in q.lower() for q in intr["questions"])
+
+    resumed = await g1.ainvoke(
+        Command(resume={"answers": ["", "", "", "", "Prioritize spec_v2.pdf over notes.pdf"]}),
+        config=cfg1,
+        context=ctx_multi,
+    )
+    assert resumed["source_priority"] == "Prioritize spec_v2.pdf over notes.pdf"
+
+    # Case 2: priority already provided -> does NOT force a clarify interrupt.
+    g2 = build_research_graph(InMemorySaver())
+    cfg2 = {"configurable": {"thread_id": "prio-q-2"}}
+    p2 = await g2.ainvoke(
+        {"question": "Write an SRS; prioritize spec_v2.pdf over notes.pdf if conflicts occur."},
+        config=cfg2,
+        context=ctx_multi,
+    )
+    assert p2["__interrupt__"][0].value["type"] == "approve_plan"
+    assert p2["source_priority"] == "spec_v2.pdf overrides notes.pdf"

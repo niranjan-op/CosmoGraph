@@ -145,6 +145,7 @@ class _SimpleAgentRuntime:
     final_answer: GroundedAgentAnswer | None = None
     citation_retry_used: bool = False
     tool_choice_relaxed: bool = False
+    has_ephemeral_attachments: bool = False
 
     async def emit_trace(self, step: dict[str, Any]) -> None:
         if self.on_trace is None:
@@ -308,7 +309,12 @@ async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[s
     has_verified_citation = any(cid in rt.ctx.shown_chunks for cid in candidate.cited_chunk_ids) or any(
         nid in rt.ctx.shown_nodes for nid in candidate.cited_node_uuids
     )
-    if candidate.uses_project_facts and not has_verified_citation and not state.get("citation_retry", False):
+    if (
+        candidate.uses_project_facts
+        and not has_verified_citation
+        and not rt.has_ephemeral_attachments
+        and not state.get("citation_retry", False)
+    ):
         rt.citation_retry_used = True
         await rt.emit_trace(
             {
@@ -374,6 +380,8 @@ async def run_simple_agent(
     session: AsyncSession | None,
     pre_reserved_calls: int = 0,
     extra_tools: list[BaseTool] | None = None,
+    image_data_urls: list[str] | None = None,
+    has_ephemeral_attachments: bool = False,
 ) -> SimpleAgentResult:
     """Execute one chat turn through the compiled LangGraph simple agent."""
     turn_tools = build_turn_tools(ctx) if extra_tools is None else list(extra_tools)
@@ -391,12 +399,22 @@ async def run_simple_agent(
         on_trace=on_trace,
         session=session,
         pre_reserved_calls=pre_reserved_calls,
+        has_ephemeral_attachments=has_ephemeral_attachments,
     )
+
+    valid_images = [u for u in (image_data_urls or []) if isinstance(u, str) and u.startswith("data:image/")]
+    if valid_images:
+        human_content: str | list[str | dict[str, Any]] = [
+            {"type": "text", "text": query},
+            *({"type": "image_url", "image_url": {"url": url}} for url in valid_images),
+        ]
+    else:
+        human_content = query
 
     initial_messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
         *history,
-        HumanMessage(content=query),
+        HumanMessage(content=human_content),
     ]
     max_calls = int(ctx.max_tool_calls if ctx.max_tool_calls is not None else settings.agent_max_tool_calls_per_turn)
     rt.max_rounds = max_calls + 2

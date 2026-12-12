@@ -419,8 +419,20 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
         scope_set = {str(d) for d in ctx.source_scope}
         effective_excluded = list(ctx.excluded_docs)
         if files is not None:
-            requested_set = {str(f).strip() for f in files if str(f).strip()}
-            allowed_subset = requested_set & scope_set
+            filename_to_ids: dict[str, list[str]] = {}
+            for doc_id in scope_set:
+                fname = str((ctx.docs_meta.get(doc_id) or {}).get("filename") or "").strip().lower()
+                if fname:
+                    filename_to_ids.setdefault(fname, []).append(doc_id)
+            allowed_subset: set[str] = set()
+            for raw_f in files:
+                token = str(raw_f).strip()
+                if not token:
+                    continue
+                if token in scope_set:
+                    allowed_subset.add(token)
+                elif token.lower() in filename_to_ids:
+                    allowed_subset.update(filename_to_ids[token.lower()])
             if not allowed_subset:
                 out_str = "[]"
                 ctx.seen.add(key)
