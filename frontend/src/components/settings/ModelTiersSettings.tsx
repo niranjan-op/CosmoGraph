@@ -49,11 +49,6 @@ const SET_META: Array<{ id: ResearchModelSet; title: string; subtitle: string }>
     title: 'NVIDIA Suite (OpenRouter)',
     subtitle: 'Free-tier OpenRouter models · shared rate limits',
   },
-  {
-    id: 'gemini',
-    title: 'Gemini Suite (Vertex AI)',
-    subtitle: 'Managed Vertex AI models · paid from workspace credit',
-  },
 ]
 
 function formatModelOptionLabel(modelId: string): string {

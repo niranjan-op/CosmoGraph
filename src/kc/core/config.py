@@ -75,7 +75,7 @@ class Settings(DbSettings):
     # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
     llm_max_concurrency: int = 8
 
-    # Model sets & tiers (D029): verified against OpenRouter catalog & Vertex AI docs (2026-12-02)
+    # Model sets & tiers (D029): Vertex AI / Gemini models temporarily removed until Vertex AI is configured.
     model_sets: dict[str, dict[str, str]] = Field(
         default_factory=lambda: {
             "nvidia": {
@@ -83,12 +83,6 @@ class Settings(DbSettings):
                 "medium": "nvidia/nemotron-3.5-super-vl:free",
                 "reasoning": "nvidia/nemotron-3-ultra-550b-a55b:free",
                 "vision": "nvidia/nemotron-3.5-super-vl:free",
-            },
-            "gemini": {
-                "light": "gemini-3.1-flash-lite",
-                "medium": "gemini-3.8-flash",
-                "reasoning": "gemini-3.1-pro-preview",
-                "vision": "gemini-3.1-flash-lite",
             },
         }
     )
@@ -103,9 +97,9 @@ class Settings(DbSettings):
     google_genai_use_vertexai: bool = False
     google_cloud_project: str | None = None
     google_cloud_location: str | None = None
-    image_model: str = "gemini-3.1-flash-lite"
+    image_model: str = "nvidia/nemotron-3.5-super-vl:free"
     embed_model: str = "BAAI/bge-base-en-v1.5"
-    chat_model: str = "gemini-3.1-flash-lite"
+    chat_model: str = "nvidia/nemotron-3.5-lightning:free"
     # Output cap for the chat agent's final answer (thinking + answer on Gemini; completion on OpenRouter).
     chat_max_output_tokens: int = 40000
     # Chat Window Limits & Rolling Compaction

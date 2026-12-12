@@ -489,7 +489,7 @@ async def delete_my_profile(user: CurrentUser, session: DBSession):
     return {"deleted": True}
 
 
-MODEL_SET_NAMES = ("nvidia", "gemini")
+MODEL_SET_NAMES = ("nvidia",)
 MODEL_TIER_NAMES = ("light", "medium", "reasoning")
 
 

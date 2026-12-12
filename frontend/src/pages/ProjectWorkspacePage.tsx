@@ -7143,31 +7143,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
           <DialogFooter className="gap-2 sm:justify-end">
             <Button
               type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                if (dontAskTrainingAgain) {
-                  try {
-                    window.localStorage.setItem(TRAINING_NOTICE_DONT_ASK_KEY, '1')
-                  } catch {
-                    // ignore storage errors
-                  }
-                }
-                if (trainingWarningModel?.id === 'suite-nvidia') {
-                  setSelectedResearchSuite('gemini')
-                } else {
-                  setSelectedModel('gemini-3.1-flash-lite')
-                }
-                setDontAskTrainingAgain(false)
-                setTrainingWarningModel(null)
-              }}
-            >
-              {trainingWarningModel?.id === 'suite-nvidia'
-                ? 'Switch to Gemini Suite'
-                : 'Switch to Gemini 3.1 Flash-Lite'}
-            </Button>
-            <Button
-              type="button"
               size="sm"
               onClick={dismissTrainingWarning}
             >

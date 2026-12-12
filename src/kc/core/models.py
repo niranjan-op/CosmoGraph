@@ -43,8 +43,8 @@ def _provider_for_set(set_name: str) -> ProviderName:
 
 
 def active_managed_set() -> SetName:
-    """Return the active managed provider set: `nvidia` when OpenRouter is configured, else `gemini`."""
-    if (settings.openrouter_api_key or "").strip():
+    """Return the active managed provider set (`nvidia` while Vertex AI / Gemini is disabled)."""
+    if "nvidia" in settings.model_sets:
         return "nvidia"
     return "gemini"
 
@@ -189,7 +189,7 @@ def chat_model_for_request(
                 ),
                 model_id,
             )
-        model_id = requested or settings.model_sets["gemini"][tier]
+        model_id = requested or settings.model_sets.get("gemini", {}).get(tier, "gemini-3.1-flash-lite")
         provider: ProviderName = "vertex" if clean_key.startswith("AQ.") else "gemini_api"
         spec = ModelSpec(provider, model_id)
         return (

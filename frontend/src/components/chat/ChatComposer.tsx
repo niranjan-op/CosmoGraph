@@ -117,7 +117,6 @@ export interface ChatComposerProps {
 }
 
 const NVIDIA_MODELS = MODELS.filter((m) => m.family === 'nvidia')
-const GEMINI_MODELS = MODELS.filter((m) => m.family === 'gemini')
 
 export function ChatComposer({
   theme,
@@ -180,10 +179,7 @@ export function ChatComposer({
   )
   const showNonVisionImageWarning =
     !isDeepResearch && hasAttachedImage && !modelSupportsVision(selectedModel)
-  const recommendedVisionModelId =
-    selectedModelMeta?.family === 'gemini'
-      ? 'gemini-3.8-flash'
-      : 'nvidia/nemotron-3.5-super-vl:free'
+  const recommendedVisionModelId = 'nvidia/nemotron-3.5-super-vl:free'
   const recommendedVisionLabel =
     MODELS.find((m) => m.id === recommendedVisionModelId)?.label ??
     'Nemotron 3.5 Super VL'
@@ -896,33 +892,6 @@ export function ChatComposer({
                         onValueChange={onSelectModel}
                       >
                         {NVIDIA_MODELS.map((m) => (
-                          <DropdownMenuRadioItem
-                            key={m.id}
-                            value={m.id}
-                            className="rounded-md"
-                          >
-                            <span className="flex w-full items-center justify-between gap-2">
-                              <span className="truncate text-xs">{m.label}</span>
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                {m.badge}
-                              </span>
-                            </span>
-                          </DropdownMenuRadioItem>
-                        ))}
-                      </DropdownMenuRadioGroup>
-                    </DropdownMenuGroup>
-
-                    <DropdownMenuSeparator className="my-1" />
-
-                    <DropdownMenuGroup>
-                      <DropdownMenuLabel className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
-                        Gemini · Managed (Vertex AI)
-                      </DropdownMenuLabel>
-                      <DropdownMenuRadioGroup
-                        value={selectedModel}
-                        onValueChange={onSelectModel}
-                      >
-                        {GEMINI_MODELS.map((m) => (
                           <DropdownMenuRadioItem
                             key={m.id}
                             value={m.id}

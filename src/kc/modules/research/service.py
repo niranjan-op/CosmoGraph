@@ -34,7 +34,7 @@ from src.kc.modules.research.state import ResearchContext
 
 logger = logging.getLogger(__name__)
 
-_VALID_MODEL_SETS = frozenset({"nvidia", "gemini"})
+_VALID_MODEL_SETS = frozenset({"nvidia"})
 _EXPORT_FORMAT_PATTERNS: tuple[tuple[re.Pattern[str], Literal["pdf", "docx", "txt", "md"]], ...] = (
     (re.compile(r"(?:\b|\.)pdf\b", re.IGNORECASE), "pdf"),
     (re.compile(r"(?:\b|\.)docx\b|\bword\s+doc(?:ument)?\b", re.IGNORECASE), "docx"),
