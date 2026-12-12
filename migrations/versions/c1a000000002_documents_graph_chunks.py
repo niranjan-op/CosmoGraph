@@ -132,7 +132,12 @@ def upgrade() -> None:
     ) PARTITION BY LIST (project_uuid);
 
     CREATE INDEX chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
-    CREATE INDEX chunks_embed_text_bm25 ON chunks USING bm25 (embed_text) WITH (text_config = 'english');
+    DO $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_textsearch') THEN
+            CREATE INDEX chunks_embed_text_bm25 ON chunks USING bm25 (embed_text) WITH (text_config = 'english');
+        END IF;
+    END $$;
     CREATE INDEX chunks_doc ON chunks (doc_uuid);
 
     CREATE FUNCTION create_project_partition() RETURNS trigger LANGUAGE plpgsql AS $$

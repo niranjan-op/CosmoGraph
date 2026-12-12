@@ -19,7 +19,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
       op.execute("CREATE EXTENSION IF NOT EXISTS vector")
-      op.execute("CREATE EXTENSION IF NOT EXISTS pg_textsearch")
+      op.execute("""
+      DO $$
+      BEGIN
+          IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_textsearch') THEN
+              CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+          END IF;
+      END $$;
+      """)
 
 
 def downgrade() -> None:
