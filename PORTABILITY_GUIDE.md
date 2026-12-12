@@ -36,7 +36,7 @@ Create `pyproject.toml`. API deps stay slim; Docling/torch only in the `worker` 
 
 ```toml
 [project]
-name = "knowledge-cartographer"
+name = "cosmograph"
 version = "0.1.0"
 requires-python = ">=3.13"
 dependencies = [

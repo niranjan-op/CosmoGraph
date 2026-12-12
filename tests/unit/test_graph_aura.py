@@ -27,17 +27,6 @@ async def test_init_aura_schema_runs_constraints_and_indexes(monkeypatch):
     assert any("INDEX node_project_type" in q for q in executed_cypher)
 
 
-async def test_check_aura_health_handles_unavailable(monkeypatch):
-    class BrokenDriver:
-        async def verify_connectivity(self):
-            raise RuntimeError("Instance is paused")
-
-    monkeypatch.setattr(aura, "get_driver", lambda: BrokenDriver())
-    status = await aura.check_aura_health()
-    assert status["ok"] is False
-    assert "paused" in status["error"].lower()
-
-
 async def test_gateway_create_node_returns_candidates_on_duplicate_name(monkeypatch):
     class FakeResult:
         def __init__(self, rows=None, scalar=None):
@@ -171,76 +160,6 @@ async def test_gateway_create_node_succeeds_when_embedder_fails_and_computes_out
     assert params["vec"] is None
     assert params["embed_model"] is None
     assert params["dims"] is None
-
-
-async def test_gateway_update_node_reembeds_outside_session(monkeypatch):
-    session_open = False
-    updated_params: list[dict] = []
-
-    class FakeResult:
-        def __init__(self, rows=None):
-            self._rows = rows or []
-
-        def mappings(self):
-            return self
-
-        def first(self):
-            return self._rows[0] if self._rows else None
-
-    class FakeSession:
-        async def __aenter__(self):
-            nonlocal session_open
-            session_open = True
-            return self
-
-        async def __aexit__(self, *args):
-            nonlocal session_open
-            session_open = False
-
-        async def execute(self, stmt, params=None):
-            sql = str(stmt)
-            if "SELECT node_uuid" in sql:
-                return FakeResult(
-                    rows=[
-                        {
-                            "node_uuid": "n1",
-                            "type": "Decision",
-                            "role": "Decision",
-                            "layer": "Why",
-                            "name": "Old Name",
-                            "summary": "Old summary",
-                            "text": "Old text",
-                            "aliases": ["Alias1"],
-                            "status": "agreed",
-                        }
-                    ]
-                )
-            if "UPDATE nodes" in sql:
-                updated_params.append(params or {})
-            return FakeResult()
-
-        async def commit(self):
-            pass
-
-    async def fake_embed(text_input: str):
-        assert session_open is False, "embed_document in update_node must run outside DB session"
-        return [0.25] * 768
-
-    monkeypatch.setattr(gateway, "SessionLocal", lambda: FakeSession())
-    monkeypatch.setattr(gateway, "embed_document", fake_embed)
-
-    res = await gateway.update_node(
-        project_uuid="p1",
-        node_uuid="n1",
-        name="New Name",
-        summary="New summary",
-    )
-    assert res["status"] == "updated"
-    assert len(updated_params) == 1
-    assert updated_params[0]["dims"] == 768
-    assert updated_params[0]["embed_model"] is not None
-    assert updated_params[0]["vec"] is not None
-
 
 
 async def test_gateway_create_edge_validates_supersedes_scope():

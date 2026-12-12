@@ -237,6 +237,12 @@ async def test_ingestion_chunker_routes_non_image_to_docling_and_stores_chunks(m
 
     monkeypatch.setattr(ingestion, "extract_and_sync_document_graph", fake_extract_graph)
 
+    # Job cancellation/stage helpers use their own DB session, and descriptions call the managed model:
+    # keep this unit test offline.
+    monkeypatch.setattr(ingestion, "_check_cancel", lambda job_id: _async_val(None))
+    monkeypatch.setattr(ingestion, "set_job_stage", lambda job_id, stage: _async_val(None))
+    monkeypatch.setattr(ingestion, "describe_document", lambda filename, chunks, fallback: _async_val(fallback))
+
     await ingestion.chunker({"job_id": 1, "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d1"})
 
     inserts = [p for sql, p in executed_sql if "INSERT INTO chunks" in sql]

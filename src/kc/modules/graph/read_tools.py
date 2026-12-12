@@ -8,11 +8,15 @@ and `evidence` are hydrated on demand from Postgres for only the requested node 
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from typing import Any, Protocol
+from collections.abc import Sequence
+from typing import Any, Literal
 
 from sqlalchemy import text
 
+from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal
+from src.kc.modules.graph import neo4j_reads, sync
+from src.kc.modules.graph.aura import AuraUnavailableError
 
 MAX_ALLOWED_CACHE_ENTRIES = 128
 MAX_NEIGHBOURS_PER_SEED = 5
@@ -43,9 +47,9 @@ def invalidate_allowed_nodes_cache(project_uuid: str | None = None) -> None:
 
 
 def _is_node_allowed(
-    doc_uuids: list[str | None],
+    doc_uuids: Sequence[str | None],
     excluded_set: set[str],
-    active_doc_uuids: list[str | None] | None = None,
+    active_doc_uuids: Sequence[str | None] | None = None,
 ) -> bool:
     """A node is excluded if it has document evidence and ALL its active document evidence is in `excluded_set`
     (or soft-deleted). Nodes with only chat/url/commit evidence (`doc_uuids` empty) remain visible."""
@@ -248,77 +252,56 @@ async def _fetch_allowed_nodes(project_uuid: str, excluded_docs: list[str] | Non
     return allowed
 
 
-class GraphReadBackend(Protocol):
-    source_name: str
+async def _get_edges_for_nodes(
+    session: Any,
+    project_uuid: str,
+    node_uuids: list[str],
+    allowed_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Fetch incident edges for `node_uuids` from Postgres `edges` (D017)."""
+    if not node_uuids:
+        return []
+    seed_list = list(dict.fromkeys(str(n) for n in node_uuids if str(n) in allowed_ids))
+    if not seed_list:
+        return []
 
-    async def get_edges_for_nodes(
-        self,
-        session: Any,
-        project_uuid: str,
-        node_uuids: list[str],
-        allowed_ids: set[str],
-    ) -> list[dict[str, Any]]: ...
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT edge_uuid, src_node, dst_node, type, kind, scope, aspects
+                FROM edges
+                WHERE project_uuid = :p
+                  AND (src_node = ANY(CAST(:seeds AS uuid[])) OR dst_node = ANY(CAST(:seeds AS uuid[])))
+                """
+            ),
+            {"p": str(project_uuid), "seeds": seed_list},
+        )
+    ).mappings().all()
 
-
-class PostgresGraphReadBackend:
-    """Primary graph read backend querying the Postgres `edges` source of truth (D017)."""
-
-    source_name = "postgres"
-
-    async def get_edges_for_nodes(
-        self,
-        session: Any,
-        project_uuid: str,
-        node_uuids: list[str],
-        allowed_ids: set[str],
-    ) -> list[dict[str, Any]]:
-        if not node_uuids:
-            return []
-        seed_list = list(dict.fromkeys(str(n) for n in node_uuids if str(n) in allowed_ids))
-        if not seed_list:
-            return []
-
-        rows = (
-            await session.execute(
-                text(
-                    """
-                    SELECT edge_uuid, src_node, dst_node, type, kind, scope, aspects
-                    FROM edges
-                    WHERE project_uuid = :p
-                      AND (src_node = ANY(CAST(:seeds AS uuid[])) OR dst_node = ANY(CAST(:seeds AS uuid[])))
-                    """
-                ),
-                {"p": str(project_uuid), "seeds": seed_list},
-            )
-        ).mappings().all()
-
-        seen_edges: set[str] = set()
-        edges: list[dict[str, Any]] = []
-        for idx, r in enumerate(rows):
-            src_id = str(r["src_node"])
-            dst_id = str(r["dst_node"])
-            if src_id not in allowed_ids or dst_id not in allowed_ids:
-                continue
-            eid = str(r.get("edge_uuid") or f"{src_id}:{r['type']}:{dst_id}:{idx}")
-            if eid in seen_edges:
-                continue
-            seen_edges.add(eid)
-            edges.append(
-                {
-                    "edge_uuid": eid,
-                    "src_node": src_id,
-                    "dst_node": dst_id,
-                    "edge_type": r["type"],
-                    "kind": r["kind"],
-                    "scope": r["scope"],
-                    "aspects": list(r["aspects"] or []),
-                }
-            )
-        return edges
-
-
-def get_graph_read_backend() -> GraphReadBackend:
-    return PostgresGraphReadBackend()
+    seen_edges: set[str] = set()
+    edges: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        src_id = str(r["src_node"])
+        dst_id = str(r["dst_node"])
+        if src_id not in allowed_ids or dst_id not in allowed_ids:
+            continue
+        eid = str(r.get("edge_uuid") or f"{src_id}:{r['type']}:{dst_id}:{idx}")
+        if eid in seen_edges:
+            continue
+        seen_edges.add(eid)
+        edges.append(
+            {
+                "edge_uuid": eid,
+                "src_node": src_id,
+                "dst_node": dst_id,
+                "edge_type": r["type"],
+                "kind": r["kind"],
+                "scope": r["scope"],
+                "aspects": list(r["aspects"] or []),
+            }
+        )
+    return edges
 
 
 async def expand_subgraph(
@@ -329,7 +312,7 @@ async def expand_subgraph(
     max_neighbours_per_seed: int = MAX_NEIGHBOURS_PER_SEED,
     max_subgraph_nodes: int = MAX_SUBGRAPH_NODES,
 ) -> dict[str, Any]:
-    """Expand `seed_node_uuids` by 1 hop using `PostgresGraphReadBackend` with strict seed-first precedence:
+    """Expand `seed_node_uuids` by 1 hop using Postgres `edges` with strict seed-first precedence:
     1. Intersect `seed_node_uuids` with `allowed_ids` and cap at `max_subgraph_nodes`.
     2. Rank incident edges per seed (seed-to-seed edges first, then Why-layer edges, then What-layer edges)
        and keep at most `max_neighbours_per_seed` per seed.
@@ -343,20 +326,19 @@ async def expand_subgraph(
         if str(nid) in allowed_ids
     ][:max_subgraph_nodes]
 
-    backend = get_graph_read_backend()
     if not seeds:
         return {
             "nodes": [],
             "relationships": [],
             "evidence_by_node": {},
-            "graph_source": backend.source_name,
+            "graph_source": "postgres",
         }
 
     seed_set = set(seeds)
     excluded_set = {str(d) for d in (excluded_docs or [])}
 
     async with SessionLocal() as session:
-        raw_edges = await backend.get_edges_for_nodes(session, project_uuid, seeds, allowed_ids)
+        raw_edges = await _get_edges_for_nodes(session, project_uuid, seeds, allowed_ids)
 
         # Rank and cap edges per seed
         edges_by_seed: dict[str, list[tuple[tuple[int, int, str], dict[str, Any], str]]] = {s: [] for s in seeds}
@@ -446,13 +428,14 @@ async def expand_subgraph(
         if nid in hydrated_map:
             node_dict = dict(hydrated_map[nid])
             node_dict["is_seed"] = nid in seed_set
+            node_dict["evidence"] = evidence_by_node.get(nid, [])
             ordered_nodes.append(node_dict)
 
     return {
         "nodes": ordered_nodes,
         "relationships": final_edges,
         "evidence_by_node": evidence_by_node,
-        "graph_source": backend.source_name,
+        "graph_source": "postgres",
     }
 
 
@@ -610,14 +593,42 @@ async def path_between(
     end_node_uuid: str,
     excluded_docs: list[str] | None = None,
     max_hops: int = 5,
+    backend: Literal["auto", "neo4j", "aura", "postgres"] = "auto",
 ) -> list[dict[str, Any]]:
-    """Find shortest path up to `max_hops` where all intermediate nodes and edges are in `allowed`."""
+    """Find shortest path up to `max_hops` where all intermediate nodes and edges are in `allowed`.
+    Tries Neo4j first (with Postgres hydration) and falls back to Postgres BFS if Aura is unavailable."""
     allowed = await _fetch_allowed_nodes(project_uuid, excluded_docs)
     start_id, end_id = str(start_node_uuid), str(end_node_uuid)
     if start_id not in allowed or end_id not in allowed:
         return []
     if start_id == end_id:
         return [{"node": allowed[start_id], "edge": None}]
+
+    raw_backend = (backend or "auto").strip().lower()
+    if raw_backend == "auto":
+        raw_backend = (settings.graph_read_backend or "auto").strip().lower()
+    if raw_backend in ("neo4j", "aura", "auto"):
+        try:
+            await sync.sync_project_to_aura_if_pending(str(project_uuid))
+            raw_steps = await neo4j_reads.neo4j_path_between(
+                project_uuid,
+                start_id,
+                end_id,
+                set(allowed.keys()),
+                max_hops=max_hops,
+            )
+            hydrated_steps: list[dict[str, Any]] = []
+            for step in raw_steps:
+                nid = str(step.get("node_uuid") or "")
+                if nid not in allowed:
+                    hydrated_steps = []
+                    break
+                hydrated_steps.append({"node": allowed[nid], "edge": step.get("edge")})
+            if hydrated_steps or raw_steps == []:
+                return hydrated_steps
+        except AuraUnavailableError:
+            if raw_backend in ("neo4j", "aura"):
+                raise
 
     async with SessionLocal() as session:
         rows = (

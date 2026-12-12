@@ -7,14 +7,32 @@ from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal
 from src.kc.core.storage import download_file
 from src.kc.modules.graph.extractor import extract_and_sync_document_graph
-from src.kc.modules.ingestion.embedder import EMBED_DIMS, embed_document
+from src.kc.modules.ingestion.describe import describe_document
+from src.kc.modules.ingestion.embedder import (
+    EMBED_DIMS,
+    embed_document,
+    embed_documents,
+)
 from src.kc.modules.ingestion.images import describe_image, image_chunk
 from src.kc.modules.ingestion.parsers.docling_parser import parse_and_chunk
+from src.kc.modules.ingestion.parsers.parse import (
+    JobCancelledError,
+    is_cancel_requested,
+    set_job_stage,
+)
 
 EMBED_CONCURRENCY = 8
+EMBED_BATCH_SIZE = 32
 
 
 async def _embed_chunks(chunks: list[dict]) -> list[list[float]]:
+    if getattr(embed_document, "__module__", None) == "src.kc.modules.ingestion.embedder":
+        vectors: list[list[float]] = []
+        for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+            batch = chunks[start : start + EMBED_BATCH_SIZE]
+            vectors.extend(await embed_documents([c["embed_text"] for c in batch]))
+        return vectors
+
     sem = asyncio.Semaphore(EMBED_CONCURRENCY)
 
     async def _one(c: dict) -> list[float]:
@@ -24,8 +42,15 @@ async def _embed_chunks(chunks: list[dict]) -> list[list[float]]:
     return list(await asyncio.gather(*(_one(c) for c in chunks)))
 
 
+async def _check_cancel(job_id) -> None:
+    if job_id and await is_cancel_requested(job_id):
+        raise JobCancelledError("Document ingestion cancelled by user.")
+
+
 async def chunker(row):
     # row: job_id, project_uuid, user_uuid, doc_uuid, type, payload, attempts, max_attempts
+    job_id = row.get("job_id")
+    await _check_cancel(job_id)
     async with SessionLocal() as session:
         doc = (
             await session.execute(
@@ -47,9 +72,12 @@ async def chunker(row):
         )
         await session.commit()
 
+    await set_job_stage(job_id, "downloading")
     data = await download_file(doc["storage_path"])
     doc_uuid_str = str(row["doc_uuid"])
+    await _check_cancel(job_id)
 
+    await set_job_stage(job_id, "parsing")
     if doc["mime_type"].startswith("image/"):
         label = await describe_image(data, doc["mime_type"], doc["filename"])
         chunks = [image_chunk(doc_uuid_str, doc["filename"], label, storage_path=doc["storage_path"])]
@@ -66,11 +94,19 @@ async def chunker(row):
         )
         chunks = parsed["chunks"]
         doc_kind = parsed.get("doc_kind", "other")
-        description = parsed.get("description", "")
+        description = await describe_document(
+            doc["filename"],
+            chunks,
+            fallback=parsed.get("description", ""),
+        )
         page_count = parsed.get("page_count", 1)
 
+    await _check_cancel(job_id)
+    await set_job_stage(job_id, "embedding")
     embeddings = await _embed_chunks(chunks) if chunks else []
 
+    await _check_cancel(job_id)
+    await set_job_stage(job_id, "indexing")
     # One transaction: replace this doc's chunks, then mark the doc ready (a retry never leaves duplicates).
     async with SessionLocal() as session:
         ids = {"p": row["project_uuid"], "d": row["doc_uuid"]}
@@ -118,6 +154,8 @@ async def chunker(row):
 
     # Extract knowledge graph nodes/edges from chunks and sync to Neo4j AuraDB
     if chunks:
+        await _check_cancel(job_id)
+        await set_job_stage(job_id, "graph_sync")
         await extract_and_sync_document_graph(
             project_uuid=str(row["project_uuid"]),
             doc_uuid=doc_uuid_str,

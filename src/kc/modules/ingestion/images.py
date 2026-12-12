@@ -7,10 +7,17 @@ import hashlib
 import re
 from typing import Literal
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, model_validator
 
-from src.kc.core.config import settings
-from src.kc.core.llm import client as _client
+from src.kc.core.llm import call_with_retries
+from src.kc.core.models import active_managed_set, build_chat_model, resolve_model
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    reserve_managed_llm_call,
+)
 
 SYSTEM_INSTRUCTION = """\
 You index images for a software-architecture knowledge base. Engineers upload diagrams, screenshots,
@@ -159,36 +166,63 @@ class ImageLabel(BaseModel):
         return self
 
 
-async def _call_image_llm(data: bytes, mime_type: str, prompt_text: str) -> ImageLabel:
-    interaction = await _client().aio.interactions.create(
-        model=settings.image_model,
-        system_instruction=SYSTEM_INSTRUCTION,
-        input=[
-            {"type": "text", "text": prompt_text},
-            {"type": "image", "data": base64.b64encode(data).decode(), "mime_type": mime_type},
-        ],
-        response_format={"type": "text", "mime_type": "application/json", "schema": ImageLabel.model_json_schema()},
-        store=False,  # user documents: don't retain on Google's side
-        stream=False,
-    )
-    # stream=False returns an Interaction; the SDK's overloads don't narrow for dict-literal inputs.
-    raw = interaction.output_text  # pyright: ignore[reportAttributeAccessIssue]
-    if not raw:
-        raise ValueError("image model returned no text")
-    label = ImageLabel.model_validate_json(raw)
+def _build_vision_model() -> BaseChatModel:
+    spec = resolve_model(tier="vision", set_name=active_managed_set())
+    return build_chat_model(spec)
+
+
+async def _call_image_llm(
+    data: bytes,
+    mime_type: str,
+    prompt_text: str,
+    *,
+    model: BaseChatModel | None = None,
+) -> ImageLabel:
+    assert_not_shutdown_sync()
+    await reserve_managed_llm_call(None)
+    chat_model = model or _build_vision_model()
+    b64 = base64.b64encode(data).decode()
+    messages = [
+        SystemMessage(content=SYSTEM_INSTRUCTION),
+        HumanMessage(
+            content=[
+                {"type": "text", "text": prompt_text},
+                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+            ]
+        ),
+    ]
+    structured = chat_model.with_structured_output(ImageLabel)
+    parsed = await call_with_retries(lambda: structured.ainvoke(messages))
+    if isinstance(parsed, ImageLabel):
+        label = parsed
+    elif parsed is None:
+        raise ValueError("image model returned no structured output")
+    else:
+        label = ImageLabel.model_validate(parsed)
     if not label.description:
         raise ValueError("image model returned empty description")
     return label
 
 
-async def describe_image(data: bytes, mime_type: str, filename: str) -> ImageLabel:
+async def describe_image(
+    data: bytes,
+    mime_type: str,
+    filename: str,
+    *,
+    model: BaseChatModel | None = None,
+) -> ImageLabel:
+    assert_not_shutdown_sync()
     try:
-        return await _call_image_llm(data, mime_type, TASK.format(filename=filename))
+        return await _call_image_llm(data, mime_type, TASK.format(filename=filename), model=model)
+    except AppShutdownError:
+        raise
     except Exception:  # noqa: BLE001
         try:
-            label = await _call_image_llm(data, mime_type, RETRY_TASK.format(filename=filename))
+            label = await _call_image_llm(data, mime_type, RETRY_TASK.format(filename=filename), model=model)
             label.needs_raw_image = True
             return label
+        except AppShutdownError:
+            raise
         except Exception:  # noqa: BLE001
             return ImageLabel(doc_kind="other", description="", mermaid=None, needs_raw_image=True)
 
@@ -207,7 +241,11 @@ def image_chunk(doc_uuid: str, filename: str, label: ImageLabel, storage_path: s
 
     text_body = f"{embed_body}\n\n```mermaid\n{label.mermaid}\n```" if label.mermaid else embed_body
     text_hash = hashlib.sha256(embed_body.encode()).hexdigest()
-    payload: dict[str, str | bool] = {"doc_kind": label.doc_kind}
+    payload: dict[str, str | bool | int] = {
+        "doc_kind": label.doc_kind,
+        "para_start": 1,
+        "para_end": 1,
+    }
     if label.mermaid:
         payload["mermaid"] = label.mermaid
     elif label.doc_kind == "architecture_diagram":

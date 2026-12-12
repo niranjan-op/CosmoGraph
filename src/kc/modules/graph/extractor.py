@@ -4,13 +4,20 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from src.kc.core.config import settings
-from src.kc.core.llm import client as _client
+from src.kc.core.llm import call_with_retries
+from src.kc.core.models import active_managed_set, build_chat_model, resolve_model
 from src.kc.modules.graph.aura import AuraUnavailableError, init_aura_schema
 from src.kc.modules.graph.gateway import create_edge, create_or_merge_node
 from src.kc.modules.graph.sync import sync_project_to_aura
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    reserve_managed_llm_call,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,23 +130,26 @@ class GraphExtraction(BaseModel):
     )
 
 
-async def _call_graph_llm(prompt: str) -> GraphExtraction:
-    interaction = await _client().aio.interactions.create(
-        model=settings.chat_model,
-        system_instruction=EXTRACTION_SYSTEM_PROMPT,
-        input=[{"type": "text", "text": prompt}],
-        response_format={
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": GraphExtraction.model_json_schema(),
-        },
-        store=False,
-        stream=False,
-    )
-    raw = interaction.output_text  # pyright: ignore[reportAttributeAccessIssue]
-    if not raw:
+def _build_extractor_model() -> BaseChatModel:
+    spec = resolve_model(tier="medium", set_name=active_managed_set())
+    return build_chat_model(spec)
+
+
+async def _call_graph_llm(prompt: str, *, model: BaseChatModel | None = None) -> GraphExtraction:
+    assert_not_shutdown_sync()
+    await reserve_managed_llm_call(None)
+    chat_model = model or _build_extractor_model()
+    structured = chat_model.with_structured_output(GraphExtraction)
+    messages = [
+        SystemMessage(content=EXTRACTION_SYSTEM_PROMPT),
+        HumanMessage(content=prompt),
+    ]
+    parsed = await call_with_retries(lambda: structured.ainvoke(messages))
+    if isinstance(parsed, GraphExtraction):
+        return parsed
+    if parsed is None:
         return GraphExtraction(nodes=[], edges=[])
-    return GraphExtraction.model_validate_json(raw)
+    return GraphExtraction.model_validate(parsed)
 
 
 def _build_extraction_prompt(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> str:
@@ -171,6 +181,8 @@ async def extract_and_sync_document_graph(
     prompt = _build_extraction_prompt(filename, chunks)
     try:
         extracted = await _call_graph_llm(prompt)
+    except AppShutdownError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("Graph LLM extraction failed for %s: %s", filename, exc)
         return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
@@ -278,15 +290,20 @@ async def extract_and_sync_document_graph(
             logger.warning("Skipping extracted edge %r -> %r: %s", edge.src_name, edge.dst_name, exc)
 
     synced_count = 0
-    try:
-        if not _AURA_SCHEMA_INITIALIZED:
+    if not _AURA_SCHEMA_INITIALIZED:
+        try:
             await init_aura_schema()
             _AURA_SCHEMA_INITIALIZED = True
+        except AuraUnavailableError as exc:
+            logger.warning("Aura schema init skipped for project %s: %s", project_uuid, exc)
+    try:
         sync_res = await sync_project_to_aura(str(project_uuid))
         synced_count = int(sync_res.get("applied", 0))
-    except AuraUnavailableError:
-        # Changes remain safely in Postgres `graph_changes` for next sync
-        pass
+    except AuraUnavailableError as exc:
+        # Changes remain safely in Postgres `graph_changes`; the next successful sync replays them.
+        logger.warning(
+            "Neo4j sync deferred for project %s (doc %s): %s", project_uuid, doc_uuid, exc
+        )
 
     return {
         "nodes_processed": nodes_processed,

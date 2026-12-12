@@ -1,452 +1,448 @@
-import React, { useEffect, useRef, useState } from 'react'
-import { PatternDotGrid } from '../patterns/GraphPatterns'
+import React, { useRef, useState } from 'react'
+import {
+  ArrowDown,
+  Database,
+  FolderPlus,
+  MessageSquare,
+  ReceiptText,
+  Share2,
+} from 'lucide-react'
+import { AnimatedBeam } from '@/components/ui/animated-beam'
+import { Badge } from '@/components/ui/badge'
 
-interface ScrollyChapter {
-  id: string
-  step: string
-  title: string
-  lead: string
-  checks: [string, string, string]
-  actionLabel: string
-  activeNodes: string[]
-  activeEdges: string[]
-  callouts: Array<{
-    id: string
-    x: string
-    y: string
-    badge: string
-    tone: 'cyan' | 'emerald' | 'amber' | 'violet'
-    headline: string
-    subline: string
-  }>
+/* Real Brand Logos for Box 2: Bring your sources */
+function PdfLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Adobe PDF">
+      <rect width="32" height="32" rx="7" fill="#E5252A" />
+      <path
+        d="M23.6 17.8c-.8-.8-2.2-.9-3.7-.4-.8-.7-1.7-1.8-2.4-3.1.3-1.4.5-2.8.2-3.6-.4-1.2-1.6-1.5-2.2-.8-.7.8-.6 2.5.2 4.6-.6 1.7-1.5 3.7-2.6 5.4-1.8.8-3.5 1.8-3.8 2.7-.4.9.1 1.8 1.1 1.8 1.4 0 3.3-1.8 5-4.5 1.5-.5 3.1-.9 4.6-1.1 1.5 1.5 2.9 2 3.8 1.6.8-.4.9-1.6-.2-2.7zm-9.3-7.5c.2 0 .4.4.2 1.3-.1.6-.3 1.4-.6 2.2-.4-1.8-.1-3.2.4-3.5zm-3.6 12.3c-.4 0-.6-.3-.4-.7.3-.6 1.4-1.4 2.6-2.1-1.3 1.9-2 2.8-2.2 2.8zm6.4-5.3c.7-.9 1.3-2 1.8-3.1.9.9 1.6 1.7 2.1 2.3-1.3.2-2.6.5-3.9.8zm6.5 1.5c-.3.2-.8.1-1.5-.4.7-.2 1.4-.2 1.7.1.1.1.1.2-.2.3z"
+        fill="#FFFFFF"
+      />
+    </svg>
+  )
 }
 
-const SCROLLY_CHAPTERS: ScrollyChapter[] = [
-  {
-    id: 'ch-unify',
-    step: '01',
-    title: 'Turn complexity into clarity',
-    lead: 'Bring your PDFs, diagrams, and notes into one connected project map.',
-    checks: [
-      'Reads tables, pages, and headings',
-      'Understands architecture diagrams',
-      'Keeps every project isolated',
-    ],
-    actionLabel: 'Unify project sources',
-    activeNodes: ['sc-doc1', 'sc-doc2', 'sc-chk1', 'sc-chk2'],
-    activeEdges: ['sce-1', 'sce-2'],
-    callouts: [
-      {
-        id: 'c1-a',
-        x: '8%',
-        y: '12%',
-        badge: 'SOURCE INGESTED',
-        tone: 'cyan',
-        headline: '18 passages mapped automatically',
-        subline: 'Tables, headings, and page numbers preserved',
-      },
-      {
-        id: 'c1-b',
-        x: '50%',
-        y: '68%',
-        badge: 'DIAGRAM PARSED',
-        tone: 'emerald',
-        headline: 'Visual components linked to text',
-        subline: 'Every diagram element becomes searchable',
-      },
-    ],
-  },
-  {
-    id: 'ch-retrieve',
-    step: '02',
-    title: 'Fast-track your answers',
-    lead: 'Ask questions in plain language and trace every answer back to the exact page.',
-    checks: [
-      'Finds concepts and exact keywords',
-      'Filter which files are in scope',
-      'Zero unverified guesses',
-    ],
-    actionLabel: 'Trace grounded answers',
-    activeNodes: ['sc-chk1', 'sc-chk2', 'sc-rrf', 'sc-d016'],
-    activeEdges: ['sce-3', 'sce-4', 'sce-5'],
-    callouts: [
-      {
-        id: 'c2-a',
-        x: '46%',
-        y: '12%',
-        badge: 'EXACT PROOF · 94% MATCH',
-        tone: 'cyan',
-        headline: 'Verified across 3 source pages',
-        subline: 'Direct quote highlighted on Page 4, Section 2',
-      },
-      {
-        id: 'c2-b',
-        x: '8%',
-        y: '66%',
-        badge: 'FOCUSED SCOPE',
-        tone: 'emerald',
-        headline: 'Outdated drafts excluded',
-        subline: 'Only your selected files shape the answer',
-      },
-    ],
-  },
-  {
-    id: 'ch-conflicts',
-    step: '03',
-    title: 'Uncover what’s hidden',
-    lead: 'Spot when a new document contradicts an earlier decision before it causes a mistake.',
-    checks: [
-      'Flags conflicting claims automatically',
-      'Shows what changed and why',
-      'Nothing overwritten without review',
-    ],
-    actionLabel: 'Spot hidden conflicts',
-    activeNodes: ['sc-d015', 'sc-d016', 'sc-q04'],
-    activeEdges: ['sce-6', 'sce-7'],
-    callouts: [
-      {
-        id: 'c3-a',
-        x: '10%',
-        y: '14%',
-        badge: 'CONFLICT DETECTED',
-        tone: 'amber',
-        headline: 'New note contradicts agreed plan',
-        subline: 'Side-by-side comparison ready for review',
-      },
-      {
-        id: 'c3-b',
-        x: '48%',
-        y: '66%',
-        badge: 'DECISION LINEAGE',
-        tone: 'violet',
-        headline: 'Current Plan → Replaced Earlier Option',
-        subline: 'Full history of why the team switched',
-      },
-    ],
-  },
-  {
-    id: 'ch-decide',
-    step: '04',
-    title: 'Collaborate with confidence',
-    lead: 'Approve key decisions in one click and export clean decision records for your team.',
-    checks: [
-      'One-click human approval',
-      'Live graph stays in sync',
-      'Export shareable decision docs',
-    ],
-    actionLabel: 'Approve & share decisions',
-    activeNodes: ['sc-d016', 'sc-adr', 'sc-neo4j'],
-    activeEdges: ['sce-8', 'sce-9'],
-    callouts: [
-      {
-        id: 'c4-a',
-        x: '48%',
-        y: '14%',
-        badge: 'DECISION APPROVED',
-        tone: 'emerald',
-        headline: 'Added to your team’s knowledge map',
-        subline: 'Linked to 4 supporting passages',
-      },
-      {
-        id: 'c4-b',
-        x: '12%',
-        y: '68%',
-        badge: 'READY TO SHARE',
-        tone: 'cyan',
-        headline: 'Decision Summary Exported',
-        subline: 'Every claim linked to its original file',
-      },
-    ],
-  },
-]
+function WordLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Microsoft Word">
+      <rect width="32" height="32" rx="7" fill="#185ABD" />
+      <rect x="13" y="6" width="13" height="20" rx="3" fill="#2870D3" opacity="0.9" />
+      <path d="M16 11h7M16 16h7M16 21h5" stroke="#FFFFFF" strokeWidth="1.8" strokeLinecap="round" />
+      <rect x="5" y="9" width="14" height="14" rx="3.5" fill="#103F91" />
+      <path d="M7.8 12.5l2 7h1.4l1.6-5.2 1.6 5.2h1.4l2-7h-1.6l-1.2 5-1.5-5h-1.4l-1.5 5-1.2-5H7.8z" fill="#FFFFFF" />
+    </svg>
+  )
+}
 
-const STAGE_NODES = [
-  { id: 'sc-doc1', x: 112, y: 122, color: '#a4a1ff', r: 10 },
-  { id: 'sc-doc2', x: 104, y: 276, color: '#a4a1ff', r: 9.5 },
-  { id: 'sc-chk1', x: 248, y: 162, color: '#14f194', r: 11 },
-  { id: 'sc-chk2', x: 242, y: 294, color: '#14f194', r: 10 },
-  { id: 'sc-rrf', x: 392, y: 218, color: '#af63ff', r: 14 },
-  { id: 'sc-d015', x: 386, y: 92, color: '#cc9cff', r: 10 },
-  { id: 'sc-d016', x: 542, y: 186, color: '#af63ff', r: 13.5 },
-  { id: 'sc-q04', x: 558, y: 82, color: '#fbbf24', r: 9.5 },
-  { id: 'sc-adr', x: 544, y: 318, color: '#cdc2ed', r: 11 },
-  { id: 'sc-neo4j', x: 676, y: 242, color: '#14f194', r: 10 },
-]
+function PowerPointLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Microsoft PowerPoint">
+      <rect width="32" height="32" rx="7" fill="#D04423" />
+      <rect x="13" y="6" width="13" height="20" rx="3" fill="#E85A36" opacity="0.9" />
+      <circle cx="19.5" cy="16" r="3.5" fill="#FFFFFF" opacity="0.35" />
+      <path d="M19.5 16L22.5 14A3.5 3.5 0 0 0 16.5 14L19.5 16z" fill="#FFFFFF" />
+      <rect x="5" y="9" width="14" height="14" rx="3.5" fill="#A83015" />
+      <path d="M9.5 12.5h3.6c1.5 0 2.4.8 2.4 2.1 0 1.4-1 2.2-2.5 2.2h-1.7V20H9.5v-7.5zm1.8 1.4v1.6h1.7c.6 0 1-.3 1-.8 0-.5-.4-.8-1-.8h-1.7z" fill="#FFFFFF" />
+    </svg>
+  )
+}
 
-const STAGE_EDGES = [
-  { id: 'sce-1', from: 'sc-doc1', to: 'sc-chk1', label: 'EXTRACTS' },
-  { id: 'sce-2', from: 'sc-doc2', to: 'sc-chk2', label: 'EXTRACTS' },
-  { id: 'sce-3', from: 'sc-chk1', to: 'sc-rrf', label: '768D + BM25' },
-  { id: 'sce-4', from: 'sc-chk2', to: 'sc-rrf', label: 'TRIPLET' },
-  { id: 'sce-5', from: 'sc-rrf', to: 'sc-d016', label: 'BACKS' },
-  { id: 'sce-6', from: 'sc-d016', to: 'sc-d015', label: 'SUPERSEDES' },
-  { id: 'sce-7', from: 'sc-q04', to: 'sc-d016', label: 'DEPENDS_ON' },
-  { id: 'sce-8', from: 'sc-adr', to: 'sc-d016', label: 'CITES_NODE' },
-  { id: 'sce-9', from: 'sc-d016', to: 'sc-neo4j', label: 'REPLAY_SYNC' },
+function ExcelLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Microsoft Excel">
+      <rect width="32" height="32" rx="7" fill="#107C41" />
+      <rect x="13" y="6" width="13" height="20" rx="3" fill="#199E55" opacity="0.9" />
+      <path d="M16 11h7M16 16h7M16 21h7M19.5 8v16" stroke="#FFFFFF" strokeWidth="1.5" strokeOpacity="0.8" />
+      <rect x="5" y="9" width="14" height="14" rx="3.5" fill="#0B562D" />
+      <path d="M8.8 12.5l2.4 3.7-2.4 3.8h1.8l1.6-2.5 1.6 2.5h1.8l-2.4-3.8 2.4-3.7h-1.8l-1.6 2.5-1.6-2.5H8.8z" fill="#FFFFFF" />
+    </svg>
+  )
+}
+
+function GithubOfficialLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="GitHub">
+      <rect width="32" height="32" rx="7" fill="#24292F" />
+      <path
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M16 7C11.03 7 7 11.03 7 16c0 3.98 2.58 7.35 6.16 8.54.45.08.62-.2.62-.43v-1.68c-2.5.54-3.03-1.07-3.03-1.07-.41-1.04-1-1.32-1-1.32-.82-.56.06-.55.06-.55.9.06 1.38.93 1.38.93.8 1.38 2.1.98 2.62.75.08-.58.31-.98.57-1.2-2-.23-4.1-1-4.1-4.45 0-.98.35-1.79.93-2.42-.09-.23-.4-1.15.09-2.39 0 0 .76-.24 2.48.92a8.6 8.6 0 0 1 4.52 0c1.72-1.16 2.48-.92 2.48-.92.49 1.24.18 2.16.09 2.39.58.63.93 1.44.93 2.42 0 3.46-2.1 4.22-4.11 4.44.32.28.61.83.61 1.67v2.48c0 .24.16.52.62.43A9.01 9.01 0 0 0 25 16c0-4.97-4.03-9-9-9z"
+        fill="#FFFFFF"
+      />
+    </svg>
+  )
+}
+
+function WebLinkLogo(): React.ReactElement {
+  return (
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Web & Links">
+      <rect width="32" height="32" rx="7" fill="url(#wfLinkGrad)" />
+      <path
+        d="M13.5 18.5l5-5M15.5 11l1.8-1.8a4 4 0 0 1 5.7 5.7L21.2 16.7a4 4 0 0 1-5.7 0M16.5 21l-1.8 1.8a4 4 0 0 1-5.7-5.7l1.8-1.8a4 4 0 0 1 5.7 0"
+        stroke="#FFFFFF"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <defs>
+        <linearGradient id="wfLinkGrad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#0284c7" />
+          <stop offset="1" stopColor="#8b3dff" />
+        </linearGradient>
+      </defs>
+    </svg>
+  )
+}
+
+interface PromptChipItem {
+  id: string
+  label: string
+  citations: string[]
+}
+
+const ASK_CHIPS: PromptChipItem[] = [
+  {
+    id: 'tried',
+    label: 'What’s been tried?',
+    citations: ['paper.pdf · p.4', 'notes.md · L18'],
+  },
+  {
+    id: 'contradicts',
+    label: 'What contradicts me?',
+    citations: ['slides.pptx · #7', 'data.xlsx · R14'],
+  },
+  {
+    id: 'missing',
+    label: 'What am I missing?',
+    citations: ['draft.txt · p.2', 'repo · README'],
+  },
+  {
+    id: 'plan',
+    label: 'Turn this into a plan',
+    citations: ['spec.docx · p.6', 'metrics.csv · T2'],
+  },
 ]
 
 export function WorkflowSection(): React.ReactElement {
-  const [activeIdx, setActiveIdx] = useState<number>(0)
-  const chapterRefs = useRef<Array<HTMLElement | null>>([])
-  const scrollStateRef = useRef<{ hasScrolled: boolean }>({ hasScrolled: false })
+  const [selectedChipId, setSelectedChipId] = useState<string>(ASK_CHIPS[0].id)
 
-  useEffect(() => {
-    const elements = chapterRefs.current.filter(Boolean) as HTMLElement[]
-    if (elements.length === 0) return
+  const activeChip =
+    ASK_CHIPS.find((chip) => chip.id === selectedChipId) ?? ASK_CHIPS[0]
 
-    const state = scrollStateRef.current
-    const onScroll = () => {
-      state.hasScrolled = true
-    }
-    window.addEventListener('scroll', onScroll, { passive: true })
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!state.hasScrolled) return
-        state.hasScrolled = false
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            const idx = Number(entry.target.getAttribute('data-chapter-idx'))
-            if (!Number.isNaN(idx)) {
-              setActiveIdx(idx)
-            }
-          }
-        })
-      },
-      {
-        rootMargin: '-28% 0px -42% 0px',
-        threshold: 0.25,
-      },
-    )
-
-    elements.forEach((el) => observer.observe(el))
-    return () => {
-      window.removeEventListener('scroll', onScroll)
-      observer.disconnect()
-    }
-  }, [])
-
-  const activeChapter = SCROLLY_CHAPTERS[activeIdx] || SCROLLY_CHAPTERS[0]
+  // Refs for @magicui/animated-beam connections
+  const containerRef = useRef<HTMLDivElement>(null)
+  const step1Ref = useRef<HTMLDivElement>(null)
+  const sourcesBoxRef = useRef<HTMLDivElement>(null)
+  const brainBoxRef = useRef<HTMLDivElement>(null)
+  const askRustinRef = useRef<HTMLDivElement>(null)
+  const citationsBoxRef = useRef<HTMLDivElement>(null)
 
   return (
-    <section id="pipeline" className="workflow-section scrolly-section">
-      <div className="container">
-        <div className="scrolly-grid">
-          {/* Left Column: 4 Minimalist Linkurious-Style Chapters */}
-          <div className="scrolly-chapters-col">
-            {SCROLLY_CHAPTERS.map((chapter, idx) => {
-              const isActive = idx === activeIdx
-              return (
-                <article
-                  key={chapter.id}
-                  ref={(el) => {
-                    chapterRefs.current[idx] = el
-                  }}
-                  data-chapter-idx={idx}
-                  data-reveal="up"
-                  className={`scrolly-chapter-card ${isActive ? 'is-active' : ''}`}
-                  onClick={() => setActiveIdx(idx)}
-                >
-                  <div className="scrolly-step-pill mono">
-                    <span>STAGE {chapter.step}</span>
-                  </div>
-                  <h2 className="scrolly-chapter-title">{chapter.title}</h2>
-                  <p className="scrolly-chapter-lead">{chapter.lead}</p>
+    <section id="pipeline" className="py-12 md:py-16">
+      <div className="container max-w-[1400px]">
+        {/* Minimal Section Header */}
+        <div className="mx-auto mb-8 max-w-2xl text-center">
+          <Badge
+            variant="outline"
+            className="h-6 border-border bg-card/80 px-3 text-xs font-medium text-foreground backdrop-blur-md"
+          >
+            How It Works
+          </Badge>
+          <h2 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
+            From scattered files to cited answers.
+          </h2>
+        </div>
 
-                  <ul className="scrolly-check-list">
-                    {chapter.checks.map((check) => (
-                      <li key={check} className="scrolly-check-item">
-                        <svg
-                          width="18"
-                          height="18"
-                          viewBox="0 0 18 18"
-                          fill="none"
-                          aria-hidden="true"
-                          className="scrolly-check-icon"
-                        >
-                          <path
-                            d="M4 9.5L7.5 13L14 5.5"
-                            stroke="#af63ff"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                        <span>{check}</span>
-                      </li>
-                    ))}
-                  </ul>
-
-                  <button
-                    type="button"
-                    className={`scrolly-action-btn ${isActive ? 'is-active' : ''}`}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      setActiveIdx(idx)
-                    }}
-                  >
-                    <span className="scrolly-action-icon" aria-hidden="true">
-                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-                        <circle
-                          cx="8"
-                          cy="8"
-                          r="5.5"
-                          stroke="currentColor"
-                          strokeWidth="1.4"
-                        />
-                        <circle cx="8" cy="8" r="2" fill="currentColor" />
-                      </svg>
-                    </span>
-                    <span>{chapter.actionLabel}</span>
-                    <span className="scrolly-action-arrow" aria-hidden="true">
-                      →
-                    </span>
-                  </button>
-                </article>
-              )
-            })}
-          </div>
-
-          {/* Right Column: Sticky Interactive Graph Stage with Floating Callout Cards */}
-          <div className="scrolly-stage-col">
-            <div className="scrolly-sticky-frame">
-              <PatternDotGrid id="scrolly-stage-dots" />
-
-              {/* Stage Progress Stepper */}
+        {/* Open Flowchart Stage — Separate Boxes with Large Logos & Minimal Text */}
+        <div ref={containerRef} className="relative w-full py-4">
+          <div className="relative z-10 grid grid-cols-1 items-center gap-7 lg:grid-cols-12 lg:gap-10">
+            {/* ================================================================
+                BOX 1 (2 cols): START A PROJECT
+               ================================================================ */}
+            <div className="flex flex-col justify-center lg:col-span-2">
               <div
-                className="scrolly-stage-header"
-                role="tablist"
-                aria-label="Pipeline stage visual selector"
+                ref={step1Ref}
+                className="flex flex-col items-center rounded-2xl border border-border bg-card/95 p-5 text-center backdrop-blur-xl shadow-xl"
               >
-                {SCROLLY_CHAPTERS.map((ch, idx) => (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={idx === activeIdx}
-                    className={`scrolly-stage-tab mono ${idx === activeIdx ? 'is-active' : ''}`}
-                    onClick={() => setActiveIdx(idx)}
+                <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground">
+                  <FolderPlus size={36} strokeWidth={1.6} />
+                </div>
+                <h3 className="mt-4 text-lg font-semibold text-foreground">
+                  Start a project
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  Name what you&apos;re trying to figure out
+                </p>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
+              </div>
+            </div>
+
+            {/* ================================================================
+                BOX 2 (3 cols): BRING YOUR SOURCES (All Sources Clubbed in One Box)
+               ================================================================ */}
+            <div className="flex flex-col justify-center lg:col-span-3">
+              <div
+                ref={sourcesBoxRef}
+                className="flex flex-col items-center rounded-2xl border border-border bg-card/95 p-5 text-center backdrop-blur-xl shadow-xl"
+              >
+                {/* Grid of Real Brand Source Logos */}
+                <div className="grid grid-cols-3 gap-2.5">
+                  <span
+                    title="Adobe PDF (.pdf)"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
                   >
-                    {ch.step} · {ch.title.split(' ')[0]}
-                  </button>
-                ))}
+                    <PdfLogo />
+                  </span>
+                  <span
+                    title="Microsoft Word (.docx)"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
+                  >
+                    <WordLogo />
+                  </span>
+                  <span
+                    title="Microsoft PowerPoint (.pptx)"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
+                  >
+                    <PowerPointLogo />
+                  </span>
+                  <span
+                    title="Microsoft Excel (.xlsx, .csv)"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
+                  >
+                    <ExcelLogo />
+                  </span>
+                  <span
+                    title="GitHub Repositories"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
+                  >
+                    <GithubOfficialLogo />
+                  </span>
+                  <span
+                    title="Web Links & Notes (.md, .txt, URLs)"
+                    className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
+                  >
+                    <WebLinkLogo />
+                  </span>
+                </div>
+
+                <h3 className="mt-4 text-lg font-semibold text-foreground">
+                  Bring your sources
+                </h3>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Papers, repos, docs, anything
+                </p>
+                <p className="mt-2 rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground/80">
+                  .pdf · .docx · .pptx · .xlsx · .csv · .md · .txt
+                </p>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
+              </div>
+            </div>
+
+            {/* ================================================================
+                BOX 3 (3 cols): PROJECT BRAIN (Knowledge Graph + Semantic Search)
+               ================================================================ */}
+            <div className="flex flex-col justify-center lg:col-span-3">
+              <div
+                ref={brainBoxRef}
+                className="flex flex-col gap-4 rounded-2xl border border-border bg-card/95 p-5 backdrop-blur-xl shadow-xl"
+              >
+                <div className="text-center">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-foreground/80">
+                    Your Project Brain
+                  </span>
+                </div>
+
+                {/* Section A: Knowledge Graph (Enlarged Graph Logo) */}
+                <div className="flex items-center gap-4 rounded-xl border border-border bg-muted/40 p-3.5">
+                  <div className="flex size-16 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <Share2 size={40} strokeWidth={1.5} />
+                  </div>
+                  <div className="text-left">
+                    <h3 className="text-base font-semibold text-foreground">
+                      Knowledge Graph
+                    </h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Maps concepts into a graph
+                    </p>
+                  </div>
+                </div>
+
+                {/* Section B: Semantic Search (Enlarged Memory Logo) */}
+                <div className="flex items-center gap-4 rounded-xl border border-border bg-muted/40 p-3.5">
+                  <div className="flex size-16 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <Database size={40} strokeWidth={1.5} />
+                  </div>
+                  <div className="text-left">
+                    <h3 className="text-base font-semibold text-foreground">
+                      Semantic Search
+                    </h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Indexes every passage for retrieval
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div
+                aria-hidden="true"
+                className="flex justify-center pt-4 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
+              </div>
+            </div>
+
+            {/* ================================================================
+                COL 4 (4 cols): ASK RUSTIN -> GET ANSWERS WITH CITATIONS
+               ================================================================ */}
+            <div className="flex flex-col gap-7 lg:col-span-4">
+              {/* Box 4: Ask Rustin */}
+              <div
+                ref={askRustinRef}
+                className="rounded-2xl border border-border bg-card/95 p-5 backdrop-blur-xl shadow-xl"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <MessageSquare size={32} strokeWidth={1.6} />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-semibold text-foreground">
+                      Ask Rustin
+                    </h3>
+                    <p className="text-xs text-muted-foreground">
+                      Click a question below
+                    </p>
+                  </div>
+                </div>
+
+                {/* 4 Prompt Chips */}
+                <div
+                  className="mt-3.5 grid grid-cols-1 gap-2 min-[400px]:grid-cols-2"
+                  role="tablist"
+                  aria-label="Ask Rustin prompt chips"
+                >
+                  {ASK_CHIPS.map((chip) => {
+                    const isSelected = chip.id === activeChip.id
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        onClick={() => setSelectedChipId(chip.id)}
+                        className={`min-h-11 cursor-pointer rounded-xl border px-3 py-2 text-left text-xs font-medium leading-tight transition-colors ${isSelected
+                            ? 'border-primary/50 bg-secondary text-foreground'
+                            : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30 hover:text-foreground'
+                          }`}
+                      >
+                        {chip.label}
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
 
-              <div className="scrolly-canvas-wrap">
-                <svg
-                  className="scrolly-svg"
-                  viewBox="30 30 710 350"
-                  role="img"
-                  aria-label={`Stage ${activeChapter.step}: ${activeChapter.title}`}
+              <div
+                aria-hidden="true"
+                className="flex justify-center -my-3 text-muted-foreground/60 lg:hidden"
+              >
+                <ArrowDown className="size-4" />
+              </div>
+
+              {/* Box 5: Get answers with citations */}
+              <div
+                ref={citationsBoxRef}
+                className="rounded-2xl border border-border bg-card/95 p-5 backdrop-blur-xl shadow-xl"
+              >
+                <div className="flex items-center gap-3.5">
+                  <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <ReceiptText size={32} strokeWidth={1.6} />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-semibold text-foreground">
+                      Get answers with citations
+                    </h3>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      Every claim links back to its source
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  className="mt-3.5 flex flex-wrap gap-2"
+                  aria-live="polite"
                 >
-                  {/* Concentric target rings around hybrid core */}
-                  <circle
-                    cx="392"
-                    cy="218"
-                    r="88"
-                    fill="none"
-                    stroke="rgba(175, 99, 255, 0.16)"
-                    strokeDasharray="4 6"
-                  />
-                  <circle
-                    cx="542"
-                    cy="186"
-                    r="76"
-                    fill="none"
-                    stroke="rgba(204, 156, 255, 0.16)"
-                    strokeDasharray="3 5"
-                  />
-
-                  {/* Stage Edges */}
-                  {STAGE_EDGES.map((edge) => {
-                    const src = STAGE_NODES.find((n) => n.id === edge.from)
-                    const dst = STAGE_NODES.find((n) => n.id === edge.to)
-                    if (!src || !dst) return null
-
-                    const isActive = activeChapter.activeEdges.includes(edge.id)
-                    const mx = (src.x + dst.x) / 2
-                    const my = (src.y + dst.y) / 2 - 18
-                    const pathD = `M ${src.x} ${src.y} Q ${mx} ${my} ${dst.x} ${dst.y}`
-
-                    return (
-                      <g key={edge.id}>
-                        <path
-                          d={pathD}
-                          pathLength={100}
-                          fill="none"
-                          stroke={
-                            isActive ? '#af63ff' : 'rgba(205, 194, 237, 0.2)'
-                          }
-                          strokeWidth={isActive ? 2.4 : 1.1}
-                          strokeOpacity={isActive ? 0.95 : 0.35}
-                          className="scrolly-edge-path"
-                        />
-                        {isActive && (
-                          <path
-                            d={pathD}
-                            pathLength={100}
-                            fill="none"
-                            stroke="#f5f7ff"
-                            strokeWidth={2.6}
-                            strokeLinecap="round"
-                            className="kg-edge-pulse"
-                          />
-                        )}
-                      </g>
-                    )
-                  })}
-
-                  {/* Stage Nodes (Pure Geometric Points — Zero Text Clutter) */}
-                  {STAGE_NODES.map((node) => {
-                    const isActive = activeChapter.activeNodes.includes(node.id)
-                    return (
-                      <g
-                        key={node.id}
-                        transform={`translate(${node.x}, ${node.y})`}
-                        className={`scrolly-node ${isActive ? 'is-active' : 'is-dimmed'}`}
-                      >
-                        {isActive && (
-                          <circle
-                            r={node.r + 9}
-                            fill="rgba(175, 99, 255, 0.18)"
-                            stroke={node.color}
-                            strokeWidth={1.6}
-                            className="scrolly-node-pulse-ring"
-                          />
-                        )}
-                        <circle
-                          r={node.r}
-                          fill={isActive ? '#f5f7ff' : node.color}
-                          stroke="#0c0b0e"
-                          strokeWidth={2}
-                        />
-                      </g>
-                    )
-                  })}
-                </svg>
-
-                {/* Linkurious-Style Floating Inspection Callout Cards */}
-                <div className="scrolly-callouts-layer" aria-live="polite">
-                  {activeChapter.callouts.map((callout) => (
-                    <div
-                      key={callout.id}
-                      className={`scrolly-floating-card tone-${callout.tone}`}
-                      style={{ left: callout.x, top: callout.y }}
+                  {activeChip.citations.map((cit) => (
+                    <span
+                      key={cit}
+                      className="rounded-lg border border-border bg-muted/60 px-2.5 py-1 font-mono text-xs text-foreground"
                     >
-                      <span className="scrolly-card-badge mono">
-                        {callout.badge}
-                      </span>
-                      <strong className="scrolly-card-headline">
-                        {callout.headline}
-                      </strong>
-                      <span className="scrolly-card-subline">
-                        {callout.subline}
-                      </span>
-                    </div>
+                      [{cit}]
+                    </span>
                   ))}
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* ==================================================================
+              @magicui/animated-beam ARROWS BETWEEN THE SEPARATE BOXES
+             ================================================================== */}
+          <div className="hidden lg:block">
+            {/* Box 1 (Start a project) -> Box 2 (Bring your sources) */}
+            <AnimatedBeam
+              containerRef={containerRef}
+              fromRef={step1Ref}
+              toRef={sourcesBoxRef}
+              fromAnchor="right"
+              toAnchor="left"
+              curvature={0}
+              duration={3.8}
+            />
+
+            {/* Box 2 (Bring your sources) -> Box 3 (Your Project Brain) */}
+            <AnimatedBeam
+              containerRef={containerRef}
+              fromRef={sourcesBoxRef}
+              toRef={brainBoxRef}
+              fromAnchor="right"
+              toAnchor="left"
+              curvature={0}
+              duration={4.0}
+              delay={0.4}
+            />
+
+            {/* Box 3 (Your Project Brain) -> Box 4 (Ask Rustin) */}
+            <AnimatedBeam
+              containerRef={containerRef}
+              fromRef={brainBoxRef}
+              toRef={askRustinRef}
+              fromAnchor="right"
+              toAnchor="left"
+              curvature={18}
+              duration={4.2}
+              delay={0.8}
+            />
+
+            {/* Box 4 (Ask Rustin) -> Box 5 (Get answers with citations) */}
+            <AnimatedBeam
+              containerRef={containerRef}
+              fromRef={askRustinRef}
+              toRef={citationsBoxRef}
+              fromAnchor="bottom"
+              toAnchor="top"
+              curvature={0}
+              duration={3.4}
+              delay={1.1}
+            />
           </div>
         </div>
       </div>

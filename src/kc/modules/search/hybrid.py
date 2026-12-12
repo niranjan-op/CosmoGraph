@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from src.kc.core.config import settings
 from src.kc.modules.ingestion.embedder import embed_query
-from src.kc.modules.search.keyword import Bm25Search, TsvectorSearch
+from src.kc.modules.search.keyword import bm25_search, tsvector_search
 
 logger = logging.getLogger(__name__)
 
@@ -42,18 +42,18 @@ async def keyword_chunk_search(
     """Run configured keyword search. When `settings.keyword_engine == 'bm25'`, runs inside a savepoint
     (`session.begin_nested()`) so a missing `pg_textsearch` extension rolls back cleanly to `TsvectorSearch`."""
     if settings.keyword_engine != "bm25":
-        rows = await TsvectorSearch().search(session, project_uuid, query, k, excluded_docs=excluded_docs)
+        rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
         return rows, "tsvector"
 
     try:
         async with session.begin_nested():
-            rows = await Bm25Search().search(session, project_uuid, query, k, excluded_docs=excluded_docs)
+            rows = await bm25_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
             return rows, "bm25"
     except Exception as exc:
         if not _is_missing_bm25_extension_error(exc):
             raise
         logger.warning("BM25 extension/operator unavailable (%s); falling back to tsvector", exc)
-        rows = await TsvectorSearch().search(session, project_uuid, query, k, excluded_docs=excluded_docs)
+        rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
         return rows, "tsvector"
 
 

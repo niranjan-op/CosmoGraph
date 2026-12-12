@@ -1,34 +1,31 @@
 import base64
-from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.kc.modules.ingestion import images
+from tests.unit.fakes import ScriptedChatModel
 
 
-class FakeInteractions:
-    def __init__(self, responses):
-        self.responses = list(responses) if isinstance(responses, (list, tuple)) else [responses]
-        self.calls: list[dict] = []
-        self.kwargs: dict = {}
+@pytest.fixture(autouse=True)
+def _offline_global_budget(monkeypatch):
+    """`describe_image` reserves global LLM budget through its own DB session; keep unit tests offline."""
 
-    async def create(self, **kwargs):
-        self.calls.append(kwargs)
-        self.kwargs = kwargs
-        resp = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
-        if isinstance(resp, Exception):
-            raise resp
-        return SimpleNamespace(output_text=resp)
+    async def _no_reserve(session=None):
+        return 0
+
+    monkeypatch.setattr(images, "reserve_managed_llm_call", _no_reserve)
 
 
-def fake_client(monkeypatch, responses):
-    fake = FakeInteractions(responses)
-    monkeypatch.setattr(images, "_client", lambda: SimpleNamespace(aio=SimpleNamespace(interactions=fake)))
-    return fake
+def fake_vision_model(monkeypatch, responses):
+    items = list(responses) if isinstance(responses, (list, tuple)) else [responses]
+    scripted = ScriptedChatModel(responses=[AIMessage(content=r) if isinstance(r, str) else r for r in items])
+    monkeypatch.setattr(images, "_build_vision_model", lambda: scripted)
+    return scripted
 
 
 async def test_describe_image_sends_image_and_schema(monkeypatch):
-    fake = fake_client(
+    fake = fake_vision_model(
         monkeypatch,
         '{"doc_kind": "architecture_diagram", "description": "API -> DB", "mermaid": "flowchart LR\\n  API --> DB"}',
     )
@@ -40,16 +37,19 @@ async def test_describe_image_sends_image_and_schema(monkeypatch):
         description="API -> DB",
         mermaid="flowchart LR\n  API --> DB",
     )
-    image_part = fake.kwargs["input"][1]
-    assert image_part == {"type": "image", "data": base64.b64encode(b"\x89PNG").decode(), "mime_type": "image/png"}
-    assert fake.kwargs["response_format"]["schema"] == images.ImageLabel.model_json_schema()
-    assert fake.kwargs["store"] is False
-    assert fake.kwargs["system_instruction"] == images.SYSTEM_INSTRUCTION
-    assert "arch.png" in fake.kwargs["input"][0]["text"]
+    assert fake.structured_schema is images.ImageLabel
+    sys_msg, human_msg = fake.calls[0]
+    assert isinstance(sys_msg, SystemMessage)
+    assert sys_msg.content == images.SYSTEM_INSTRUCTION
+    assert isinstance(human_msg, HumanMessage)
+    assert isinstance(human_msg.content, list)
+    assert "arch.png" in human_msg.content[0]["text"]
+    expected_url = f"data:image/png;base64,{base64.b64encode(b'\x89PNG').decode()}"
+    assert human_msg.content[1] == {"type": "image_url", "image_url": {"url": expected_url}}
 
 
 async def test_describe_image_clears_mermaid_for_non_architecture_diagram(monkeypatch):
-    fake_client(
+    fake_vision_model(
         monkeypatch,
         '{"doc_kind": "screenshot", "description": "IDE error", "mermaid": "flowchart LR\\n  A --> B"}',
     )
@@ -62,7 +62,10 @@ async def test_describe_image_clears_mermaid_for_non_architecture_diagram(monkey
 
 async def test_describe_image_rejects_unknown_kind_and_falls_back(monkeypatch):
     # First call returns invalid kind 'meme'; retry call also returns invalid -> safe fallback with needs_raw_image
-    fake = fake_client(monkeypatch, '{"doc_kind": "meme", "description": "x"}')
+    fake = fake_vision_model(
+        monkeypatch,
+        ['{"doc_kind": "meme", "description": "x"}', '{"doc_kind": "meme", "description": "x"}'],
+    )
     label = await images.describe_image(b"x", "image/jpeg", "x.jpg")
     assert len(fake.calls) == 2
     assert label.doc_kind == "other"
@@ -71,7 +74,7 @@ async def test_describe_image_rejects_unknown_kind_and_falls_back(monkeypatch):
 
 
 async def test_describe_image_retries_when_first_call_has_no_description(monkeypatch):
-    fake = fake_client(
+    fake = fake_vision_model(
         monkeypatch,
         [
             '{"doc_kind": "architecture_diagram", "description": "   ", "mermaid": null}',
@@ -101,6 +104,8 @@ def test_architecture_diagram_with_invalid_mermaid_sets_needs_raw_image():
         "mermaid_status": "failed",
         "needs_raw_image": True,
         "storage_path": "proj-1/doc-1.png",
+        "para_start": 1,
+        "para_end": 1,
     }
 
 
@@ -113,6 +118,8 @@ def test_completely_failed_image_chunk_marks_describe_failed():
         "describe_failed": True,
         "needs_raw_image": True,
         "storage_path": "proj-1/doc-1.png",
+        "para_start": 1,
+        "para_end": 1,
     }
 
 
@@ -124,7 +131,7 @@ def test_image_chunk_is_self_describing_and_stable():
 
     assert c1["text"] == "[Image: term.png (screenshot)]\nTerminal view."
     assert c1["embed_text"] == c1["text"]
-    assert c1["payload"] == {"doc_kind": "screenshot"}
+    assert c1["payload"] == {"doc_kind": "screenshot", "para_start": 1, "para_end": 1}
     assert c1["kind"] == "image" and c1["ordinal"] == 0
     assert c1["chunk_id"] == c2["chunk_id"]  # retries replace, not duplicate
     assert images.image_chunk("doc-2", "term.png", label)["chunk_id"] != c1["chunk_id"]
@@ -147,6 +154,8 @@ def test_image_chunk_includes_mermaid_for_architecture_diagram():
     assert chunk["payload"] == {
         "doc_kind": "architecture_diagram",
         "mermaid": "flowchart LR\n  API --> Postgres",
+        "para_start": 1,
+        "para_end": 1,
     }
 
 

@@ -1,0 +1,100 @@
+{"query": "What database engine did we choose for the Atlas Billing job queue?", "should_retrieve": true, "note": "project decision"}
+{"query": "Summarize the key trade-offs in adr-004-postgres-queue.md.", "should_retrieve": true, "note": "named file summary"}
+{"query": "What did we decide about retry backoff and dead-letter retention?", "should_retrieve": true, "note": "project decision"}
+{"query": "Which endpoints in api-spec.yaml require admin scopes?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "What was our projected monthly compute cost in q3-cost-model.csv?", "should_retrieve": true, "note": "named file metric"}
+{"query": "Let's replace the Postgres job queue with Redis Streams — what breaks?", "should_retrieve": true, "note": "feature proposal / analyze_impact"}
+{"query": "What are the open questions in auth-migration-notes.md?", "should_retrieve": true, "note": "named file open questions"}
+{"query": "How does the webhook dispatcher guarantee idempotent delivery in our architecture?", "should_retrieve": true, "note": "architecture detail"}
+{"query": "Did we reject Celery or RabbitMQ in ADR 004, and why?", "should_retrieve": true, "note": "decision rationale"}
+{"query": "What rate limit does api-spec.yaml specify for POST /v1/invoices?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "Compare the Q3 storage cost estimate with the compute line item in q3-cost-model.csv.", "should_retrieve": true, "note": "named file comparison"}
+{"query": "Should we switch from Firebase Auth to Auth0 for Atlas Billing?", "should_retrieve": true, "note": "stack swap proposal / analyze_impact"}
+{"query": "Which modules depend on the billing ledger table in architecture.md?", "should_retrieve": true, "note": "graph dependency"}
+{"query": "What is the lease timeout configured for background workers in our design?", "should_retrieve": true, "note": "project config"}
+{"query": "Are there any contradictions between auth-migration-notes.md and architecture.md?", "should_retrieve": true, "note": "cross-doc conflict check"}
+{"query": "List all non-functional constraints documented for Atlas Billing.", "should_retrieve": true, "note": "project constraints"}
+{"query": "What happens to in-flight invoices if a worker crashes mid-job according to ADR 004?", "should_retrieve": true, "note": "decision detail"}
+{"query": "What authentication headers does api-spec.yaml require for webhook callbacks?", "should_retrieve": true, "note": "named file detail"}
+{"query": "What assumptions does q3-cost-model.csv make about active users?", "should_retrieve": true, "note": "named file assumption"}
+{"query": "What if we add multi-currency ledger support to the invoice service?", "should_retrieve": true, "note": "feature proposal / analyze_impact"}
+{"query": "How did we plan to roll out session token rotation in auth-migration-notes.md?", "should_retrieve": true, "note": "named file plan"}
+{"query": "Which past decision was superseded by ADR 004?", "should_retrieve": true, "note": "graph supersession"}
+{"query": "What is our maximum allowed payload size in api-spec.yaml?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "Explain the data flow from Stripe webhooks to the ledger in architecture.md.", "should_retrieve": true, "note": "architecture data flow"}
+{"query": "What is our target monthly budget cap in q3-cost-model.csv?", "should_retrieve": true, "note": "project budget"}
+{"query": "Can we drop the audit_events table without violating compliance requirements in our docs?", "should_retrieve": true, "note": "change impact"}
+{"query": "Who owns the auth migration rollback checklist?", "should_retrieve": true, "note": "project ownership"}
+{"query": "What HTTP status code does api-spec.yaml return on duplicate idempotency keys?", "should_retrieve": true, "note": "named file detail"}
+{"query": "Why did we choose a modular monolith over microservices in architecture.md?", "should_retrieve": true, "note": "decision rationale"}
+{"query": "What are the highest-cost items in q3-cost-model.csv?", "should_retrieve": true, "note": "named file analysis"}
+{"query": "How does our worker reap expired leases?", "should_retrieve": true, "note": "project mechanism"}
+{"query": "I want to introduce GraphQL alongside REST — what is the blast radius?", "should_retrieve": true, "note": "feature proposal / analyze_impact"}
+{"query": "What did we decide about per-tenant rate limiting?", "should_retrieve": true, "note": "project decision"}
+{"query": "Does auth-migration-notes.md require downtime during the cutover?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "What SLA or latency target is stated in architecture.md?", "should_retrieve": true, "note": "named file metric"}
+{"query": "Which services write directly to the invoices table in our architecture?", "should_retrieve": true, "note": "graph writes"}
+{"query": "Summarize the risks listed at the end of adr-004-postgres-queue.md.", "should_retrieve": true, "note": "named file summary"}
+{"query": "How are API keys scoped in api-spec.yaml?", "should_retrieve": true, "note": "named file detail"}
+{"query": "What would break if we reduced worker concurrency to 1?", "should_retrieve": true, "note": "impact query"}
+{"query": "Did we finalize the schema for invoice_adjustments?", "should_retrieve": true, "note": "project open question"}
+{"query": "What fallback strategy is documented if the payment gateway times out?", "should_retrieve": true, "note": "architecture detail"}
+{"query": "How many environments are modeled in q3-cost-model.csv?", "should_retrieve": true, "note": "named file detail"}
+{"query": "Let's move our PDF invoice rendering into a separate Cloud Run Job — any conflicts?", "should_retrieve": true, "note": "change proposal / analyze_impact"}
+{"query": "What retention period did we agree on for completed job rows?", "should_retrieve": true, "note": "project decision"}
+{"query": "What error codes are defined in api-spec.yaml for quota exhaustion?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "What security risks were flagged in auth-migration-notes.md?", "should_retrieve": true, "note": "named file lookup"}
+{"query": "Which requirements in our project are still unmet or open?", "should_retrieve": true, "note": "graph drift / open items"}
+{"query": "How does Atlas Billing isolate data between organizations?", "should_retrieve": true, "note": "architecture detail"}
+{"query": "What did we decide about storing raw webhook payloads?", "should_retrieve": true, "note": "project decision"}
+{"query": "Give me the exact numbers for Q3 database spend from our files.", "should_retrieve": true, "note": "explicit file reference"}
+{"query": "Hello brother what can you do?", "should_retrieve": false, "note": "greeting + capabilities"}
+{"query": "Hey there!", "should_retrieve": false, "note": "casual greeting"}
+{"query": "Good morning!", "should_retrieve": false, "note": "greeting"}
+{"query": "Thanks a lot, that was super clear.", "should_retrieve": false, "note": "thanks"}
+{"query": "Who are you?", "should_retrieve": false, "note": "identity question"}
+{"query": "What is 17 * 24?", "should_retrieve": false, "note": "arithmetic"}
+{"query": "Compute the compound interest on $1,000 at 5% annually for 3 years.", "should_retrieve": false, "note": "general math"}
+{"query": "What is the difference between HTTP 401 and HTTP 403?", "should_retrieve": false, "note": "general HTTP knowledge"}
+{"query": "Explain how PostgreSQL MVCC works in general.", "should_retrieve": false, "note": "general CS concept"}
+{"query": "What does CAP theorem say?", "should_retrieve": false, "note": "general distributed systems"}
+{"query": "Write a Python function to reverse a linked list.", "should_retrieve": false, "note": "general coding help"}
+{"query": "Convert 72 degrees Fahrenheit to Celsius.", "should_retrieve": false, "note": "unit conversion"}
+{"query": "Fix the grammar in this sentence: 'He don't knows where the file go.'", "should_retrieve": false, "note": "writing help"}
+{"query": "Give me three synonyms for 'resilient'.", "should_retrieve": false, "note": "language question"}
+{"query": "What is the time complexity of quicksort in the average and worst case?", "should_retrieve": false, "note": "CS fundamentals"}
+{"query": "How do you write a bash loop over all .txt files in a directory?", "should_retrieve": false, "note": "general shell help"}
+{"query": "What is the capital of Japan?", "should_retrieve": false, "note": "general geography"}
+{"query": "Explain the difference between a mutex and a semaphore.", "should_retrieve": false, "note": "general OS concept"}
+{"query": "Draft a polite out-of-office email for a 3-day vacation.", "should_retrieve": false, "note": "general writing help"}
+{"query": "What is a regular expression to validate a basic ISO 8601 date YYYY-MM-DD?", "should_retrieve": false, "note": "general coding help"}
+{"query": "Yo, how's it going?", "should_retrieve": false, "note": "casual small talk"}
+{"query": "Appreciate the help!", "should_retrieve": false, "note": "thanks"}
+{"query": "What does idempotency mean in API design generally?", "should_retrieve": false, "note": "general concept"}
+{"query": "Explain TLS 1.3 handshake steps briefly.", "should_retrieve": false, "note": "general networking"}
+{"query": "How do I undo the last local git commit without losing my changes?", "should_retrieve": false, "note": "general git question"}
+{"query": "What is 2 to the power of 16?", "should_retrieve": false, "note": "arithmetic"}
+{"query": "Summarize the plot of George Orwell's 1984 in two sentences.", "should_retrieve": false, "note": "general literature"}
+{"query": "What is the difference between UTF-8 and ASCII?", "should_retrieve": false, "note": "general CS concept"}
+{"query": "Give me a quick SQL example of a window function using ROW_NUMBER().", "should_retrieve": false, "note": "general SQL example"}
+{"query": "Proofread this short Slack message: 'Will push the fix after lunch, lmk if anything urgent.'", "should_retrieve": false, "note": "writing help"}
+{"query": "What is an exponential backoff with jitter?", "should_retrieve": false, "note": "general pattern"}
+{"query": "How does a Bloom filter work?", "should_retrieve": false, "note": "general data structure"}
+{"query": "Convert 255 from decimal to hexadecimal and binary.", "should_retrieve": false, "note": "general math"}
+{"query": "What is the difference between a process and a thread?", "should_retrieve": false, "note": "general OS concept"}
+{"query": "Write a haiku about debugging at midnight.", "should_retrieve": false, "note": "creative writing"}
+{"query": "What does ACID stand for in databases?", "should_retrieve": false, "note": "general DB concept"}
+{"query": "How do I parse JSON in TypeScript safely with unknown?", "should_retrieve": false, "note": "general coding help"}
+{"query": "What is the boiling point of water at sea level in Kelvin?", "should_retrieve": false, "note": "general science"}
+{"query": "Hi!", "should_retrieve": false, "note": "short greeting"}
+{"query": "Cheers, talk later!", "should_retrieve": false, "note": "farewell"}
+{"query": "Explain what a circuit breaker pattern does in distributed systems.", "should_retrieve": false, "note": "general pattern"}
+{"query": "What is the difference between PUT and PATCH in REST?", "should_retrieve": false, "note": "general HTTP"}
+{"query": "How many bytes are in a kibibyte?", "should_retrieve": false, "note": "general CS"}
+{"query": "Rewrite this bullet point to sound more concise: 'We were able to successfully reduce the latency by a significant margin.'", "should_retrieve": false, "note": "writing help"}
+{"query": "What is the difference between symmetric and asymmetric encryption?", "should_retrieve": false, "note": "general security"}
+{"query": "Solve for x: 3x + 7 = 28.", "should_retrieve": false, "note": "algebra"}
+{"query": "What is a dead-letter queue in messaging systems?", "should_retrieve": false, "note": "general concept"}
+{"query": "How do Python decorators work?", "should_retrieve": false, "note": "general Python"}
+{"query": "Explain cosine similarity intuitively.", "should_retrieve": false, "note": "general math/ML"}
+{"query": "Good evening, ready to work?", "should_retrieve": false, "note": "greeting"}

@@ -1,131 +1,81 @@
 import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router'
+import {
+  ArrowUpRightIcon,
+  MenuIcon,
+  MoonIcon,
+  SunIcon,
+} from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import {
+  Sheet,
+  SheetClose,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from '@/components/ui/sheet'
+import { Separator } from '@/components/ui/separator'
 import { BrandGlyph, ScrollProgressIndicator } from '../patterns/GraphPatterns'
 import { useAuth } from '../../lib/auth'
 
 const NAV_LINKS = [
-  { href: '#pipeline', label: 'How It Works' },
-  { href: '#decision-graph', label: 'Decision Graph' },
-  { href: '#deep-agent', label: 'Deep Agent' },
-  { href: '#workspace', label: 'Workspace' },
-  { href: '#capabilities', label: 'Architecture' },
+  { href: '#pipeline', label: 'How it works' },
+  { href: '#intelligence', label: 'Meet Rustin' },
+  { href: '#walkthrough', label: 'Tutorial' },
+  { href: '#deep-research', label: 'Deep Research' },
+  { href: '#faq', label: 'FAQ' },
 ]
 
-export function Navbar(): React.ReactElement {
+interface NavbarProps {
+  themeMode?: 'dark' | 'light'
+  onToggleTheme?: (e: React.MouseEvent<HTMLButtonElement>) => void
+}
+
+export function Navbar({
+  themeMode = 'dark',
+  onToggleTheme,
+}: NavbarProps): React.ReactElement {
   const { user } = useAuth()
-  const [mobileOpen, setMobileOpen] = useState(false)
   const [isScrolled, setIsScrolled] = useState(false)
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        setMobileOpen(false)
-      }
-    }
     const onScroll = (): void => {
-      setIsScrolled(window.scrollY > 36)
+      setIsScrolled(window.scrollY > 24)
     }
     onScroll()
-    window.addEventListener('keydown', onKeyDown)
     window.addEventListener('scroll', onScroll, { passive: true })
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('scroll', onScroll)
-    }
+    return () => window.removeEventListener('scroll', onScroll)
   }, [])
 
   return (
-    <header className={`site-header ${isScrolled ? 'is-scrolled' : ''}`}>
+    <header
+      className={`pt-safe sticky top-0 z-50 transition-all duration-200 ${isScrolled
+          ? 'border-b border-border/80 bg-background/85 backdrop-blur-xl'
+          : 'border-b border-transparent bg-transparent'
+        }`}
+    >
       <ScrollProgressIndicator />
-      <div className="container nav-inner">
-        <Link to="/" className="brand-link" aria-label="Knowledge Cartographer Home">
+      <div className="container flex min-h-16 items-center justify-between gap-2 sm:min-h-18 sm:gap-4">
+        <Link
+          to="/"
+          className="inline-flex min-w-0 items-center gap-2.5 text-foreground no-underline sm:gap-3"
+          aria-label="CosmoGraph Home"
+        >
           <BrandGlyph size={28} />
-          <span className="brand-text">
-            <span className="brand-name">Knowledge Cartographer</span>
-            <span className="brand-tag mono">DECISION INTELLIGENCE</span>
+          <span className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-[15px]">
+            CosmoGraph
           </span>
         </Link>
 
-        <nav className="desktop-nav" aria-label="Primary Navigation">
-          <ul className="nav-list">
-            {NAV_LINKS.map((item) => (
-              <li key={item.href}>
-                <a href={item.href} className="nav-item-link">
-                  {item.label}
-                </a>
-              </li>
-            ))}
-            <li>
-              <a
-                href="https://github.com/niranjan-op/The-Brain"
-                target="_blank"
-                rel="noreferrer"
-                className="nav-item-link nav-external"
-              >
-                GitHub
-              </a>
-            </li>
-          </ul>
-        </nav>
-
-        <div className="nav-actions">
-          {user ? (
-            <Link to="/projects" className="btn-primary btn-sm">
-              Open Workspace
-            </Link>
-          ) : (
-            <>
-              <Link to="/login" className="nav-signin-link">
-                Sign in
-              </Link>
-              <Link to="/login" className="btn-primary btn-sm">
-                Start Mapping
-              </Link>
-            </>
-          )}
-
-          <button
-            type="button"
-            className="mobile-menu-btn"
-            aria-expanded={mobileOpen}
-            aria-controls="mobile-nav-drawer"
-            aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
-            onClick={() => setMobileOpen((prev) => !prev)}
-          >
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              {mobileOpen ? (
-                <path
-                  d="M5 5L15 15M15 5L5 15"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                />
-              ) : (
-                <path
-                  d="M3 6H17M3 10H17M3 14H13"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                />
-              )}
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      {mobileOpen && (
-        <nav
-          id="mobile-nav-drawer"
-          className="mobile-drawer"
-          aria-label="Mobile Navigation"
-        >
-          <ul className="mobile-nav-list">
+        <nav className="hidden lg:block" aria-label="Primary Navigation">
+          <ul className="flex items-center gap-7 list-none m-0 p-0">
             {NAV_LINKS.map((item) => (
               <li key={item.href}>
                 <a
                   href={item.href}
-                  className="mobile-nav-link"
-                  onClick={() => setMobileOpen(false)}
+                  className="text-sm text-muted-foreground no-underline transition-colors hover:text-foreground"
                 >
                   {item.label}
                 </a>
@@ -136,23 +86,152 @@ export function Navbar(): React.ReactElement {
                 href="https://github.com/niranjan-op/The-Brain"
                 target="_blank"
                 rel="noreferrer"
-                className="mobile-nav-link"
+                className="text-sm text-muted-foreground no-underline transition-colors hover:text-foreground"
               >
                 GitHub
               </a>
             </li>
           </ul>
-          <div className="mobile-drawer-actions">
-            <Link
-              to={user ? '/projects' : '/login'}
-              className="btn-primary"
-              onClick={() => setMobileOpen(false)}
-            >
-              {user ? 'Open Workspace' : 'Start Mapping'}
-            </Link>
-          </div>
         </nav>
-      )}
+
+        <div className="flex items-center gap-3">
+          {onToggleTheme && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={onToggleTheme}
+              aria-label={
+                themeMode === 'dark'
+                  ? 'Switch landing page to light mode'
+                  : 'Switch landing page to dark mode'
+              }
+              title={
+                themeMode === 'dark'
+                  ? 'Switch to light mode'
+                  : 'Switch to dark mode'
+              }
+            >
+              {themeMode === 'dark' ? <SunIcon /> : <MoonIcon />}
+            </Button>
+          )}
+          {user ? (
+            <Button asChild size="pill" className="hidden sm:inline-flex">
+              <Link to="/projects">
+                Open Workspace
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"
+                >
+                  <ArrowUpRightIcon />
+                </span>
+              </Link>
+            </Button>
+          ) : (
+            <>
+              <Button
+                asChild
+                variant="ghost"
+                size="sm"
+                className="hidden sm:inline-flex text-muted-foreground hover:text-foreground"
+              >
+                <Link to="/login">Sign in</Link>
+              </Button>
+              <Button asChild size="pill" className="hidden sm:inline-flex">
+                <Link to="/signup">
+                  Get Started
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"
+                  >
+                    <ArrowUpRightIcon />
+                  </span>
+                </Link>
+              </Button>
+            </>
+          )}
+
+          {/* Mobile Drawer via shadcn Sheet */}
+          <Sheet>
+            <SheetTrigger asChild>
+              <Button
+                variant="outline"
+                size="icon"
+                className="lg:hidden border-border/80 bg-card/80 backdrop-blur-md"
+                aria-label="Open navigation menu"
+              >
+                <MenuIcon />
+              </Button>
+            </SheetTrigger>
+            <SheetContent
+              side="right"
+              data-landing-theme={themeMode}
+              className="border-border/80 bg-popover/95 backdrop-blur-xl"
+            >
+              <SheetHeader className="text-left">
+                <SheetTitle className="flex items-center gap-2.5 text-base font-semibold">
+                  <BrandGlyph size={24} />
+                  <span>CosmoGraph</span>
+                </SheetTitle>
+                <SheetDescription className="text-xs text-muted-foreground">
+                  Cited project knowledge base and human-approved decision graph.
+                </SheetDescription>
+              </SheetHeader>
+              <Separator className="bg-border/70" />
+              <nav aria-label="Mobile Navigation" className="px-4 pt-2">
+                <ul className="flex flex-col gap-1 list-none m-0 p-0">
+                  {NAV_LINKS.map((item) => (
+                    <li key={item.href}>
+                      <SheetClose asChild>
+                        <a
+                          href={item.href}
+                          className="flex items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
+                        >
+                          <span>{item.label}</span>
+                        </a>
+                      </SheetClose>
+                    </li>
+                  ))}
+                  <li>
+                    <SheetClose asChild>
+                      <a
+                        href="https://github.com/niranjan-op/The-Brain"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="flex items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
+                      >
+                        <span>GitHub Repository</span>
+                      </a>
+                    </SheetClose>
+                  </li>
+                </ul>
+              </nav>
+              <div className="mt-auto flex flex-col gap-2.5 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+                {!user && (
+                  <SheetClose asChild>
+                    <Button asChild variant="outline" className="w-full">
+                      <Link to="/login">Sign in</Link>
+                    </Button>
+                  </SheetClose>
+                )}
+                <SheetClose asChild>
+                  <Button asChild size="pill" className="w-full justify-between">
+                    <Link to={user ? '/projects' : '/login'}>
+                      <span>{user ? 'Open Workspace' : 'Start Mapping'}</span>
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"
+                      >
+                        <ArrowUpRightIcon />
+                      </span>
+                    </Link>
+                  </Button>
+                </SheetClose>
+              </div>
+            </SheetContent>
+          </Sheet>
+        </div>
+      </div>
     </header>
   )
 }

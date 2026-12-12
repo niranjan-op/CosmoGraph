@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from src.kc.core.dbconfig import DbSettings
@@ -9,38 +9,137 @@ from src.kc.core.dbconfig import DbSettings
 class Settings(DbSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    db_pool_size: int = 5
-    db_max_overflow: int = 2
+    db_pool_size: int = 12
+    db_max_overflow: int = 12
 
     firebase_project_id: str
     firebase_auth_emulator_host: str | None = None
 
-    # S3 API: MinIO locally, GCS (HMAC keys) now, Supabase/Oracle later.
+    # S3 API: MinIO locally, Supabase/Oracle later. On GCS with no keys set, storage.py uses the
+    # native client with the runtime service account (orgs often block HMAC/SA key creation).
     s3_endpoint: str
-    s3_access_key: str
-    s3_secret_key: str
+    s3_access_key: str = ""
+    s3_secret_key: str = ""
     s3_bucket: str
     s3_region: str = "us-east-1"
 
     keyword_engine: Literal["bm25", "tsvector"] = "bm25"
-    graph_read_backend: Literal["postgres", "aura"] = "postgres"
     query_rate_limit_per_minute: int = 10
 
-    # LLM & Local Embeddings (google-genai reads its auth from env itself; see .env.example)
-    image_model: str = "gemini-3.1-flash-lite"
+    # Quotas & Deep Research defaults (D018, D020, D021)
+    user_daily_llm_calls: int = 50
+    project_default_daily_llm_calls: int = 150
+    global_daily_llm_calls: int = 500
+    user_daily_uploads: int = 10
+    project_default_daily_uploads: int = 25
+    global_daily_uploads: int = 50
+    global_daily_upload_mb: int = 200
+    user_daily_web_searches: int = 15
+    global_daily_web_searches: int = 150
+    global_daily_worker_runs: int = 100
+    global_daily_worker_seconds: int = 3600
+    global_daily_api_requests: int = 5000
+    global_daily_exports: int = 100
+
+    # App-wide daily USD spend cap & conservative per-service unit cost estimates
+    enforce_global_daily_limits: bool = True
+    global_daily_budget_usd: float = 6.00
+    global_daily_fixed_infra_usd: float = 2.50
+    llm_input_usd_per_1m_tokens: float = 0.25
+    llm_output_usd_per_1m_tokens: float = 1.50
+    llm_min_cost_per_call_usd: float = 0.004
+    cost_per_upload_usd: float = 0.015
+    cost_per_web_search_usd: float = 0.005
+    cost_per_worker_second_usd: float = 0.000088
+    cost_per_api_request_usd: float = 0.0001
+    cost_per_export_usd: float = 0.002
+
+    research_max_searches_per_run: int = 8
+    research_max_steps_per_run: int = 6
+    # Deep-research v2 caps (Plan 2)
+    research_max_tasks: int = 8
+    research_max_waves: int = 3
+    research_max_repair_rounds: int = 2
+    research_max_dependency_depth: int = 3
+    research_max_tool_calls_per_task: int = 8
+    research_max_llm_calls_per_run: int = 80
+    # None -> callers fall back to llm_max_concurrency
+    research_max_parallel_subagents: int | None = None
+    research_min_new_findings_per_wave: int = 1
+    research_plan_drafts_per_day: int = 3
+    research_monthly_runs: int = 1
+    research_checkpoint_pool_size: int = 4
+    research_heartbeat_timeout_seconds: int = 60
+    research_lease_seconds: int = 90
+    # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
+    # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
+    llm_max_concurrency: int = 8
+
+    # Model sets & tiers (D029): Vertex AI / Gemini models temporarily removed until Vertex AI is configured.
+    model_sets: dict[str, dict[str, str]] = Field(
+        default_factory=lambda: {
+            "nvidia": {
+                "light": "nvidia/nemotron-3.5-lightning:free",
+                "medium": "nvidia/nemotron-3.5-super-vl:free",
+                "reasoning": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "vision": "nvidia/nemotron-3.5-super-vl:free",
+            },
+        }
+    )
+
+    # Extra model ids users may remap onto tiers, per set name (beyond `model_sets`)
+    model_catalog_extra: dict[str, list[str]] = Field(default_factory=dict)
+
+    # LLM & Local Embeddings
+    gemini_api_key: str | None = None
+    google_api_key: str | None = None
+    vertex_api_key: str | None = None
+    google_genai_use_vertexai: bool = False
+    google_cloud_project: str | None = None
+    google_cloud_location: str | None = None
+    image_model: str = "nvidia/nemotron-3.5-super-vl:free"
     embed_model: str = "BAAI/bge-base-en-v1.5"
-    chat_model: str = "gemini-3.1-flash-lite"
+    chat_model: str = "nvidia/nemotron-3.5-lightning:free"
+    # Output cap for the chat agent's final answer (thinking + answer on Gemini; completion on OpenRouter).
+    chat_max_output_tokens: int = 40000
+    # Chat Window Limits & Rolling Compaction
+    chat_max_query_chars: int = 8000
+    chat_max_messages_per_conversation: int = 200
+    chat_recent_history_messages: int = 6
+    chat_compact_trigger_messages: int = 12
+    chat_compact_trigger_chars: int = 12000
+    chat_summary_max_chars: int = 3500
+    # Per-turn agent tool caps (D029 §6.2)
+    agent_tool_limits: dict[str, int] = Field(
+        default_factory=lambda: {
+            "search": 4,
+            "graph": 4,
+            "web_search": 3,
+            "web_fetch": 3,
+            "create_document": 1,
+            "tree_of_thoughts": 2,
+        }
+    )
+    agent_max_tool_calls_per_turn: int = 8
+    # Optional directory holding DejaVuSans*.ttf + DejaVuSansMono.ttf for Unicode PDF exports.
+    export_pdf_font_dir: str | None = None
+    openrouter_api_key: str | None = None
+    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     # Neo4j AuraDB (Graph projection from Postgres source-of-truth)
     neo4j_uri: str | None = None
     neo4j_username: str | None = None
     neo4j_password: str | None = None
     neo4j_database: str = "neo4j"
+    graph_read_backend: Literal["auto", "neo4j", "aura", "postgres"] = "auto"
 
     # Workers
     run_local_workers: bool = False
     worker_concurrency: int = 1
     worker_lease_seconds: int = 900
+    # How often a running job renews its lease and checks `cancel_requested` (also the Stop latency).
+    worker_heartbeat_seconds: int = 15
 
     # Dispatch
     queue_dispatcher: Literal["local", "cloudrun", "none"] = "local"

@@ -1,43 +1,209 @@
-from typing import Annotated, Literal
-import uuid
-from firebase_admin.auth import get_user
-from pydantic import BaseModel, Field
-from requests import session
-from src.kc.core.auth import get_current_user
-import os
-import firebase_admin
-from src.kc.core.config import settings
-from starlette.datastructures import UploadFile
-from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, File, BackgroundTasks
-from fastapi.middleware.cors import CORSMiddleware
-from src.kc.modules.ingestion.parsers.types import verify_file_type, verify_file_size
-from src.kc.core.storage import upload_file
-from sqlalchemy import text
-from src.kc.core.db import get_session
-from src.kc.core.rate_limit import query_rate_limiter
-from src.kc.modules.search.graph_rag import retrieve_and_answer
-import hashlib
 import asyncio
+import io
+import json
+import logging
+import os
+import uuid
 from contextlib import asynccontextmanager
-from src.kc.core.trigger import trigger_worker
-from src.kc.worker.runner import run_worker
+from datetime import datetime
+from typing import Annotated, Any, Literal, NoReturn
+
+import firebase_admin
+import openai
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.kc.core.auth import get_current_user
+from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal, engine, get_session
+from src.kc.core.llm import scrub_secrets
+from src.kc.core.models import allowed_models_for_set
+from src.kc.core.rate_limit import query_rate_limiter
+from src.kc.core.storage import upload_file
+from src.kc.core.trigger import trigger_worker
+from src.kc.modules.artifacts.service import (
+    add_artifact_to_knowledge_base,
+    artifact_task_registry,
+    build_artifact_export,
+    delete_project_artifact,
+    derive_artifact_title,
+    generate_project_artifact,
+    get_artifact_detail,
+    launch_detached_artifact_job,
+    list_project_artifacts,
+    normalize_artifact_format,
+)
+from src.kc.modules.chat.agent import (
+    _finalize_ai_message,
+    _insert_turn_messages,
+    run_agentic_turn,
+)
+from src.kc.modules.chat.byok import BYOKConfigurationError
+from src.kc.modules.chat.citations import format_page_paragraph_label
+from src.kc.modules.chat.compaction import (
+    ConversationWindowFullError,
+    assert_conversation_within_window_limit,
+    compact_conversation,
+)
+from src.kc.modules.chat.conversations import (
+    compute_source_scope,
+    create_conversation,
+    delete_conversation,
+    get_accessible_conversation,
+    get_conversation_detail,
+    list_conversations,
+    set_conversation_excluded_sources,
+    update_conversation,
+    verify_project_membership,
+)
+from src.kc.modules.chat.turns import chat_turn_manager
+from src.kc.modules.exports import (
+    MEDIA_TYPES,
+    ArtifactExportFormat,
+    ExportFormat,
+    ExportVariant,
+    MessageNotExportableError,
+    build_message_export,
+    build_research_report_export,
+    build_research_report_markdown,
+    export_filename,
+    render_docx,
+    render_pdf,
+    render_txt,
+)
+from src.kc.modules.graph import analytics as graph_analytics
+from src.kc.modules.graph.aura import AuraUnavailableError
+from src.kc.modules.graph.conflicts import check_document_conflicts
+from src.kc.modules.graph.gateway import delete_document_cascade
+from src.kc.modules.graph.proposals import (
+    approve_graph_proposal,
+    propose_from_conversation,
+)
+from src.kc.modules.graph.read_tools import invalidate_allowed_nodes_cache
+from src.kc.modules.graph.sync import purge_project_from_aura, sync_project_to_aura
+from src.kc.modules.ingestion.parsers.parse import (
+    enqueue_job,
+    list_project_jobs,
+    request_job_cancel,
+)
+from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
+from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
+from src.kc.modules.research.events import read_events as read_research_events
+from src.kc.modules.research.policy import load_user_tier_map
+from src.kc.modules.research.service import (
+    InvalidInterruptPayloadError,
+    ResearchConflictError,
+    ResearchQuotaError,
+    create_run,
+    detached_research_runner,
+    get_run as get_research_run,
+    list_runs as list_research_runs,
+    respond as respond_research_run,
+    stop_run as stop_research_run,
+)
+from src.kc.modules.usage.budget import (
+    AppShutdownError,
+    assert_not_shutdown_sync,
+    consume_global_resource,
+    get_circuit_breaker_status,
+    usd_to_micros,
+)
+from src.kc.modules.usage.service import (
+    QuotaExceededError,
+    check_and_consume_quota,
+    get_user_usage_summary,
+    refund_usage_event,
+    upsert_search_limits,
+)
+from src.kc.modules.websearch.service import WebSearchRestrictedError
+from src.kc.worker.runner import run_worker
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-      # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
-      tasks = [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)] if settings.run_local_workers else []
-      yield                        # app serves requests while the tasks run
-      for t in tasks:
-          t.cancel()
-      await asyncio.gather(*tasks, return_exceptions=True)
+    await setup_checkpointer()
+    # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
+    tasks = (
+        [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
+        if settings.run_local_workers
+        else []
+    )
+    yield
+    await chat_turn_manager.shutdown()
+    await detached_research_runner.shutdown()
+    await artifact_task_registry.shutdown()
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    await close_checkpointer()
+    await engine.dispose()
+
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(ResearchQuotaError)
+async def _research_quota_error_handler(_request: Request, exc: ResearchQuotaError) -> JSONResponse:
+    return JSONResponse(
+        status_code=402,
+        content={"detail": str(exc), "resets_at": exc.resets_at, "code": exc.code},
+    )
+
+
+def _shutdown_json_response(exc: AppShutdownError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"detail": exc.to_dict()},
+        headers={
+            "Retry-After": str(exc.retry_after_seconds),
+            "X-KC-Shutdown": "daily-limit",
+        },
+    )
+
+
+@app.middleware("http")
+async def global_daily_limit_middleware(request: Request, call_next):
+    if request.method == "OPTIONS" or request.url.path in ("/healthz", "/system/status"):
+        return await call_next(request)
+    try:
+        assert_not_shutdown_sync()
+        if get_session not in app.dependency_overrides:
+            try:
+                await consume_global_resource(
+                    None,
+                    kind="api_request",
+                    amount=1,
+                    cap=settings.global_daily_api_requests,
+                    cost_micros=usd_to_micros(settings.cost_per_api_request_usd),
+                )
+            except (OSError, TimeoutError, SQLAlchemyError, RuntimeError, AttributeError) as db_exc:
+                logging.getLogger(__name__).debug("Skipping global api_request DB meter (DB unavailable): %s", db_exc)
+    except AppShutdownError as exc:
+        return _shutdown_json_response(exc)
+    return await call_next(request)
+
 
 cors_origins = [
     origin.strip()
     for origin in os.environ.get(
         "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:4173,http://127.0.0.1:4173",
     ).split(",")
     if origin.strip()
 ]
@@ -48,250 +214,2738 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-KC-Shutdown", "Retry-After"],
 )
+
+
+@app.exception_handler(OSError)
+async def db_connection_exception_handler(_request: Any, exc: OSError):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": f"Database connection unavailable: {exc}"},
+    )
 
 if settings.firebase_auth_emulator_host:
     os.environ["FIREBASE_AUTH_EMULATOR_HOST"] = settings.firebase_auth_emulator_host
-firebase_admin.initialize_app(options = {"projectId":settings.firebase_project_id})
+firebase_admin.initialize_app(options={"projectId": settings.firebase_project_id})
+
+MAX_ACCOUNTS_PER_DEVICE_PER_DAY = 3
+
+CurrentUser = Annotated[dict, Depends(get_current_user)]
+DBSession = Annotated[AsyncSession, Depends(get_session)]
+
+
+def _resolve_serpapi_key(
+    x_serpapi_key: str | None = Header(default=None, alias="X-SerpApi-Key"),
+    x_serp_api_key: str | None = Header(default=None, alias="X-Serp-Api-Key"),
+) -> str | None:
+    """Read personal SerpApi key from frontend header X-SerpApi-Key (or legacy hyphenated X-Serp-Api-Key)."""
+    cleaned = (x_serpapi_key or x_serp_api_key or "").strip()
+    return cleaned or None
+
+
+SerpApiKeyHeader = Annotated[str | None, Depends(_resolve_serpapi_key)]
+
+
+def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
+    if isinstance(exc, AppShutdownError):
+        return HTTPException(
+            status_code=503,
+            detail=exc.to_dict(),
+            headers={
+                "Retry-After": str(exc.retry_after_seconds),
+                "X-KC-Shutdown": "daily-limit",
+            },
+        )
+    if isinstance(exc, QuotaExceededError):
+        if exc.scope_type == "global":
+            shutdown_exc = AppShutdownError(
+                reason_code=f"GLOBAL_{exc.kind.upper()}_LIMIT_EXCEEDED",
+                reason_detail=str(exc),
+            )
+            return HTTPException(
+                status_code=503,
+                detail=shutdown_exc.to_dict(),
+                headers={
+                    "Retry-After": str(shutdown_exc.retry_after_seconds),
+                    "X-KC-Shutdown": "daily-limit",
+                },
+            )
+        return HTTPException(status_code=429, detail=exc.to_dict())
+    if isinstance(exc, BYOKConfigurationError):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, openai.RateLimitError):
+        return HTTPException(
+            status_code=429,
+            detail={
+                "code": "UPSTREAM_RATE_LIMITED",
+                "message": (
+                    "The selected model is temporarily rate-limited upstream. "
+                    "Please try another model or retry shortly."
+                ),
+            },
+        )
+    if isinstance(exc, openai.APIStatusError):
+        if exc.status_code == 429:
+            return HTTPException(
+                status_code=429,
+                detail={
+                    "code": "UPSTREAM_RATE_LIMITED",
+                    "message": (
+                        "The selected model is temporarily rate-limited upstream. "
+                        "Please try another model or retry shortly."
+                    ),
+                },
+            )
+        if exc.status_code == 504:
+            return HTTPException(
+                status_code=504,
+                detail={
+                    "code": "UPSTREAM_TIMEOUT",
+                    "message": (
+                        "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low."
+                    ),
+                },
+            )
+        return HTTPException(
+            status_code=502,
+            detail={
+                "code": "UPSTREAM_LLM_ERROR",
+                "message": scrub_secrets(str(exc)),
+            },
+        )
+    if isinstance(exc, TimeoutError):
+        return HTTPException(
+            status_code=504,
+            detail={
+                "code": "UPSTREAM_TIMEOUT",
+                "message": (
+                    "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low."
+                ),
+            },
+        )
+    if isinstance(exc, WebSearchRestrictedError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, ConversationWindowFullError):
+        return HTTPException(status_code=409, detail=exc.to_dict())
+    if isinstance(exc, ResearchConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, InvalidInterruptPayloadError):
+        return HTTPException(status_code=422, detail=str(exc))
+    if isinstance(exc, ResearchQuotaError):
+        return HTTPException(status_code=402, detail=exc.to_dict())
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, LookupError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=400, detail=str(exc))
+    return None
+
+
+def _raise_domain_http_error(exc: Exception) -> NoReturn:
+    http_exc = _http_error_for_domain_exc(exc)
+    if http_exc is not None:
+        raise http_exc from exc
+    raise exc
+
+
+async def _ensure_member(
+    session: AsyncSession,
+    *,
+    project_uuid: uuid.UUID,
+    user_uuid: str,
+    require_write: bool = False,
+) -> str:
+    try:
+        return await verify_project_membership(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user_uuid),
+            require_write=require_write,
+        )
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+
 
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
 
+
+@app.get("/system/status")
+async def system_status():
+    return await get_circuit_breaker_status(session=None)
+
+
 @app.get("/")
 async def root():
     return {"message": "Hello World"}
 
-# @app.post("/session/start")
-# async def session_start(x_device:str=Header(...), user=Depends(get_current_user), session=Depends(get_session)):
-#     h = hashlib.sha256(x_device.encode()).hexdigest()
-#     device_id = (await session.execute(text("""
-#             INSERT INTO devices (fingerprint_hash) VALUES (:h)
-#             ON CONFLICT (fingerprint_hash) DO UPDATE SET last_seen_at = now()
-#             RETURNING device_id
-#     """) , {"h":h})).scalar_one()
-#     await session.execute(text("""
-#          INSERT INTO account_devices (user_uuid, device_id) VALUES(:u,:d)
-#          ON CONFLICT DO NOTHING
-#     """), {"u":user["user_uuid"], "d": device_id})
-#     await session.commit()
+
+@app.get("/auth/me")
+async def auth_me(user: CurrentUser):
+    return {
+        "user_uuid": str(user["user_uuid"]),
+        "email": user.get("email"),
+        "display_name": user.get("display_name"),
+    }
 
 
-MAX_ACCOUNTS_PER_DEVICE_PER_DAY = 3
+class ExpertiseItem(BaseModel):
+    area: str = Field(min_length=1, max_length=120)
+    level: Literal["beginner", "intermediate", "advanced", "expert"]
 
-# Writing dependencies:
-CurrentUser = Annotated[dict, Depends(get_current_user)]
-DBSession = Annotated[AsyncSession, Depends(get_session)]
+
+class UserProfileIn(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    profession: str | None = Field(default=None, max_length=160)
+    interests: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=20)
+    expertise: list[ExpertiseItem] = Field(default_factory=list, max_length=20)
+
+
+@app.get("/me/profile")
+async def get_my_profile(user: CurrentUser, session: DBSession):
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT name, profession, interests, expertise, updated_at
+                FROM user_profiles
+                WHERE user_uuid = :u
+                """
+            ),
+            {"u": str(user["user_uuid"])},
+        )
+    ).mappings().first()
+    if row is None:
+        return {}
+    raw_expertise = row.get("expertise")
+    if isinstance(raw_expertise, str):
+        try:
+            raw_expertise = json.loads(raw_expertise)
+        except ValueError:
+            raw_expertise = []
+    return {
+        "name": row.get("name"),
+        "profession": row.get("profession"),
+        "interests": list(row.get("interests") or []),
+        "expertise": list(raw_expertise or []),
+        "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
+    }
+
+
+@app.put("/me/profile")
+async def put_my_profile(body: UserProfileIn, user: CurrentUser, session: DBSession):
+    clean_name = body.name.strip() if body.name and body.name.strip() else None
+    clean_prof = body.profession.strip() if body.profession and body.profession.strip() else None
+    clean_interests = [item.strip() for item in body.interests if item and item.strip()][:30]
+    clean_expertise = [
+        {"area": item.area.strip(), "level": item.level}
+        for item in body.expertise[:30]
+        if item.area.strip()
+    ]
+    row = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO user_profiles (user_uuid, name, profession, interests, expertise, updated_at)
+                VALUES (:u, :name, :profession, :interests, CAST(:expertise AS jsonb), now())
+                ON CONFLICT (user_uuid) DO UPDATE
+                SET name = EXCLUDED.name,
+                    profession = EXCLUDED.profession,
+                    interests = EXCLUDED.interests,
+                    expertise = EXCLUDED.expertise,
+                    updated_at = now()
+                RETURNING name, profession, interests, expertise, updated_at
+                """
+            ),
+            {
+                "u": str(user["user_uuid"]),
+                "name": clean_name,
+                "profession": clean_prof,
+                "interests": clean_interests,
+                "expertise": json.dumps(clean_expertise),
+            },
+        )
+    ).mappings().one()
+    await session.commit()
+    return {
+        "name": row.get("name"),
+        "profession": row.get("profession"),
+        "interests": list(row.get("interests") or []),
+        "expertise": clean_expertise,
+        "updated_at": row["updated_at"].isoformat() if row.get("updated_at") else None,
+    }
+
+
+@app.delete("/me/profile")
+async def delete_my_profile(user: CurrentUser, session: DBSession):
+    await session.execute(
+        text("DELETE FROM user_profiles WHERE user_uuid = :u"),
+        {"u": str(user["user_uuid"])},
+    )
+    await session.commit()
+    return {"deleted": True}
+
+
+MODEL_SET_NAMES = ("nvidia",)
+MODEL_TIER_NAMES = ("light", "medium", "reasoning")
+
+
+@app.get("/models/catalog")
+async def get_models_catalog(user: CurrentUser) -> dict[str, dict[str, list[str]]]:
+    _ = user
+    out: dict[str, dict[str, list[str]]] = {}
+    for set_name in MODEL_SET_NAMES:
+        allowed = sorted(allowed_models_for_set(set_name))
+        out[set_name] = {tier: list(allowed) for tier in MODEL_TIER_NAMES}
+    return out
+
+
+@app.get("/me/model-sets")
+async def get_my_model_sets(user: CurrentUser, session: DBSession):
+    return {
+        name: await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=name)
+        for name in MODEL_SET_NAMES
+    }
+
+
+@app.put("/me/model-sets/{set_name}")
+async def put_my_model_set(set_name: str, body: dict[str, str], user: CurrentUser, session: DBSession):
+    if set_name not in MODEL_SET_NAMES:
+        raise HTTPException(422, f"Unknown model set {set_name!r}")
+    allowed = allowed_models_for_set(set_name)  # type: ignore[arg-type]
+    for tier, model in body.items():
+        if tier not in MODEL_TIER_NAMES:
+            raise HTTPException(422, f"Unknown tier {tier!r}")
+        if model not in allowed:
+            raise HTTPException(422, f"Model {model!r} is not allowed for set {set_name!r}")
+    for tier, model in body.items():
+        await session.execute(
+            text(
+                """
+                INSERT INTO user_model_prefs (user_uuid, set_name, tier, model)
+                VALUES (:u, :s, :t, :m)
+                ON CONFLICT (user_uuid, set_name, tier) DO UPDATE SET model = EXCLUDED.model
+                """
+            ),
+            {"u": str(user["user_uuid"]), "s": set_name, "t": tier, "m": model},
+        )
+    await session.commit()
+    return await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=set_name)  # type: ignore[arg-type]
+
+
+@app.delete("/me/model-sets/{set_name}")
+async def delete_my_model_set(set_name: str, user: CurrentUser, session: DBSession):
+    if set_name not in MODEL_SET_NAMES:
+        raise HTTPException(422, f"Unknown model set {set_name!r}")
+    await session.execute(
+        text("DELETE FROM user_model_prefs WHERE user_uuid = :u AND set_name = :s"),
+        {"u": str(user["user_uuid"]), "s": set_name},
+    )
+    await session.commit()
+    return {"deleted": True}
+
 
 @app.post("/session/start")
 async def session_start(user: CurrentUser, session: DBSession, x_device_id: str = Header(...)):
     # Serialise per device so two concurrent 4th sign-ins can't both pass the count.
     await session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:d))"), {"d": x_device_id})
-    others = (await session.execute(text("""
-        SELECT count(*) FROM account_devices
-        WHERE device_id = :d AND user_uuid <> :u
-          AND (last_login_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date
-    """), {"d": x_device_id, "u": user["user_uuid"]})).scalar_one()
+    others = (
+        await session.execute(
+            text(
+                """
+                SELECT count(*) FROM account_devices
+                WHERE device_id = :d AND user_uuid <> :u
+                  AND (last_login_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date
+                """
+            ),
+            {"d": x_device_id, "u": user["user_uuid"]},
+        )
+    ).scalar_one()
     if others >= MAX_ACCOUNTS_PER_DEVICE_PER_DAY:
         await session.rollback()
         raise HTTPException(403, "Too many accounts have signed in from this device today")
-    await session.execute(text("""
-        INSERT INTO devices (device_id) VALUES (:d)
-        ON CONFLICT (device_id) DO UPDATE SET last_seen_at = now()
-    """), {"d": x_device_id})
-    await session.execute(text("""
-        INSERT INTO account_devices (user_uuid, device_id) VALUES (:u, :d)
-        ON CONFLICT (user_uuid, device_id) DO UPDATE SET last_login_at = now()
-    """), {"u": user["user_uuid"], "d": x_device_id})
+    await session.execute(
+        text(
+            """
+            INSERT INTO devices (device_id) VALUES (:d)
+            ON CONFLICT (device_id) DO UPDATE SET last_seen_at = now()
+            """
+        ),
+        {"d": x_device_id},
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO account_devices (user_uuid, device_id) VALUES (:u, :d)
+            ON CONFLICT (user_uuid, device_id) DO UPDATE SET last_login_at = now()
+            """
+        ),
+        {"u": user["user_uuid"], "d": x_device_id},
+    )
     await session.commit()
     return {"ok": True}
 
+
+def _serialize_project_row(row: Any, *, invites: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {
+        "project_uuid": str(row["project_uuid"]),
+        "name": row["name"],
+        "description": row.get("description"),
+        "role": row.get("role", "owner"),
+        "created_by": str(row["created_by"]),
+        "max_members": int(row["max_members"] if row.get("max_members") is not None else 4),
+        "max_docs": int(row["max_docs"] if row.get("max_docs") is not None else 50),
+        "max_chunks": int(row["max_chunks"] if row.get("max_chunks") is not None else 15000),
+        "max_graph_nodes": int(row["max_graph_nodes"] if row.get("max_graph_nodes") is not None else 1000),
+        "daily_llm_calls": int(
+            row["daily_llm_calls"]
+            if row.get("daily_llm_calls") is not None
+            else settings.project_default_daily_llm_calls
+        ),
+        "daily_uploads": int(
+            row["daily_uploads"]
+            if row.get("daily_uploads") is not None
+            else settings.project_default_daily_uploads
+        ),
+        "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
+        "doc_count": int(row.get("doc_count") or 0),
+        "convo_count": int(row.get("convo_count") or 0),
+        "invites": invites or [],
+    }
+
+
 @app.post("/projects")
-async def create_project(name, user: CurrentUser, session: DBSession):
-    project_uuid = (await session.execute(text(
-        """
-        INSERT INTO projects(name, created_by)
-        VALUES (:n, :u)
-        RETURNING project_uuid
-        """),
-        {"n":name, "u":user["user_uuid"]}
-    )).scalar_one()
-    # Creator becomes owner so the project shows up in GET /projects.
-    await session.execute(text(
-        """
-        INSERT INTO project_members(project_uuid, user_uuid, role)
-        VALUES (:p, :u, 'owner')
-        """),
-        {"p": project_uuid, "u": user["user_uuid"]}
+async def create_project(name: str, user: CurrentUser, session: DBSession):
+    created = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO projects(name, created_by)
+                VALUES (:n, :u)
+                RETURNING project_uuid, name, created_by, max_members, max_docs, max_chunks,
+                          max_graph_nodes, daily_llm_calls, daily_uploads, created_at
+                """
+            ),
+            {"n": name.strip(), "u": user["user_uuid"]},
+        )
+    ).mappings().one()
+    await session.execute(
+        text(
+            """
+            INSERT INTO project_members(project_uuid, user_uuid, role)
+            VALUES (:p, :u, 'owner')
+            """
+        ),
+        {"p": created["project_uuid"], "u": user["user_uuid"]},
     )
     await session.commit()
-    return {"project_uuid": project_uuid, "name": name}
+    return _serialize_project_row({**dict(created), "role": "owner", "doc_count": 0, "convo_count": 0}, invites=[])
 
-# @app.put("/projects")
+
 @app.get("/projects")
 async def list_projects(user: CurrentUser, session: DBSession):
-      rows = (await session.execute(text("""
-          SELECT p.project_uuid, p.name, m.role
-          FROM project_members m JOIN projects p USING (project_uuid)
-          WHERE m.user_uuid = :u AND p.deleted_at IS NULL
-          ORDER BY p.created_at
-      """), {"u": user["user_uuid"]})).mappings().all()
-      return rows
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT p.project_uuid, p.name, p.description, m.role, p.created_by, p.max_members, p.max_docs,
+                       p.max_chunks, p.max_graph_nodes, p.daily_llm_calls, p.daily_uploads,
+                       p.created_at,
+                       (
+                           SELECT count(*) FROM documents d
+                           WHERE d.project_uuid = p.project_uuid AND d.deleted_at IS NULL
+                       ) AS doc_count,
+                       (
+                           SELECT count(*) FROM conversations c
+                           WHERE c.project_uuid = p.project_uuid AND c.deleted_at IS NULL
+                             AND (c.visibility = 'shared' OR c.created_by = :u)
+                       ) AS convo_count
+                FROM project_members m
+                JOIN projects p USING (project_uuid)
+                WHERE m.user_uuid = :u AND p.deleted_at IS NULL
+                ORDER BY p.created_at DESC
+                """
+            ),
+            {"u": user["user_uuid"]},
+        )
+    ).mappings().all()
 
-@app.patch("/projects/{project_id}")
-async def update_project(project_uuid, name, user: CurrentUser, session: DBSession):
-    pass
+    project_ids = [str(r["project_uuid"]) for r in rows]
+    invites_by_project: dict[str, list[dict[str, Any]]] = {pid: [] for pid in project_ids}
+    if project_ids:
+        inv_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT invite_uuid, project_uuid, email, role, invited_by,
+                           expires_at, accepted_at, created_at
+                    FROM invites
+                    WHERE project_uuid = ANY(CAST(:pids AS uuid[]))
+                    ORDER BY created_at ASC
+                    """
+                ),
+                {"pids": project_ids},
+            )
+        ).mappings().all()
+        for ir in inv_rows:
+            pid = str(ir["project_uuid"])
+            invites_by_project.setdefault(pid, []).append(
+                {
+                    "invite_uuid": str(ir["invite_uuid"]),
+                    "project_uuid": pid,
+                    "email": ir["email"],
+                    "role": ir["role"],
+                    "invited_by": str(ir["invited_by"]),
+                    "expires_at": ir["expires_at"].isoformat() if ir["expires_at"] else None,
+                    "accepted_at": ir["accepted_at"].isoformat() if ir["accepted_at"] else None,
+                    "created_at": ir["created_at"].isoformat() if ir["created_at"] else None,
+                }
+            )
+
+    return [
+        _serialize_project_row(r, invites=invites_by_project.get(str(r["project_uuid"]), []))
+        for r in rows
+    ]
 
 
-class QueryRequest(BaseModel):
-    query: str = Field(min_length=1)
-    convo_uuid: uuid.UUID | None = None
+class UpdateProjectRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=2000)
+
+
+@app.patch("/projects/{project_uuid}")
+async def update_project(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    name: str | None = None,
+    body: UpdateProjectRequest | None = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    set_clauses: list[str] = []
+    params: dict[str, Any] = {"p": str(project_uuid)}
+    effective_name = name if name is not None else (body.name if body is not None else None)
+    if effective_name is not None:
+        clean_name = effective_name.strip()
+        if not clean_name:
+            raise HTTPException(400, "Project name cannot be empty")
+        set_clauses.append("name = :n")
+        params["n"] = clean_name
+    if body is not None and "description" in body.model_fields_set:
+        clean_desc = body.description.strip() if isinstance(body.description, str) and body.description.strip() else None
+        set_clauses.append("description = :desc")
+        params["desc"] = clean_desc
+    if not set_clauses:
+        raise HTTPException(400, "Provide name or description to update")
+    updated = (
+        await session.execute(
+            text(
+                f"UPDATE projects SET {', '.join(set_clauses)} "
+                "WHERE project_uuid = :p AND deleted_at IS NULL "
+                "RETURNING project_uuid, name, description"
+            ),
+            params,
+        )
+    ).mappings().first()
+    if updated is None:
+        raise HTTPException(404, "Project not found")
+    await session.commit()
+    return {
+        "project_uuid": str(updated["project_uuid"]),
+        "name": updated["name"],
+        "description": updated.get("description"),
+    }
+
+
+@app.delete("/projects/{project_uuid}")
+async def delete_project(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    role = await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    if role != "owner":
+        raise HTTPException(403, "Only the project owner can delete a workspace")
+    deleted = (
+        await session.execute(
+            text(
+                """
+                UPDATE projects
+                SET deleted_at = now()
+                WHERE project_uuid = :p AND deleted_at IS NULL
+                RETURNING project_uuid
+                """
+            ),
+            {"p": str(project_uuid)},
+        )
+    ).scalar_one_or_none()
+    if deleted is None:
+        raise HTTPException(404, "Project not found")
+    await session.commit()
+    invalidate_allowed_nodes_cache(str(project_uuid))
+    try:
+        await purge_project_from_aura(str(project_uuid))
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).warning("Best-effort Aura purge failed on project delete (%s): %s", project_uuid, exc)
+    return {"deleted": True, "project_uuid": str(deleted)}
+
+
+class CreateInviteRequest(BaseModel):
+    email: str = Field(min_length=3)
+    role: Literal["edit", "view"] = "edit"
+
+
+@app.post("/projects/{project_uuid}/invites")
+async def create_project_invite(
+    project_uuid: uuid.UUID,
+    body: CreateInviteRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    clean_email = body.email.strip().lower()
+    if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+        raise HTTPException(400, "Enter a valid collaborator email address")
+
+    max_members = (
+        await session.execute(
+            text("SELECT max_members FROM projects WHERE project_uuid = :p AND deleted_at IS NULL"),
+            {"p": str(project_uuid)},
+        )
+    ).scalar_one_or_none()
+    if max_members is None:
+        raise HTTPException(404, "Project not found")
+
+    member_count = (
+        await session.execute(
+            text("SELECT count(*) FROM project_members WHERE project_uuid = :p"),
+            {"p": str(project_uuid)},
+        )
+    ).scalar_one()
+    pending_invites = (
+        await session.execute(
+            text(
+                """
+                SELECT invite_uuid, email FROM invites
+                WHERE project_uuid = :p AND accepted_at IS NULL
+                """
+            ),
+            {"p": str(project_uuid)},
+        )
+    ).mappings().all()
+    if any(str(inv["email"]).lower() == clean_email for inv in pending_invites):
+        raise HTTPException(409, "Collaborator has already been invited to this project")
+    if int(member_count) + len(pending_invites) >= int(max_members):
+        raise HTTPException(400, f"Project member limit reached ({max_members} members max)")
+
+    created = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO invites (project_uuid, email, role, invited_by, expires_at)
+                VALUES (:p, :email, :role, :u, now() + interval '7 days')
+                RETURNING invite_uuid, project_uuid, email, role, invited_by,
+                          expires_at, accepted_at, created_at
+                """
+            ),
+            {
+                "p": str(project_uuid),
+                "email": clean_email,
+                "role": body.role,
+                "u": str(user["user_uuid"]),
+            },
+        )
+    ).mappings().one()
+    await session.commit()
+    return {
+        "invite_uuid": str(created["invite_uuid"]),
+        "project_uuid": str(created["project_uuid"]),
+        "email": created["email"],
+        "role": created["role"],
+        "invited_by": str(created["invited_by"]),
+        "expires_at": created["expires_at"].isoformat() if created["expires_at"] else None,
+        "accepted_at": created["accepted_at"].isoformat() if created["accepted_at"] else None,
+        "created_at": created["created_at"].isoformat() if created["created_at"] else None,
+    }
+
+
+@app.delete("/projects/{project_uuid}/invites/{invite_uuid}")
+async def delete_project_invite(
+    project_uuid: uuid.UUID,
+    invite_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    deleted = (
+        await session.execute(
+            text(
+                """
+                DELETE FROM invites
+                WHERE project_uuid = :p AND invite_uuid = :iid
+                RETURNING invite_uuid
+                """
+            ),
+            {"p": str(project_uuid), "iid": str(invite_uuid)},
+        )
+    ).scalar_one_or_none()
+    if deleted is None:
+        raise HTTPException(404, "Invite not found")
+    await session.commit()
+    return {"deleted": True, "invite_uuid": str(deleted)}
+
+
+
+
+
+@app.post("/upload")
+async def upload(project_uuid, user: CurrentUser, session: DBSession, file: UploadFile = File(...)):
+    ext = await verify_file_type(file)
+    size, doc_hash = await verify_file_size(file)
+
+    doc_uuid = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO documents (project_uuid, filename, doc_hash, mime_type, size_bytes, uploaded_by)
+                VALUES (:p, :fn, :doc_hash, :mt, :size, :u)
+                ON CONFLICT (project_uuid, doc_hash) DO UPDATE
+                SET status = 'pending', error = NULL, deleted_at = NULL, filename = EXCLUDED.filename
+                WHERE documents.status IN ('failed', 'pending') OR documents.deleted_at IS NOT NULL
+                RETURNING doc_uuid
+                """
+            ),
+            {
+                "p": project_uuid,
+                "fn": file.filename,
+                "doc_hash": doc_hash,
+                "mt": file.content_type,
+                "size": size,
+                "u": user["user_uuid"],
+            },
+        )
+    ).scalar_one_or_none()
+    await session.commit()
+
+    if doc_uuid is None:
+        existing_uuid = (
+            await session.execute(
+                text(
+                    """
+                    SELECT doc_uuid FROM documents
+                    WHERE project_uuid = :p AND doc_hash = :doc_hash AND deleted_at IS NULL
+                    """
+                ),
+                {"p": project_uuid, "doc_hash": doc_hash},
+            )
+        ).scalar_one()
+        existing_job = (
+            await session.execute(
+                text("SELECT job_id FROM jobs WHERE idempotency_key = :key"),
+                {"key": f"ingest:{existing_uuid}"},
+            )
+        ).scalar_one_or_none()
+        return {"doc_uuid": existing_uuid, "job_uuid": existing_job, "duplicate": True}
+
+    try:
+        upload_event_uuid = await check_and_consume_quota(
+            session,
+            user_uuid=str(user["user_uuid"]),
+            project_uuid=str(project_uuid),
+            kind="doc_upload",
+            amount=1,
+        )
+        await consume_global_resource(
+            session,
+            kind="upload_bytes",
+            amount=size,
+            cap=settings.global_daily_upload_mb * 1024 * 1024,
+            cost_micros=0,
+        )
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+    path = f"{project_uuid}/{doc_uuid}{ext}"
+    try:
+        await upload_file(file, path)
+    except Exception as e:
+        await refund_usage_event(session, upload_event_uuid)
+        await session.execute(
+            text("UPDATE documents SET status = 'failed', error = :e WHERE doc_uuid = :d"),
+            {"e": str(e), "d": doc_uuid},
+        )
+        await session.commit()
+        raise HTTPException(502, "Storage upload failed")
+    await session.execute(
+        text("UPDATE documents SET status = 'uploaded', storage_path = :p WHERE doc_uuid = :d"),
+        {"p": path, "d": doc_uuid},
+    )
+    await session.commit()
+    job_uuid = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO jobs (project_uuid, user_uuid, doc_uuid, type, idempotency_key)
+                VALUES (:pid, :uid, :docid, 'ingest', :key)
+                ON CONFLICT (idempotency_key) DO UPDATE
+                SET status = 'queued', attempts = 0, run_after = now(), error = NULL, finished_at = NULL
+                WHERE jobs.status IN ('failed', 'dead')
+                RETURNING job_id
+                """
+            ),
+            {"pid": project_uuid, "uid": user["user_uuid"], "docid": doc_uuid, "key": f"ingest:{doc_uuid}"},
+        )
+    ).scalar_one_or_none()
+    await session.commit()
+    await trigger_worker()
+    return {"doc_uuid": doc_uuid, "job_uuid": job_uuid}
+
+
+# ---------------------------------------------------------------------------
+# Documents & Jobs (T053, T054, T100)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/projects/{project_uuid}/documents")
+async def list_project_documents(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT doc_uuid, project_uuid, filename, doc_hash, uploaded_by, mime_type,
+                       size_bytes, storage_path, status, doc_kind, description, page_count,
+                       error, created_at
+                FROM documents
+                WHERE project_uuid = :p AND deleted_at IS NULL
+                ORDER BY created_at DESC
+                """
+            ),
+            {"p": str(project_uuid)},
+        )
+    ).mappings().all()
+    return [
+        {
+            "doc_uuid": str(r["doc_uuid"]),
+            "project_uuid": str(r["project_uuid"]),
+            "filename": r["filename"],
+            "doc_hash": r["doc_hash"],
+            "uploaded_by": str(r["uploaded_by"]),
+            "mime_type": r["mime_type"],
+            "size_bytes": r["size_bytes"],
+            "storage_path": r["storage_path"],
+            "status": r["status"],
+            "doc_kind": r["doc_kind"] or "other",
+            "description": r["description"] or "",
+            "page_count": r["page_count"],
+            "error": r["error"],
+            "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+        }
+        for r in rows
+    ]
+
+
+@app.delete("/projects/{project_uuid}/documents/{doc_uuid}")
+async def soft_delete_document(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    cascade = await delete_document_cascade(
+        session,
+        project_uuid=str(project_uuid),
+        doc_uuid=str(doc_uuid),
+        actor_user=str(user["user_uuid"]),
+    )
+    if not cascade.get("deleted"):
+        raise HTTPException(404, "Document not found")
+    await session.commit()
+    invalidate_allowed_nodes_cache(str(project_uuid))
+    if cascade.get("deleted_nodes") or cascade.get("deleted_edges"):
+        try:
+            await sync_project_to_aura(str(project_uuid))
+        except Exception:  # noqa: BLE001
+            pass
+    return cascade
+
+
+@app.get("/projects/{project_uuid}/documents/{doc_uuid}/chunks")
+async def list_document_chunks(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT chunk_id, doc_uuid, ordinal, kind, heading_path,
+                       page_start, page_end, text, payload
+                FROM chunks
+                WHERE project_uuid = :p AND doc_uuid = :d
+                ORDER BY page_start ASC NULLS LAST, ordinal ASC
+                """
+            ),
+            {"p": str(project_uuid), "d": str(doc_uuid)},
+        )
+    ).mappings().all()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        row_dict = dict(r)
+        page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(row_dict)
+        out.append(
+            {
+                "chunk_id": str(r["chunk_id"]),
+                "doc_uuid": str(r["doc_uuid"]),
+                "ordinal": int(r["ordinal"] or 0),
+                "kind": r["kind"] or "text",
+                "heading_path": r["heading_path"] or "Root Section",
+                "page_start": p_start,
+                "page_end": p_end,
+                "para_start": para_start,
+                "para_end": para_end,
+                "page_label": page_label,
+                "text": r["text"] or "",
+                "payload": r["payload"] or {},
+            }
+        )
+    return out
+
+
+@app.post("/projects/{project_uuid}/documents/{doc_uuid}/conflicts")
+async def document_conflicts(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    quota_ev: str | None = None
+    try:
+        quota_ev = await check_and_consume_quota(
+            session,
+            user_uuid=str(user["user_uuid"]),
+            project_uuid=str(project_uuid),
+            kind="llm_call",
+            amount=1,
+        )
+        res = await check_document_conflicts(
+            session,
+            project_uuid=str(project_uuid),
+            doc_uuid=str(doc_uuid),
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if quota_ev is not None:
+            await refund_usage_event(session, quota_ev)
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/jobs/{job_uuid}")
+async def get_job_status(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT j.job_id, j.project_uuid, j.user_uuid, j.doc_uuid, j.type, j.status,
+                       j.stage, j.cancel_requested, j.attempts, j.max_attempts, j.error, j.created_at,
+                       j.started_at, j.finished_at
+                FROM jobs j
+                JOIN project_members pm ON pm.project_uuid = j.project_uuid AND pm.user_uuid = :u
+                WHERE j.job_id = :jid
+                """
+            ),
+            {"jid": str(job_uuid), "u": str(user["user_uuid"])},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Job not found")
+    return {
+        "job_id": str(row["job_id"]),
+        "project_uuid": str(row["project_uuid"]),
+        "doc_uuid": str(row["doc_uuid"]) if row["doc_uuid"] else None,
+        "type": row["type"],
+        "status": row["status"],
+        "stage": row["stage"],
+        "cancel_requested": bool(row.get("cancel_requested", False)),
+        "attempts": row["attempts"],
+        "max_attempts": row["max_attempts"],
+        "error": row["error"],
+        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+        "started_at": row["started_at"].isoformat() if row["started_at"] else None,
+        "finished_at": row["finished_at"].isoformat() if row["finished_at"] else None,
+    }
+
+
+@app.get("/projects/{project_uuid}/jobs")
+async def get_project_jobs(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    active_only: bool = Query(default=True),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await list_project_jobs(session, project_uuid=str(project_uuid), active_only=active_only)
+
+
+@app.post("/jobs/{job_uuid}/cancel")
+async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT j.job_id, j.project_uuid, j.type, j.payload
+                FROM jobs j
+                JOIN project_members pm ON pm.project_uuid = j.project_uuid AND pm.user_uuid = :u
+                WHERE j.job_id = :jid
+                """
+            ),
+            {"jid": str(job_uuid), "u": str(user["user_uuid"])},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Job not found")
+    updated = await request_job_cancel(
+        session,
+        job_id=str(job_uuid),
+        project_uuid=str(row["project_uuid"]),
+    )
+    raw_payload = row.get("payload")
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    if row["type"] == "research" and payload.get("run_uuid"):
+        run_id = str(payload["run_uuid"])
+        try:
+            await stop_research_run(session, run_uuid=run_id, user_uuid=str(user["user_uuid"]))
+        except (LookupError, PermissionError):
+            pass
+    elif row["type"] == "artifact":
+        artifact_task_registry.cancel(str(job_uuid))
+    await session.commit()
+    return updated
+
+
+# ---------------------------------------------------------------------------
+# Usage & SerpApi Search Limits (T051, T096)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/usage")
+@app.get("/me/usage")
+async def read_usage(user: CurrentUser, session: DBSession):
+    return await get_user_usage_summary(session, str(user["user_uuid"]))
+
+
+class SearchLimitsRequest(BaseModel):
+    serp_per_hour: int = Field(ge=0, le=50)
+    serp_per_day: int = Field(ge=0)
+    serp_per_month: int = Field(ge=0, le=250)
+
+
+@app.put("/usage/search-limits")
+async def update_search_limits(body: SearchLimitsRequest, user: CurrentUser, session: DBSession):
+    try:
+        saved = await upsert_search_limits(
+            session,
+            str(user["user_uuid"]),
+            serp_per_hour=body.serp_per_hour,
+            serp_per_day=body.serp_per_day,
+            serp_per_month=body.serp_per_month,
+        )
+        await session.commit()
+        return saved
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Conversations, Source Exclusion & Streaming Messages (T056, T057, T059)
+# ---------------------------------------------------------------------------
+
+
+class CreateConversationRequest(BaseModel):
+    title: str | None = None
+    visibility: Literal["shared", "private"] = "shared"
+    carry_over_from_convo_uuid: uuid.UUID | None = None
+
+
+@app.post("/projects/{project_uuid}/conversations")
+async def create_project_conversation(
+    project_uuid: uuid.UUID,
+    body: CreateConversationRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    initial_summary: str | None = None
+    compacted_cnt = 0
+    if body.carry_over_from_convo_uuid is not None:
+        try:
+            src_convo = await get_accessible_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+            )
+            compact_mode: Literal["managed", "byok"] = "byok" if x_llm_api_key else "managed"
+            comp_res = await compact_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+                mode=compact_mode,
+                byok_api_key=x_llm_api_key,
+                force=True,
+                keep_recent=0,
+            )
+            initial_summary = comp_res.get("summary") or src_convo.get("summary")
+            compacted_cnt = int(
+                comp_res.get("compacted_message_count")
+                or src_convo.get("compacted_message_count")
+                or 0
+            )
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            _raise_domain_http_error(exc)
+
+    convo = await create_conversation(
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        title=body.title,
+        visibility=body.visibility,
+        initial_summary=initial_summary,
+        compacted_message_count=compacted_cnt,
+    )
+    await session.commit()
+    return convo
+
+
+@app.get("/projects/{project_uuid}/conversations")
+async def list_project_conversations(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await list_conversations(session, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"]))
+
+
+@app.get("/projects/{project_uuid}/conversations/{convo_uuid}")
+async def read_conversation(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await get_conversation_detail(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+
+class UpdateConversationRequest(BaseModel):
+    title: str | None = None
+    visibility: Literal["shared", "private"] | None = None
+
+
+@app.patch("/projects/{project_uuid}/conversations/{convo_uuid}")
+async def patch_conversation(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    body: UpdateConversationRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        updated = await update_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+            title=body.title,
+            visibility=body.visibility,
+        )
+        await session.commit()
+        return updated
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/conversations/{convo_uuid}")
+async def remove_conversation(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        deleted = await delete_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        await session.commit()
+        return deleted
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+class ExcludedSourcesRequest(BaseModel):
+    excluded_doc_uuids: list[uuid.UUID] = Field(default_factory=list)
+
+
+@app.put("/projects/{project_uuid}/conversations/{convo_uuid}/excluded-sources")
+async def update_conversation_excluded_sources(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    body: ExcludedSourcesRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        excluded = await set_conversation_excluded_sources(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            excluded_doc_uuids=[str(d) for d in body.excluded_doc_uuids],
+        )
+        await session.commit()
+        invalidate_allowed_nodes_cache(str(project_uuid))
+        return {"convo_uuid": str(convo_uuid), "excluded_doc_uuids": excluded}
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+_MAX_TEMP_EXTRACT_CHARS = 16000
+
+
+def _extract_binary_file_text_sync(data: bytes, ext: str) -> str:
+    """Stateless in-memory text extraction for temporary chat attachments (no S3/DB/indexing)."""
+    if ext in (".txt", ".md", ".csv"):
+        return data.decode("utf-8", errors="replace")
+    if ext == ".pdf":
+        import pypdfium2
+
+        pdf = pypdfium2.PdfDocument(data)
+        try:
+            pages: list[str] = []
+            for idx in range(len(pdf)):
+                page = pdf[idx]
+                textpage = page.get_textpage()
+                txt = (textpage.get_text_bounded() or "").strip()
+                textpage.close()
+                page.close()
+                if txt:
+                    pages.append(f"[Page {idx + 1}]\n{txt}")
+                if sum(len(p) for p in pages) >= _MAX_TEMP_EXTRACT_CHARS + 2000:
+                    break
+            return "\n\n".join(pages)
+        finally:
+            pdf.close()
+    if ext == ".docx":
+        import docx
+
+        doc = docx.Document(io.BytesIO(data))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                if any(cells):
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts)
+    if ext == ".xlsx":
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            lines: list[str] = []
+            for sheet_name in wb.sheetnames:
+                ws = wb[sheet_name]
+                lines.append(f"## Sheet: {sheet_name}")
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                    if vals:
+                        lines.append(" | ".join(vals))
+                    if sum(len(line) for line in lines) >= _MAX_TEMP_EXTRACT_CHARS + 2000:
+                        break
+            return "\n".join(lines)
+        finally:
+            wb.close()
+    return ""
+
+
+@app.post("/projects/{project_uuid}/extract-temporary")
+async def extract_temporary_attachment(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    file: UploadFile = File(...),  # noqa: B008
+):
+    """Extract text from a temporary chat attachment in memory without storing or indexing it."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    ext = await verify_file_type(file)
+    size, _doc_hash = await verify_file_size(file)
+    data = await file.read()
+    filename = file.filename or f"attachment{ext}"
+
+    if ext in (".png", ".jpg", ".jpeg"):
+        import base64
+
+        from langchain_core.messages import HumanMessage
+
+        from src.kc.core.models import message_text
+        from src.kc.modules.ingestion.images import _build_vision_model, describe_image
+
+        mime = file.content_type or "image/png"
+        label = await describe_image(data, mime, filename)
+        parts = [label.description.strip()] if label.description else []
+        if label.mermaid:
+            parts.append(f"```mermaid\n{label.mermaid}\n```")
+        raw_text = "\n\n".join(p for p in parts if p)
+        if not raw_text:
+            # Plain-text vision fallback when structured output fails on free vision models.
+            try:
+                b64 = base64.b64encode(data).decode()
+                vis = _build_vision_model()
+                reply = await vis.ainvoke(
+                    [
+                        HumanMessage(
+                            content=[
+                                {
+                                    "type": "text",
+                                    "text": f"Transcribe all visible text, headings, labels, numbers, and diagram structure from this image ({filename}) accurately and completely.",
+                                },
+                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                            ]
+                        )
+                    ]
+                )
+                raw_text = message_text(reply).strip()
+            except Exception as vis_exc:  # noqa: BLE001
+                logging.warning("Plain-text temporary image fallback failed for %s: %s", filename, scrub_secrets(str(vis_exc)))
+        raw_text = raw_text or f"Image file: {filename}"
+    else:
+        raw_text = await asyncio.to_thread(_extract_binary_file_text_sync, data, ext)
+
+    clean_text = raw_text.strip()
+    truncated = len(clean_text) > _MAX_TEMP_EXTRACT_CHARS
+    return {
+        "name": filename,
+        "size_bytes": size,
+        "content": clean_text[:_MAX_TEMP_EXTRACT_CHARS],
+        "truncated": truncated,
+    }
+
+
+class EphemeralAttachment(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    content: str = Field(default="", max_length=_MAX_TEMP_EXTRACT_CHARS)
+    image_data_url: str | None = Field(default=None, max_length=7_500_000)
+
+
+class MessageTurnRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=settings.chat_max_query_chars)
     excluded_doc_uuids: list[uuid.UUID] | None = None
     k_chunks: int = Field(default=8, ge=1, le=30)
     k_nodes: int = Field(default=5, ge=1, le=20)
     search_mode: Literal["hybrid", "vector", "keyword"] = "hybrid"
     use_graph: bool = True
     use_tools: bool = True
-    generate_answer: bool = True
+    mode: Literal["managed", "byok"] = "managed"
+    model: str | None = None
+    effort: Literal["low", "medium", "high"] = "medium"
+    research_mode: Literal["normal", "quick", "web", "deep", "deep_research"] = "quick"
+    history: list[dict[str, Any]] | None = None
+    base_url: str | None = None
+    search_limits: dict[str, int] | None = None
+    ephemeral_attachments: list[EphemeralAttachment] | None = Field(default=None, max_length=5)
+    attached_doc_names: list[str] | None = Field(default=None, max_length=10)
 
 
-@app.post("/projects/{project_uuid}/query")
-async def query_project(
+@app.post("/projects/{project_uuid}/conversations/{convo_uuid}/messages")
+async def post_conversation_message(
     project_uuid: uuid.UUID,
-    body: QueryRequest,
+    convo_uuid: uuid.UUID,
+    body: MessageTurnRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    if not query_rate_limiter.allow(str(user["user_uuid"])):
+        raise HTTPException(429, "Rate limit exceeded for conversation messages")
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        res = await run_agentic_turn(
+            session=session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            query=body.query,
+            convo_uuid=str(convo_uuid),
+            excluded_docs=[str(d) for d in (body.excluded_doc_uuids or [])] or None,
+            k_chunks=body.k_chunks,
+            k_nodes=body.k_nodes,
+            search_mode=body.search_mode,
+            use_graph=body.use_graph,
+            use_tools=body.use_tools,
+            generate_answer=True,
+            mode=body.mode,
+            model=body.model,
+            effort=body.effort,
+            research_mode=body.research_mode,
+            byok_api_key=x_llm_api_key,
+            serp_api_key=x_serp_api_key,
+            base_url=body.base_url,
+            history=body.history,
+            search_limits_override=body.search_limits,
+            ephemeral_attachments=[a.model_dump() for a in body.ephemeral_attachments]
+            if body.ephemeral_attachments
+            else None,
+            attached_doc_names=body.attached_doc_names,
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+def _format_sse_frame(kind: str, payload: Any) -> str:
+    if kind == "keepalive":
+        return ": keepalive\n\n"
+    return f"event: {kind}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+
+@app.post("/projects/{project_uuid}/conversations/{convo_uuid}/messages/stream")
+async def stream_conversation_message(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    body: MessageTurnRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    if not query_rate_limiter.allow(str(user["user_uuid"])):
+        raise HTTPException(429, "Rate limit exceeded for conversation messages")
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+    use_detached_db = get_session not in app.dependency_overrides and hasattr(session, "execute")
+    pre_human_uuid: str | None = None
+    pre_ai_uuid: str | None = None
+    if use_detached_db:
+        try:
+            await assert_conversation_within_window_limit(session, str(convo_uuid))
+            source_scope, _, _ = await compute_source_scope(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(convo_uuid),
+                request_excluded_docs=[str(d) for d in (body.excluded_doc_uuids or [])] or None,
+            )
+            pre_human_uuid, pre_ai_uuid = await _insert_turn_messages(
+                session,
+                convo_uuid=str(convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+                user_query=body.query.strip(),
+                mode=body.mode,
+                model=(body.model or "").strip() or settings.chat_model,
+                source_scope=source_scope,
+                ai_status="streaming",
+            )
+            await session.commit()
+            # Release the request-scoped DB connection immediately so StreamingResponse never
+            # pins a QueuePool connection across a long-running SSE stream.
+            if hasattr(session, "close"):
+                await session.close()
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            _raise_domain_http_error(exc)
+
+    turn_id = pre_ai_uuid or str(uuid.uuid4())
+    handle = chat_turn_manager.register(
+        turn_id=turn_id,
+        project_uuid=str(project_uuid),
+        convo_uuid=str(convo_uuid),
+        user_uuid=str(user["user_uuid"]),
+        human_message_uuid=pre_human_uuid,
+    )
+
+    async def _on_trace(step: dict[str, Any]) -> None:
+        chat_turn_manager.publish_trace(turn_id, step)
+
+    async def _run_turn() -> None:
+        async def _execute_with_session(active_session: AsyncSession) -> None:
+            try:
+                turn_kwargs: dict[str, Any] = {
+                    "session": active_session,
+                    "project_uuid": str(project_uuid),
+                    "user_uuid": str(user["user_uuid"]),
+                    "query": body.query,
+                    "convo_uuid": str(convo_uuid),
+                    "excluded_docs": [str(d) for d in (body.excluded_doc_uuids or [])] or None,
+                    "k_chunks": body.k_chunks,
+                    "k_nodes": body.k_nodes,
+                    "search_mode": body.search_mode,
+                    "use_graph": body.use_graph,
+                    "use_tools": body.use_tools,
+                    "generate_answer": True,
+                    "mode": body.mode,
+                    "model": body.model,
+                    "effort": body.effort,
+                    "research_mode": body.research_mode,
+                    "byok_api_key": x_llm_api_key,
+                    "serp_api_key": x_serp_api_key,
+                    "base_url": body.base_url,
+                    "history": body.history,
+                    "search_limits_override": body.search_limits,
+                    "ephemeral_attachments": [a.model_dump() for a in body.ephemeral_attachments]
+                    if body.ephemeral_attachments
+                    else None,
+                    "attached_doc_names": body.attached_doc_names,
+                    "on_trace": _on_trace,
+                }
+                if pre_human_uuid and pre_ai_uuid:
+                    turn_kwargs["existing_human_message_uuid"] = pre_human_uuid
+                    turn_kwargs["existing_ai_message_uuid"] = pre_ai_uuid
+                res = await run_agentic_turn(**turn_kwargs)
+                await active_session.commit()
+                chat_turn_manager.finish_done(turn_id, res)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.shield(active_session.commit())
+                except Exception:  # noqa: BLE001
+                    try:
+                        await asyncio.shield(active_session.rollback())
+                    except Exception as rb_exc:  # noqa: BLE001
+                        logging.getLogger(__name__).debug("Chat turn rollback failed: %s", rb_exc)
+                if use_detached_db and pre_ai_uuid:
+                    try:
+                        async with SessionLocal() as cancel_sess:
+                            await _finalize_ai_message(
+                                cancel_sess,
+                                message_uuid=pre_ai_uuid,
+                                status="cancelled",
+                                content="Response stopped by user.",
+                                error="Cancelled by user",
+                            )
+                            await cancel_sess.commit()
+                    except Exception as c_exc:  # noqa: BLE001
+                        logging.getLogger(__name__).warning("Could not persist cancelled chat turn: %s", scrub_secrets(str(c_exc)))
+                chat_turn_manager.finish_cancelled(turn_id)
+                return
+            except Exception as exc:
+                await active_session.rollback()
+                if use_detached_db and pre_ai_uuid:
+                    try:
+                        async with SessionLocal() as fail_sess:
+                            await _finalize_ai_message(
+                                fail_sess,
+                                message_uuid=pre_ai_uuid,
+                                status="failed",
+                                error=str(exc),
+                            )
+                            await fail_sess.commit()
+                    except Exception as f_exc:  # noqa: BLE001
+                        logging.getLogger(__name__).warning("Could not persist failed chat turn: %s", scrub_secrets(str(f_exc)))
+                http_exc = _http_error_for_domain_exc(exc)
+                if http_exc is not None:
+                    chat_turn_manager.finish_error(
+                        turn_id,
+                        {
+                            "status": http_exc.status_code,
+                            "detail": http_exc.detail,
+                            "headers": dict(http_exc.headers or {}),
+                        },
+                    )
+                else:
+                    logging.getLogger(__name__).exception("Unhandled error in chat stream")
+                    chat_turn_manager.finish_error(
+                        turn_id,
+                        {
+                            "status": 500,
+                            "detail": {
+                                "code": "INTERNAL_ERROR",
+                                "message": "Unexpected error generating response.",
+                            },
+                            "headers": {},
+                        },
+                    )
+
+        if use_detached_db:
+            async with SessionLocal() as bg_session:
+                await _execute_with_session(bg_session)
+        else:
+            await _execute_with_session(session)
+
+    handle.task = asyncio.create_task(_run_turn())
+
+    async def _event_stream():
+        # Disconnecting the SSE client only unsubscribes — NEVER cancels `handle.task`.
+        async for kind, payload in chat_turn_manager.stream_events(handle):
+            yield _format_sse_frame(kind, payload)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/projects/{project_uuid}/conversations/{convo_uuid}/messages/{message_uuid}/stream")
+async def resume_conversation_message_stream(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    message_uuid: uuid.UUID,
     user: CurrentUser,
     session: DBSession,
 ):
-    role = (
+    """Re-attach to an in-flight chat turn after a page refresh (or return final DB state if already completed)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+    # Release the request-scoped DB connection before returning StreamingResponse so
+    # reconnecting SSE clients hold zero QueuePool connections while waiting for events.
+    if hasattr(session, "close"):
+        await session.close()
+
+    msg_id = str(message_uuid)
+    handle = chat_turn_manager.get(msg_id)
+    if handle is not None and handle.project_uuid == str(project_uuid) and handle.convo_uuid == str(convo_uuid):
+        async def _live_stream():
+            async for kind, payload in chat_turn_manager.stream_events(handle):
+                yield _format_sse_frame(kind, payload)
+
+        return StreamingResponse(
+            _live_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # Not in local process memory (already finished or running on another replica): read DB state
+    async def _db_fallback_stream():
+        for _ in range(30):
+            async with SessionLocal() as poll_sess:
+                detail = await get_conversation_detail(
+                    poll_sess,
+                    project_uuid=str(project_uuid),
+                    convo_uuid=str(convo_uuid),
+                    user_uuid=str(user["user_uuid"]),
+                )
+            matched = next((m for m in detail.get("messages", []) if str(m["message_uuid"]) == msg_id), None)
+            if matched is None:
+                yield _format_sse_frame(
+                    "error",
+                    {"status": 404, "detail": "Message not found", "headers": {}},
+                )
+                return
+            st = matched.get("status")
+            if st == "answered":
+                yield _format_sse_frame(
+                    "done",
+                    {
+                        "answer": matched.get("content") or "",
+                        "message_uuid": msg_id,
+                        "convo_uuid": str(convo_uuid),
+                        "conversation_title": detail.get("title"),
+                        "citation_details": matched.get("citations") or [],
+                        "trace_steps": [],
+                        "metrics": {
+                            "input_tokens": matched.get("input_tokens") or 0,
+                            "output_tokens": matched.get("output_tokens") or 0,
+                        },
+                    },
+                )
+                return
+            if st == "cancelled":
+                yield _format_sse_frame(
+                    "cancelled",
+                    {
+                        "message_uuid": msg_id,
+                        "convo_uuid": str(convo_uuid),
+                        "message": matched.get("content") or "Response stopped by user.",
+                        "trace_steps": [],
+                    },
+                )
+                return
+            if st == "failed":
+                yield _format_sse_frame(
+                    "error",
+                    {
+                        "status": 500,
+                        "detail": matched.get("error") or "Response generation failed.",
+                        "headers": {},
+                    },
+                )
+                return
+            yield ": keepalive\n\n"
+            await asyncio.sleep(2.0)
+
+    return StreamingResponse(
+        _db_fallback_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/projects/{project_uuid}/conversations/{convo_uuid}/messages/{message_uuid}/cancel")
+async def cancel_conversation_message(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    message_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    """Explicitly stop an in-flight chat response (triggered by the Stop Response button)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+    msg_id = str(message_uuid)
+    handle = chat_turn_manager.cancel(
+        msg_id,
+        project_uuid=str(project_uuid),
+        convo_uuid=str(convo_uuid),
+        user_uuid=str(user["user_uuid"]),
+    )
+    if hasattr(session, "execute"):
+        try:
+            await session.execute(
+                text(
+                    """
+                    UPDATE messages
+                    SET status = 'cancelled',
+                        content = CASE WHEN COALESCE(content, '') = '' THEN 'Response stopped by user.' ELSE content END,
+                        error = 'Cancelled by user',
+                        updated_at = now()
+                    WHERE message_uuid = :m AND convo_uuid = :c AND status IN ('pending', 'streaming')
+                    """
+                ),
+                {"m": msg_id, "c": str(convo_uuid)},
+            )
+            await session.commit()
+        except Exception:  # noqa: BLE001
+            await session.rollback()
+    return {
+        "cancelled": True,
+        "message_uuid": msg_id,
+        "was_running": handle is not None,
+    }
+
+
+class CompactConversationRequest(BaseModel):
+    mode: Literal["managed", "byok"] = "managed"
+    model: str | None = None
+    base_url: str | None = None
+    force: bool = True
+
+
+@app.post("/projects/{project_uuid}/conversations/{convo_uuid}/compact")
+async def compact_project_conversation(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    body: CompactConversationRequest | None = None,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    req = body or CompactConversationRequest()
+    try:
+        await get_accessible_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        res = await compact_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+            model=req.model,
+            mode=req.mode,
+            byok_api_key=x_llm_api_key,
+            base_url=req.base_url,
+            force=req.force,
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/conversations/{convo_uuid}/messages/{message_uuid}/export")
+async def export_conversation_message(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    message_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    fmt: Annotated[ExportFormat, Query(alias="format")] = "pdf",
+):
+    """Download one answered agent message as PDF or DOCX (rendered on demand, not stored)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        detail = await get_conversation_detail(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        export = build_message_export(detail, str(message_uuid))
+        if hasattr(session, "execute"):
+            await consume_global_resource(
+                session,
+                kind="doc_export",
+                amount=1,
+                cap=settings.global_daily_exports,
+                cost_micros=usd_to_micros(settings.cost_per_export_usd),
+            )
+            await session.commit()
+    except MessageNotExportableError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+    renderer = render_pdf if fmt == "pdf" else render_docx
+    content = await asyncio.to_thread(renderer, export)
+    return Response(
+        content=content,
+        media_type=MEDIA_TYPES[fmt],
+        headers={"Content-Disposition": f'attachment; filename="{export_filename(export.title, fmt)}"'},
+    )
+
+
+def _has_background_worker() -> bool:
+    return bool(settings.run_local_workers or settings.queue_dispatcher == "cloudrun")
+
+
+# ---------------------------------------------------------------------------
+# Deep Research v2 Routes (Plan 2 Task 10)
+# ---------------------------------------------------------------------------
+
+_RESEARCH_SSE_POLL_SECONDS = 1.0
+_TERMINAL_RESEARCH_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+class CreateResearchRunV2Request(BaseModel):
+    question: str = Field(min_length=1, max_length=settings.chat_max_query_chars)
+    convo_uuid: uuid.UUID | None = None
+    model_set: Literal["nvidia", "gemini"]
+    mode: Literal["managed", "byok"] = "managed"
+    web_enabled: bool = False
+    excluded_doc_uuids: list[uuid.UUID] | None = None
+    model: str | None = None
+    base_url: str | None = None
+
+
+class ResumeResearchKeysRequest(BaseModel):
+    model: str | None = None
+    base_url: str | None = None
+
+
+async def _poll_research_events_and_status(
+    run_uuid: str,
+    *,
+    after_id: int,
+) -> tuple[list[dict[str, Any]], str]:
+    async with SessionLocal() as poll_session:
+        ev_rows = await read_research_events(poll_session, run_uuid=run_uuid, after_id=after_id)
+        status = (
+            await poll_session.execute(
+                text("SELECT status FROM research_runs WHERE run_uuid = CAST(:r AS uuid)"),
+                {"r": run_uuid},
+            )
+        ).scalar_one_or_none()
+        return ev_rows, str(status or "cancelled")
+
+
+def _raise_research_route_error(exc: Exception) -> NoReturn:
+    if isinstance(exc, ResearchQuotaError):
+        raise exc
+    if isinstance(exc, (LookupError, PermissionError)):
+        raise HTTPException(status_code=404, detail="Research run not found") from exc
+    _raise_domain_http_error(exc)
+
+
+def _uses_ephemeral_keys(
+    mode: str,
+    *,
+    byok_api_key: str | None,
+    serp_api_key: str | None,
+) -> bool:
+    return mode == "byok" or bool((byok_api_key or "").strip() or (serp_api_key or "").strip())
+
+
+@app.get("/projects/{project_uuid}/research/runs")
+async def get_project_research_runs(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    convo_uuid: uuid.UUID | None = Query(default=None),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await list_research_runs(
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        convo_uuid=str(convo_uuid) if convo_uuid else None,
+    )
+
+
+@app.post("/projects/{project_uuid}/research/runs", status_code=201)
+async def create_project_research_run(
+    project_uuid: uuid.UUID,
+    body: CreateResearchRunV2Request,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    ephemeral = _uses_ephemeral_keys(
+        body.mode, byok_api_key=x_llm_api_key, serp_api_key=x_serp_api_key
+    )
+    try:
+        run = await create_run(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+            question=body.question,
+            model_set=body.model_set,
+            mode=body.mode,
+            web_enabled=body.web_enabled,
+            excluded_docs=[str(d) for d in (body.excluded_doc_uuids or [])] or None,
+            byok_model=body.model,
+            byok_api_key=x_llm_api_key,
+            base_url=body.base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=not ephemeral,
+        )
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    if ephemeral:
+        detached_research_runner.launch(
+            str(run["run_uuid"]),
+            resume=None,
+            keys={
+                "byok_model": body.model,
+                "byok_api_key": x_llm_api_key,
+                "base_url": body.base_url,
+                "serp_api_key": x_serp_api_key,
+            },
+        )
+    return run
+
+
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}")
+async def read_project_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        return run
+    except Exception as exc:  # noqa: BLE001
+        _raise_research_route_error(exc)
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/respond", status_code=202)
+async def respond_to_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    payload: dict[str, Any],
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    byok_model = payload.get("model") if isinstance(payload.get("model"), str) else None
+    base_url = payload.get("base_url") if isinstance(payload.get("base_url"), str) else None
+    has_header_keys = bool((x_llm_api_key or "").strip() or (x_serp_api_key or "").strip())
+    try:
+        run = await respond_research_run(
+            session,
+            run_uuid=str(run_uuid),
+            user_uuid=str(user["user_uuid"]),
+            payload=payload,
+            byok_model=byok_model,
+            byok_api_key=x_llm_api_key,
+            base_url=base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=not has_header_keys,
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    if has_header_keys and run.get("status") != "paused":
+        detached_research_runner.launch(
+            str(run_uuid),
+            resume=payload,
+            keys={
+                "byok_model": byok_model,
+                "byok_api_key": x_llm_api_key,
+                "base_url": base_url,
+                "serp_api_key": x_serp_api_key,
+            },
+        )
+    return run
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/keys", status_code=202)
+async def resume_research_run_keys(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    body: ResumeResearchKeysRequest | None = None,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    byok_model = body.model if body is not None else None
+    base_url = body.base_url if body is not None else None
+    try:
+        run = await respond_research_run(
+            session,
+            run_uuid=str(run_uuid),
+            user_uuid=str(user["user_uuid"]),
+            payload={},
+            byok_model=byok_model,
+            byok_api_key=x_llm_api_key,
+            base_url=base_url,
+            serp_api_key=x_serp_api_key,
+            dispatch=False,
+            expected_interrupt="keys_required",
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+    detached_research_runner.launch(
+        str(run_uuid),
+        resume=None,
+        keys={
+            "byok_model": byok_model,
+            "byok_api_key": x_llm_api_key,
+            "base_url": base_url,
+            "serp_api_key": x_serp_api_key,
+        },
+    )
+    return run
+
+
+@app.post("/projects/{project_uuid}/research/runs/{run_uuid}/stop", status_code=202)
+async def stop_project_research_run(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await stop_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        await session.commit()
+        return run
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_research_route_error(exc)
+
+
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}/export")
+async def export_research_run_report(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    fmt: Annotated[ArtifactExportFormat, Query(alias="format")] = "md",
+    variant: Annotated[ExportVariant, Query()] = "clean",
+    include_references: Annotated[bool, Query()] = False,
+    author: Annotated[str | None, Query(max_length=120)] = None,
+    organization: Annotated[str | None, Query(max_length=120)] = None,
+    version: Annotated[str | None, Query(max_length=40)] = None,
+):
+    """Download a completed deep-research report as Plain Text (.txt), Markdown (.md), PDF (.pdf), or Word (.docx)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    is_branded = variant == "audit"
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+        export_doc = build_research_report_export(
+            run,
+            variant=variant,
+            include_references=include_references,
+            author=author,
+            organization=organization,
+            version=version,
+        )
+        if hasattr(session, "execute"):
+            await consume_global_resource(
+                session,
+                kind="doc_export",
+                amount=1,
+                cap=settings.global_daily_exports,
+                cost_micros=usd_to_micros(settings.cost_per_export_usd),
+            )
+            await session.commit()
+    except MessageNotExportableError as exc:
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_research_route_error(exc)
+
+    if fmt == "md":
+        md_title, markdown = build_research_report_markdown(
+            run,
+            variant=variant,
+            include_references=include_references,
+            author=author,
+            organization=organization,
+            version=version,
+        )
+        return Response(
+            content=markdown.encode("utf-8"),
+            media_type=MEDIA_TYPES["md"],
+            headers={
+                "Content-Disposition": f'attachment; filename="{export_filename(md_title, "md", branded=is_branded)}"'
+            },
+        )
+    renderer = render_txt if fmt == "txt" else (render_pdf if fmt == "pdf" else render_docx)
+    content = await asyncio.to_thread(renderer, export_doc)
+    return Response(
+        content=content,
+        media_type=MEDIA_TYPES[fmt],
+        headers={
+            "Content-Disposition": f'attachment; filename="{export_filename(export_doc.title, fmt, branded=is_branded)}"'
+        },
+    )
+
+
+@app.get("/projects/{project_uuid}/research/runs/{run_uuid}/events")
+async def stream_research_run_events(
+    project_uuid: uuid.UUID,
+    run_uuid: uuid.UUID,
+    request: Request,
+    user: CurrentUser,
+    session: DBSession,
+    after: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        run = await get_research_run(
+            session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
+        )
+        if str(run.get("project_uuid") or "") != str(project_uuid):
+            raise LookupError("Research run not found in project")
+    except Exception as exc:  # noqa: BLE001
+        _raise_research_route_error(exc)
+    finally:
+        if hasattr(session, "close"):
+            await session.close()
+
+    cursor = int(after)
+    if last_event_id is not None:
+        try:
+            cursor = max(cursor, int(last_event_id.strip()))
+        except ValueError:
+            pass
+
+    async def _event_stream():
+        nonlocal cursor
+        while True:
+            if await request.is_disconnected():
+                break
+            ev_rows, run_status = await _poll_research_events_and_status(
+                str(run_uuid), after_id=cursor
+            )
+            for ev in ev_rows:
+                eid = int(ev["event_id"])
+                cursor = max(cursor, eid)
+                created = ev.get("created_at")
+                created_iso = created.isoformat() if isinstance(created, datetime) else (str(created) if created is not None else None)
+                kind = str(ev["kind"])
+                data = json.dumps(
+                    {
+                        "event_id": eid,
+                        "created_at": created_iso,
+                        "kind": kind,
+                        "payload": ev.get("payload") or {},
+                    },
+                    default=str,
+                )
+                yield f"id: {eid}\nevent: {kind}\ndata: {data}\n\n"
+            if run_status in _TERMINAL_RESEARCH_STATUSES:
+                break
+            await asyncio.sleep(_RESEARCH_SSE_POLL_SECONDS)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Graph Read, Sync & Chat-to-Decision Proposals (T089, T091)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/projects/{project_uuid}/knowledge-base/stats")
+async def read_knowledge_base_stats(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    """Return real Knowledge Graph and corpus stats for `project_uuid`."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await graph_analytics.get_project_knowledge_base_stats(
+        session,
+        project_uuid=str(project_uuid),
+    )
+
+
+@app.get("/projects/{project_uuid}/graph")
+async def read_project_graph(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    nodes = (
         await session.execute(
             text(
                 """
-                SELECT role FROM project_members
-                WHERE project_uuid = :p AND user_uuid = :u
+                SELECT node_uuid, type, role, layer, name, summary, text, aliases, status
+                FROM nodes
+                WHERE project_uuid = :p
+                ORDER BY created_at DESC
+                LIMIT 200
                 """
             ),
-            {"p": str(project_uuid), "u": str(user["user_uuid"])},
+            {"p": str(project_uuid)},
         )
-    ).scalar_one_or_none()
-    if role is None:
-        raise HTTPException(403, "Not a member of this project")
-
-    excluded_set: set[str] = {str(d) for d in (body.excluded_doc_uuids or [])}
-    convo_str: str | None = str(body.convo_uuid) if body.convo_uuid else None
-
-    if convo_str is not None:
-        convo = (
-            await session.execute(
-                text(
-                    """
-                    SELECT visibility, created_by
-                    FROM conversations
-                    WHERE convo_uuid = :c AND project_uuid = :p AND deleted_at IS NULL
-                    """
-                ),
-                {"c": convo_str, "p": str(project_uuid)},
+    ).mappings().all()
+    edges = (
+        await session.execute(
+            text(
+                """
+                SELECT edge_uuid, src_node, dst_node, type, kind, scope, aspects, status
+                FROM edges
+                WHERE project_uuid = :p
+                ORDER BY created_at DESC
+                LIMIT 400
+                """
+            ),
+            {"p": str(project_uuid)},
+        )
+    ).mappings().all()
+    return {
+        "nodes": [dict(n, node_uuid=str(n["node_uuid"]), aliases=list(n["aliases"] or [])) for n in nodes],
+        "edges": [
+            dict(
+                e,
+                edge_uuid=str(e["edge_uuid"]),
+                src_node=str(e["src_node"]),
+                dst_node=str(e["dst_node"]),
+                aspects=list(e["aspects"] or []),
             )
-        ).mappings().first()
-        if convo is None:
-            raise HTTPException(404, "Conversation not found in this project")
-        if convo["visibility"] == "private" and str(convo["created_by"]) != str(user["user_uuid"]):
-            raise HTTPException(403, "Private conversation belongs to another user")
+            for e in edges
+        ],
+    }
 
-        convo_excluded = (
-            await session.execute(
-                text(
-                    """
-                    SELECT doc_uuid FROM conversation_excluded_sources
-                    WHERE convo_uuid = :c
-                    """
-                ),
-                {"c": convo_str},
-            )
-        ).scalars().all()
-        excluded_set.update(str(d) for d in convo_excluded if d is not None)
 
-    if not query_rate_limiter.allow(str(user["user_uuid"])):
-        raise HTTPException(429, "Rate limit exceeded for project queries")
-
-    return await retrieve_and_answer(
-        project_uuid=str(project_uuid),
-        query=body.query,
-        excluded_docs=sorted(excluded_set) if excluded_set else None,
-        convo_uuid=convo_str,
-        k_chunks=body.k_chunks,
-        k_nodes=body.k_nodes,
-        search_mode=body.search_mode,
-        use_graph=body.use_graph,
-        use_tools=body.use_tools,
-        generate_answer=body.generate_answer,
-    )
-    
-    
-
-@app.post("/upload")
-async def upload(project_uuid, user: CurrentUser, session: DBSession, file: UploadFile = File(...)):
-
-    ext = await verify_file_type(file)
-    size, doc_hash = await verify_file_size(file)
-
-    doc_uuid = (await session.execute(text("""
-          INSERT INTO documents (project_uuid, filename, doc_hash, mime_type, size_bytes, uploaded_by)
-          VALUES (:p, :fn, :doc_hash, :mt, :size, :u)
-          ON CONFLICT (project_uuid, doc_hash) DO UPDATE
-          SET status = 'pending', error = NULL, deleted_at = NULL, filename = EXCLUDED.filename
-          WHERE documents.status IN ('failed', 'pending') OR documents.deleted_at IS NOT NULL
-          RETURNING doc_uuid
-      """), {
-          "p": project_uuid,
-          "fn": file.filename,
-          "doc_hash": doc_hash,
-          "mt": file.content_type,
-          "size": size,
-          "u": user["user_uuid"],
-      })).scalar_one_or_none()
-    await session.commit()
-
-    if doc_uuid is None:
-        existing_uuid = (await session.execute(text("""
-            SELECT doc_uuid FROM documents
-            WHERE project_uuid = :p AND doc_hash = :doc_hash AND deleted_at IS NULL
-        """), {"p": project_uuid, "doc_hash": doc_hash})).scalar_one()
-        existing_job = (await session.execute(text("""
-            SELECT job_id FROM jobs WHERE idempotency_key = :key
-        """), {"key": f"ingest:{existing_uuid}"})).scalar_one_or_none()
-        return {"doc_uuid": existing_uuid, "job_uuid": existing_job, "duplicate": True}
-
-    path = f"{project_uuid}/{doc_uuid}{ext}"
+@app.post("/projects/{project_uuid}/graph/sync")
+async def trigger_graph_sync(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
-        await upload_file(file, path)
-    except Exception as e:
-        await session.execute(text("UPDATE documents SET status = 'failed', error = :e WHERE doc_uuid = :d"),
-                              {"e": str(e), "d": doc_uuid})
-        await session.commit()
-        raise HTTPException(502, "Storage upload failed")
-    await session.execute(text("UPDATE documents SET status = 'uploaded', storage_path = :p WHERE doc_uuid = :d"),
-                          {"p": path, "d": doc_uuid})
-    await session.commit()
-    job_uuid = (await session.execute(text(
-        """
-        INSERT INTO jobs (project_uuid, user_uuid, doc_uuid, type, idempotency_key)
-        VALUES (:pid, :uid, :docid, 'ingest', :key)
-        ON CONFLICT (idempotency_key) DO UPDATE
-        SET status = 'queued', attempts = 0, run_after = now(), error = NULL, finished_at = NULL
-        WHERE jobs.status IN ('failed', 'dead')
-        RETURNING job_id
-        """),
-        {"pid": project_uuid, "uid": user["user_uuid"], "docid": doc_uuid, "key": f"ingest:{doc_uuid}"}
-        )).scalar_one_or_none()
-    await session.commit()
-    await trigger_worker()   # no-op locally; starts the Cloud Run Job in production
-    return {"doc_uuid": doc_uuid, "job_uuid":job_uuid}
+        return await sync_project_to_aura(str(project_uuid))
+    except AuraUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
 
-    # Check file type, if image, send to an LLM to generate a description and a tag (diagram, photo, etc)
-    # If image is a diagram chunk it and save it into the vector db, update the vector db id in the db 
-    # If text/pdf/md, chunk it and save it into the vector db, update the vector db id in the db 
-    #update status to completed 
-    #return the file id
-    #if any error occurs, update the status to error
-    #return error
-    
+
+class MultiHopGraphRequest(BaseModel):
+    seed_node_uuids: list[str] = Field(min_length=1)
+    max_hops: int = Field(default=3, ge=1, le=5)
+    edge_types: list[str] | None = None
+    target_types: list[str] | None = None
+    max_nodes: int = Field(default=25, ge=1, le=100)
+    max_paths: int = Field(default=20, ge=1, le=50)
+    excluded_docs: list[str] | None = None
+    backend: Literal["auto", "neo4j", "aura", "postgres"] = "auto"
+
+
+@app.get("/projects/{project_uuid}/graph/impact/{node_uuid}")
+async def read_graph_impact(
+    project_uuid: uuid.UUID,
+    node_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    direction: Literal["both", "incoming", "outgoing"] = Query(default="both"),
+    max_hops: int = Query(default=4, ge=1, le=5),
+    backend: Literal["auto", "neo4j", "aura", "postgres"] = Query(default="auto"),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await graph_analytics.impact_analysis(
+            str(project_uuid),
+            str(node_uuid),
+            direction=direction,
+            max_hops=max_hops,
+            backend=backend,
+        )
+    except AuraUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.get("/projects/{project_uuid}/graph/lint")
+async def read_graph_lint(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    backend: Literal["auto", "neo4j", "aura", "postgres"] = Query(default="auto"),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await graph_analytics.architecture_lint(
+            str(project_uuid),
+            backend=backend,
+        )
+    except AuraUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.get("/projects/{project_uuid}/graph/structure")
+async def read_graph_structure(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    top_k: int = Query(default=8, ge=1, le=50),
+    backend: Literal["auto", "neo4j", "aura", "postgres"] = Query(default="auto"),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await graph_analytics.structural_importance(
+            str(project_uuid),
+            top_k=top_k,
+            backend=backend,
+        )
+    except AuraUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.post("/projects/{project_uuid}/graph/multi-hop")
+async def read_graph_multi_hop(
+    project_uuid: uuid.UUID,
+    body: MultiHopGraphRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await graph_analytics.multi_hop_reasoning(
+            str(project_uuid),
+            body.seed_node_uuids,
+            excluded_docs=body.excluded_docs,
+            max_hops=body.max_hops,
+            edge_types=body.edge_types,
+            target_types=body.target_types,
+            max_nodes=body.max_nodes,
+            max_paths=body.max_paths,
+            backend=body.backend,
+        )
+    except AuraUnavailableError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+class GraphProposalRequest(BaseModel):
+    convo_uuid: uuid.UUID
+    transcript_text: str = Field(min_length=1)
+    model: str | None = None
+
+
+@app.post("/projects/{project_uuid}/graph/proposals")
+async def create_graph_proposals(
+    project_uuid: uuid.UUID,
+    body: GraphProposalRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    quota_ev: str | None = None
+    try:
+        quota_ev = await check_and_consume_quota(
+            session,
+            user_uuid=str(user["user_uuid"]),
+            project_uuid=str(project_uuid),
+            kind="llm_call",
+            amount=1,
+        )
+        res = await propose_from_conversation(
+            project_uuid=str(project_uuid),
+            convo_uuid=str(body.convo_uuid),
+            transcript_text=body.transcript_text,
+            model=body.model,
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if quota_ev is not None:
+            await refund_usage_event(session, quota_ev)
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+class ApproveProposalRequest(BaseModel):
+    convo_uuid: uuid.UUID | None = None
+    message_uuid: uuid.UUID | None = None
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@app.post("/projects/{project_uuid}/graph/proposals/approve")
+async def approve_proposals(
+    project_uuid: uuid.UUID,
+    body: ApproveProposalRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    return await approve_graph_proposal(
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+        message_uuid=str(body.message_uuid) if body.message_uuid else None,
+        nodes=body.nodes,
+        edges=body.edges,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Versioned Artifacts (T099)
+# ---------------------------------------------------------------------------
+
+
+class GenerateArtifactRequest(BaseModel):
+    prompt: str = ""
+    instructions: str = ""
+    title: str | None = None
+    format: str = "md"
+    preferred_format: str | None = None
+    artifact_type: str = "document"
+    convo_uuid: uuid.UUID | None = None
+    artifact_uuid: uuid.UUID | None = None
+    mode: Literal["managed", "byok"] = "managed"
+    model: str | None = None
+    base_url: str | None = None
+    background: bool = False
+
+
+@app.post("/projects/{project_uuid}/artifacts")
+async def create_or_update_artifact(
+    project_uuid: uuid.UUID,
+    body: GenerateArtifactRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    effective_prompt = (body.prompt or "").strip() or (body.instructions or "").strip()
+    explicit_title = (body.title or "").strip() or None
+    if not effective_prompt and not explicit_title:
+        raise HTTPException(400, "Provide a prompt or title to generate a document")
+    resolved_title = derive_artifact_title(effective_prompt, explicit_title)
+    raw_format = (
+        body.preferred_format
+        if (body.preferred_format and (not body.format or body.format == "md"))
+        else body.format
+    )
+    try:
+        resolved_format = normalize_artifact_format(raw_format)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    if body.background:
+        try:
+            has_secret = bool((x_llm_api_key or "").strip())
+            use_queue_worker = (not has_secret) and body.mode == "managed" and _has_background_worker()
+            job_payload = {
+                "artifact_type": body.artifact_type,
+                "title": resolved_title,
+                "prompt": effective_prompt,
+                "instructions": effective_prompt,
+                "format": resolved_format,
+                "preferred_format": resolved_format,
+                "convo_uuid": str(body.convo_uuid) if body.convo_uuid else None,
+                "artifact_uuid": str(body.artifact_uuid) if body.artifact_uuid else None,
+                "model": body.model,
+                "base_url": body.base_url,
+            }
+            job_id = await enqueue_job(
+                session,
+                project_uuid=str(project_uuid),
+                user_uuid=str(user["user_uuid"]),
+                job_type="artifact",
+                payload=job_payload,
+                initial_status="queued" if use_queue_worker else "running",
+                locked_by=None if use_queue_worker else "api-detached",
+                stage="queued" if use_queue_worker else "synthesizing",
+            )
+            await session.commit()
+            if use_queue_worker:
+                await trigger_worker()
+            elif job_id:
+                launch_detached_artifact_job(
+                    job_id=job_id,
+                    project_uuid=str(project_uuid),
+                    user_uuid=str(user["user_uuid"]),
+                    artifact_type=body.artifact_type,
+                    title=resolved_title,
+                    instructions=effective_prompt,
+                    preferred_format=resolved_format,
+                    convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+                    artifact_uuid=str(body.artifact_uuid) if body.artifact_uuid else None,
+                    mode=body.mode,
+                    byok_api_key=x_llm_api_key,
+                    base_url=body.base_url,
+                    model=body.model,
+                )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "queued": True,
+                    "job_id": job_id,
+                    "status": "queued" if use_queue_worker else "running",
+                    "title": resolved_title,
+                    "type": body.artifact_type,
+                    "format": resolved_format,
+                    "preferred_format": resolved_format,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            _raise_domain_http_error(exc)
+
+    try:
+        art = await generate_project_artifact(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            artifact_type=body.artifact_type,
+            title=resolved_title,
+            instructions=effective_prompt,
+            preferred_format=resolved_format,
+            convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+            artifact_uuid=str(body.artifact_uuid) if body.artifact_uuid else None,
+            mode=body.mode,
+            byok_api_key=x_llm_api_key,
+            base_url=body.base_url,
+            model=body.model,
+        )
+        await session.commit()
+        return art
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/artifacts")
+async def list_artifacts(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await list_project_artifacts(session, project_uuid=str(project_uuid))
+
+
+@app.get("/projects/{project_uuid}/artifacts/{artifact_uuid}")
+async def read_artifact(
+    project_uuid: uuid.UUID,
+    artifact_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await get_artifact_detail(
+            session,
+            project_uuid=str(project_uuid),
+            artifact_uuid=str(artifact_uuid),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/artifacts/{artifact_uuid}")
+async def remove_artifact(
+    project_uuid: uuid.UUID,
+    artifact_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    try:
+        res = await delete_project_artifact(
+            session,
+            project_uuid=str(project_uuid),
+            artifact_uuid=str(artifact_uuid),
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/artifacts/{artifact_uuid}/export")
+async def export_artifact(
+    project_uuid: uuid.UUID,
+    artifact_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    fmt: Annotated[ArtifactExportFormat, Query(alias="format")] = "md",
+):
+    """Install / download an artifact locally as Plain Text (.txt), Markdown (.md), PDF (.pdf), or Word (.docx)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        detail = await get_artifact_detail(
+            session,
+            project_uuid=str(project_uuid),
+            artifact_uuid=str(artifact_uuid),
+        )
+        if hasattr(session, "execute"):
+            await consume_global_resource(
+                session,
+                kind="doc_export",
+                amount=1,
+                cap=settings.global_daily_exports,
+                cost_micros=usd_to_micros(settings.cost_per_export_usd),
+            )
+            await session.commit()
+        if fmt == "md":
+            versions = list(detail.get("versions") or [])
+            content_str = str(versions[0].get("content") if versions else "")
+            title = str(detail.get("title") or "document")
+            fname = export_filename(title, "md", branded=False)
+            return Response(
+                content=content_str.encode("utf-8"),
+                media_type=MEDIA_TYPES["md"],
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        export_doc = build_artifact_export(detail)
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+    if fmt == "txt":
+        content = await asyncio.to_thread(render_txt, export_doc)
+    elif fmt == "pdf":
+        content = await asyncio.to_thread(render_pdf, export_doc)
+    else:
+        content = await asyncio.to_thread(render_docx, export_doc)
+    return Response(
+        content=content,
+        media_type=MEDIA_TYPES[fmt],
+        headers={
+            "Content-Disposition": f'attachment; filename="{export_filename(export_doc.title, fmt, branded=False)}"'
+        },
+    )
+
+
+@app.post("/projects/{project_uuid}/artifacts/{artifact_uuid}/add-to-kb")
+async def promote_artifact_to_kb(
+    project_uuid: uuid.UUID,
+    artifact_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    """Promote an artifact into the project's Knowledge Base (`documents` + `chunks` Vector RAG)."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    try:
+        doc = await add_artifact_to_knowledge_base(
+            session,
+            project_uuid=str(project_uuid),
+            artifact_uuid=str(artifact_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+        await session.commit()
+        return doc
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
