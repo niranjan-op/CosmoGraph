@@ -54,7 +54,6 @@ interface AuthContextValue {
     displayName?: string,
     customUid?: string,
   ) => Promise<void>
-  enterDemoWorkspace: () => void
   signOutWorkspace: () => Promise<void>
   clearError: () => void
 }
@@ -165,8 +164,9 @@ export function AuthProvider({
       const saved = window.localStorage.getItem(DEMO_SESSION_KEY)
       if (!saved) return null
       const parsed = JSON.parse(saved) as WorkspaceUser
-      if (parsed.mode === 'demo' && !parsed.idToken.startsWith('dev:')) {
-        return buildLocalDevUser(parsed.email, parsed.displayName, parsed.uid)
+      if (parsed.mode === 'demo' || (hasProductionFirebaseConfig() && parsed.mode === 'dev')) {
+        window.localStorage.removeItem(DEMO_SESSION_KEY)
+        return null
       }
       return parsed
     } catch {
@@ -514,28 +514,6 @@ export function AuthProvider({
     }
   }
 
-  const enterDemoWorkspace = (): void => {
-    setError(null)
-    const devUser = buildLocalDevUser(
-      'niranjan@cosmograph.local',
-      'Niranjan Gadgil',
-      'dev_user_1',
-    )
-    setUser(devUser)
-    try {
-      window.localStorage.setItem(DEMO_SESSION_KEY, JSON.stringify(devUser))
-    } catch {
-      // ignore storage errors
-    }
-    void refreshBackendHealth().then((online) => {
-      if (online) {
-        void startDeviceSession(devUser.idToken, deviceId).catch((err) => {
-          setError(err instanceof Error ? err.message : 'Session start failed')
-        })
-      }
-    })
-  }
-
   const signOutWorkspace = async (): Promise<void> => {
     try {
       const auth = getFirebaseAuth()
@@ -567,7 +545,6 @@ export function AuthProvider({
         signUpWithEmail,
         signInWithEmulatorAccount,
         signInWithLocalDev,
-        enterDemoWorkspace,
         signOutWorkspace,
         clearError: () => setError(null),
       }}
