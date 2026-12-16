@@ -93,7 +93,7 @@ from src.kc.modules.graph.proposals import (
     approve_graph_proposal,
     propose_from_conversation,
 )
-from src.kc.modules.graph.read_tools import invalidate_allowed_nodes_cache
+from src.kc.modules.graph.read_tools import _is_node_allowed, invalidate_allowed_nodes_cache
 from src.kc.modules.graph.sync import purge_project_from_aura, sync_project_to_aura
 from src.kc.modules.ingestion.parsers.parse import (
     enqueue_job,
@@ -101,7 +101,7 @@ from src.kc.modules.ingestion.parsers.parse import (
     request_job_cancel,
 )
 from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
-from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
+from src.kc.modules.research.checkpoint import close_checkpointer
 from src.kc.modules.research.events import read_events as read_research_events
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.service import (
@@ -130,20 +130,20 @@ from src.kc.modules.usage.service import (
     upsert_search_limits,
 )
 from src.kc.modules.websearch.service import WebSearchRestrictedError
-from src.kc.worker.runner import run_worker
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await setup_checkpointer()
-    # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
-    tasks = (
-        [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
-        if settings.run_local_workers
-        else []
-    )
+    # Keep startup free of blocking DB calls/migrations so Cloud Run binds $PORT immediately;
+    # the research checkpointer initializes lazily on first use.
+    tasks = []
+    if settings.run_local_workers:
+        # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
+        from src.kc.worker.runner import run_worker
+
+        tasks = [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
     yield
     await chat_turn_manager.shutdown()
     await detached_research_runner.shutdown()
@@ -2487,49 +2487,167 @@ async def read_knowledge_base_stats(project_uuid: uuid.UUID, user: CurrentUser, 
     )
 
 
+def _format_iso_ts(val: Any) -> str | None:
+    if val is None:
+        return None
+    return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
 @app.get("/projects/{project_uuid}/graph")
 async def read_project_graph(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    nodes = (
+    node_limit = 500
+    edge_limit = 2000
+    evidence_limit = 8
+
+    raw_nodes = (
         await session.execute(
             text(
                 """
-                SELECT node_uuid, type, role, layer, name, summary, text, aliases, status
-                FROM nodes
-                WHERE project_uuid = :p
-                ORDER BY created_at DESC
-                LIMIT 200
+                SELECT n.node_uuid, n.type, n.role, n.layer, n.name, n.summary, n.text, n.aliases, n.status,
+                       n.created_at, n.updated_at,
+                       coalesce(array_agg(e.doc_uuid) FILTER (WHERE e.doc_uuid IS NOT NULL), '{}') AS doc_uuids,
+                       coalesce(array_agg(e.doc_uuid) FILTER (WHERE e.doc_uuid IS NOT NULL AND d.deleted_at IS NULL), '{}') AS active_doc_uuids
+                FROM nodes n
+                LEFT JOIN node_evidence ne ON ne.node_uuid = n.node_uuid
+                LEFT JOIN evidence e ON e.id = ne.evidence_id
+                LEFT JOIN documents d ON d.project_uuid = e.project_uuid AND d.doc_uuid = e.doc_uuid
+                WHERE n.project_uuid = :p
+                GROUP BY n.node_uuid
+                ORDER BY n.created_at DESC, n.node_uuid ASC
                 """
             ),
             {"p": str(project_uuid)},
         )
     ).mappings().all()
-    edges = (
+
+    visible_nodes = []
+    for r in raw_nodes:
+        docs = [str(d) for d in (r.get("doc_uuids") or []) if d is not None]
+        raw_active = r.get("active_doc_uuids")
+        active_docs = None if raw_active is None else [str(d) for d in raw_active if d is not None]
+        if _is_node_allowed(docs, set(), active_docs):
+            visible_nodes.append(r)
+
+    total_nodes = len(visible_nodes)
+    returned_rows = visible_nodes[:node_limit]
+    if not returned_rows:
+        return {
+            "nodes": [],
+            "edges": [],
+            "total_nodes": 0,
+            "total_edges": 0,
+            "truncated": False,
+        }
+
+    returned_node_ids = [str(r["node_uuid"]) for r in returned_rows]
+    returned_node_set = set(returned_node_ids)
+
+    ev_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT ne.node_uuid, e.kind, e.ref, e.doc_uuid, d.filename, e.excerpt
+                FROM node_evidence ne
+                JOIN evidence e ON e.id = ne.evidence_id
+                LEFT JOIN documents d ON d.project_uuid = e.project_uuid AND d.doc_uuid = e.doc_uuid
+                WHERE ne.node_uuid = ANY(CAST(:nids AS uuid[]))
+                  AND (e.doc_uuid IS NULL OR d.deleted_at IS NULL)
+                ORDER BY e.id ASC
+                """
+            ),
+            {"nids": returned_node_ids},
+        )
+    ).mappings().all()
+
+    source_docs_by_node: dict[str, dict[str, dict[str, str]]] = {nid: {} for nid in returned_node_ids}
+    evidence_by_node: dict[str, list[dict[str, Any]]] = {nid: [] for nid in returned_node_ids}
+    for ev in ev_rows:
+        nid = str(ev["node_uuid"])
+        if nid not in evidence_by_node:
+            continue
+        doc_id = str(ev["doc_uuid"]) if ev.get("doc_uuid") is not None else None
+        filename = str(ev["filename"]) if ev.get("filename") is not None else None
+        if doc_id is not None and doc_id not in source_docs_by_node[nid]:
+            source_docs_by_node[nid][doc_id] = {
+                "doc_uuid": doc_id,
+                "filename": filename or "",
+            }
+        if len(evidence_by_node[nid]) < evidence_limit:
+            evidence_by_node[nid].append(
+                {
+                    "kind": str(ev["kind"]),
+                    "ref": str(ev["ref"]),
+                    "doc_uuid": doc_id,
+                    "filename": filename,
+                    "excerpt": str(ev["excerpt"]) if ev.get("excerpt") is not None else None,
+                }
+            )
+
+    edge_rows = (
         await session.execute(
             text(
                 """
                 SELECT edge_uuid, src_node, dst_node, type, kind, scope, aspects, status
                 FROM edges
                 WHERE project_uuid = :p
-                ORDER BY created_at DESC
-                LIMIT 400
+                ORDER BY created_at DESC, edge_uuid ASC
                 """
             ),
             {"p": str(project_uuid)},
         )
     ).mappings().all()
+
+    valid_edges = []
+    for e in edge_rows:
+        src_id = str(e["src_node"])
+        dst_id = str(e["dst_node"])
+        if src_id not in returned_node_set or dst_id not in returned_node_set or src_id == dst_id:
+            continue
+        valid_edges.append(
+            {
+                "edge_uuid": str(e["edge_uuid"]),
+                "src_node": src_id,
+                "dst_node": dst_id,
+                "type": e["type"],
+                "kind": e["kind"],
+                "scope": e["scope"],
+                "aspects": list(e["aspects"] or []),
+                "status": e["status"],
+            }
+        )
+    total_edges = len(valid_edges)
+
+    nodes_out = []
+    for n in returned_rows:
+        nid = str(n["node_uuid"])
+        nodes_out.append(
+            {
+                "node_uuid": nid,
+                "type": n["type"],
+                "role": n["role"],
+                "layer": n["layer"],
+                "name": n["name"],
+                "summary": n["summary"],
+                "text": n["text"],
+                "aliases": list(n["aliases"] or []),
+                "status": n["status"],
+                "created_at": _format_iso_ts(n.get("created_at")),
+                "updated_at": _format_iso_ts(n.get("updated_at")),
+                "source_docs": sorted(
+                    source_docs_by_node[nid].values(),
+                    key=lambda d: (d["filename"], d["doc_uuid"]),
+                ),
+                "evidence": evidence_by_node[nid],
+            }
+        )
+
     return {
-        "nodes": [dict(n, node_uuid=str(n["node_uuid"]), aliases=list(n["aliases"] or [])) for n in nodes],
-        "edges": [
-            dict(
-                e,
-                edge_uuid=str(e["edge_uuid"]),
-                src_node=str(e["src_node"]),
-                dst_node=str(e["dst_node"]),
-                aspects=list(e["aspects"] or []),
-            )
-            for e in edges
-        ],
+        "nodes": nodes_out,
+        "edges": valid_edges[:edge_limit],
+        "total_nodes": total_nodes,
+        "total_edges": total_edges,
+        "truncated": total_nodes > node_limit or total_edges > edge_limit,
     }
 
 

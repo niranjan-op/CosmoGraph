@@ -173,7 +173,7 @@ export function SiteSearchModal(): React.ReactElement {
         id: 'page-login',
         group: 'Pages',
         title: 'Sign in',
-        subtitle: 'Log in with Google or email and password',
+        subtitle: 'Log in with Google, email/password, or instant demo workspace',
         keywords: 'login auth signin account',
         icon: <ArrowRightIcon className="size-4 text-primary" aria-hidden="true" />,
         onSelect: () => {

@@ -86,6 +86,10 @@ import {
 } from '../lib/workspaceStore'
 import { cn } from '../lib/utils'
 
+const LazyKnowledgeGraphSection = React.lazy(
+  () => import('../components/knowledge-graph/KnowledgeGraphSection'),
+)
+
 type DocCategoryFilter = 'all' | 'document' | 'table' | 'visual'
 
 export function KnowledgeBasePage(): React.ReactElement {
@@ -141,6 +145,21 @@ export function KnowledgeBasePage(): React.ReactElement {
 
   // Real Knowledge Graph & corpus stats
   const [kbStats, setKbStats] = useState<KnowledgeBaseStatsRecord | null>(null)
+
+  // Interactive Knowledge Graph section state
+  const [graphExpanded, setGraphExpanded] = useState(true)
+  const [graphRefreshNonce, setGraphRefreshNonce] = useState(0)
+  const graphSectionRef = useRef<HTMLDivElement | null>(null)
+
+  const scrollToKnowledgeGraph = (): void => {
+    setGraphExpanded(true)
+    window.requestAnimationFrame(() => {
+      graphSectionRef.current?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      })
+    })
+  }
 
   const updateStore = (updater: (prev: typeof store) => typeof store): void => {
     setStore((prev) => {
@@ -312,6 +331,66 @@ export function KnowledgeBasePage(): React.ReactElement {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, hasInFlightDocs, activeJobs.length, user?.idToken])
+
+  // Keep Knowledge Graph synchronized when indexing finishes or graph telemetry changes during polling
+  const isPollingCorpus = hasInFlightDocs || activeJobs.length > 0
+  const prevGraphSyncRef = useRef<{
+    projectId: string | undefined
+    hasInFlightDocs: boolean
+    isPolling: boolean
+    totalNodes: number | null
+    totalRelationships: number | null
+  }>({
+    projectId,
+    hasInFlightDocs,
+    isPolling: isPollingCorpus,
+    totalNodes: kbStats?.total_nodes ?? null,
+    totalRelationships: kbStats?.total_relationships ?? null,
+  })
+
+  useEffect(() => {
+    const prev = prevGraphSyncRef.current
+    const currentNodes = kbStats?.total_nodes ?? null
+    const currentRels = kbStats?.total_relationships ?? null
+
+    if (prev.projectId !== projectId) {
+      prevGraphSyncRef.current = {
+        projectId,
+        hasInFlightDocs,
+        isPolling: isPollingCorpus,
+        totalNodes: currentNodes,
+        totalRelationships: currentRels,
+      }
+      return
+    }
+
+    const finishedInFlight = prev.hasInFlightDocs && !hasInFlightDocs
+    const statsChangedDuringPolling =
+      (isPollingCorpus || prev.isPolling) &&
+      prev.totalNodes !== null &&
+      prev.totalRelationships !== null &&
+      currentNodes !== null &&
+      currentRels !== null &&
+      (prev.totalNodes !== currentNodes || prev.totalRelationships !== currentRels)
+
+    prevGraphSyncRef.current = {
+      projectId,
+      hasInFlightDocs,
+      isPolling: isPollingCorpus,
+      totalNodes: currentNodes,
+      totalRelationships: currentRels,
+    }
+
+    if (finishedInFlight || statsChangedDuringPolling) {
+      setGraphRefreshNonce((n) => n + 1)
+    }
+  }, [
+    projectId,
+    hasInFlightDocs,
+    isPollingCorpus,
+    kbStats?.total_nodes,
+    kbStats?.total_relationships,
+  ])
 
   const filteredDocuments = useMemo(() => {
     return allProjectDocuments.filter((doc) => {
@@ -547,6 +626,7 @@ export function KnowledgeBasePage(): React.ReactElement {
         })),
       }))
       setDeleteTargetDoc(null)
+      setGraphRefreshNonce((n) => n + 1)
       void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
         .then((statsData) => setKbStats(statsData))
         .catch(() => {})
@@ -584,6 +664,7 @@ export function KnowledgeBasePage(): React.ReactElement {
           ...prev.documents.filter((d) => d.doc_uuid !== mapped.doc_uuid),
         ],
       }))
+      setGraphRefreshNonce((n) => n + 1)
       void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
         .then((statsData) => setKbStats(statsData))
         .catch(() => {})
@@ -949,12 +1030,17 @@ export function KnowledgeBasePage(): React.ReactElement {
             </span>
           </div>
 
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
-            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
+          <button
+            type="button"
+            onClick={scrollToKnowledgeGraph}
+            title="Jump to Knowledge Graph"
+            className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 text-left shadow-2xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="flex w-full items-center justify-between text-[13px] font-medium text-foreground/80">
               <span>Knowledge Graph Nodes</span>
               <NetworkIcon className="size-4 text-primary" />
-            </div>
-            <div className="flex items-baseline justify-between gap-2">
+            </span>
+            <span className="flex w-full items-baseline justify-between gap-2">
               <span
                 className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
                 data-testid="kc-kb-total-nodes"
@@ -971,18 +1057,23 @@ export function KnowledgeBasePage(): React.ReactElement {
                 {kbStats?.node_types_count ?? 0}{' '}
                 {(kbStats?.node_types_count ?? 0) === 1 ? 'type' : 'types'}
               </Badge>
-            </div>
+            </span>
             <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
               {topNodeTypesLabel}
             </span>
-          </div>
+          </button>
 
-          <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
-            <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
+          <button
+            type="button"
+            onClick={scrollToKnowledgeGraph}
+            title="Jump to Knowledge Graph"
+            className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 text-left shadow-2xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="flex w-full items-center justify-between text-[13px] font-medium text-foreground/80">
               <span>Graph Relationships</span>
               <GitBranchIcon className="size-4 text-primary" />
-            </div>
-            <div className="flex items-baseline justify-between gap-2">
+            </span>
+            <span className="flex w-full items-baseline justify-between gap-2">
               <span
                 className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
                 data-testid="kc-kb-total-relationships"
@@ -998,12 +1089,36 @@ export function KnowledgeBasePage(): React.ReactElement {
               >
                 {kbStats?.graph_status === 'synced' ? 'Synced' : 'Indexed Memory'}
               </Badge>
-            </div>
+            </span>
             <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
               {topRelTypesLabel}
             </span>
-          </div>
+          </button>
         </section>
+
+        {/* Interactive Knowledge Graph */}
+        <div ref={graphSectionRef} className="scroll-mt-20">
+          <React.Suspense
+            fallback={<Skeleton className="h-[560px] w-full rounded-xl" />}
+          >
+            <LazyKnowledgeGraphSection
+              projectId={project.project_uuid}
+              idToken={user?.idToken}
+              theme={store.theme}
+              refreshNonce={graphRefreshNonce}
+              expanded={graphExpanded}
+              onExpandedChange={setGraphExpanded}
+              onInspectDocument={(docUuid) => {
+                const target = allProjectDocuments.find(
+                  (d) => d.doc_uuid === docUuid,
+                )
+                if (target && target.status === 'ready') {
+                  void handleOpenInspector(target)
+                }
+              }}
+            />
+          </React.Suspense>
+        </div>
 
         {/* Filter & Search Toolbar */}
         <section

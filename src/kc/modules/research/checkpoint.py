@@ -5,6 +5,7 @@ import asyncio
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import (
@@ -103,10 +104,22 @@ _lock: asyncio.Lock | None = None
 _lock_loop: asyncio.AbstractEventLoop | None = None
 
 
+_NON_LIBPQ_QUERY_PARAMS = frozenset({"pgbouncer", "connection_limit", "pool_timeout"})
+
+
 def checkpoint_conninfo(database_url: str | None = None) -> str:
-    """Normalize SQLAlchemy DATABASE_URL for psycopg (strip `+psycopg`/`+asyncpg`, keep `?host=/cloudsql/...`)."""
+    """Normalize SQLAlchemy DATABASE_URL for psycopg (strip `+psycopg`/`+asyncpg` and non-libpq params, keep `?host=/cloudsql/...`)."""
     raw = (database_url if database_url is not None else settings.database_url).strip()
-    return _DRIVER_SUFFIX_RE.sub(r"\1://", raw, count=1)
+    normalized = _DRIVER_SUFFIX_RE.sub(r"\1://", raw, count=1)
+    parts = urlsplit(normalized)
+    if not parts.query:
+        return normalized
+    filtered = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _NON_LIBPQ_QUERY_PARAMS
+    ]
+    return urlunsplit(parts._replace(query=urlencode(filtered, safe="/:")))
 
 
 def _is_proactor_loop() -> bool:
@@ -135,7 +148,7 @@ async def _close_pool(pool: AsyncConnectionPool[Any] | ConnectionPool[Any]) -> N
         await pool.close()
 
 
-async def get_checkpointer(*, ensure_setup: bool = False) -> BasePostgresSaver:
+async def get_checkpointer(*, ensure_setup: bool = True) -> BasePostgresSaver:
     """Return the process-wide Postgres checkpointer backed by a lazily-opened pool."""
     global _pool, _saver, _setup_done
     async with _get_lock():
@@ -144,7 +157,9 @@ async def get_checkpointer(*, ensure_setup: bool = False) -> BasePostgresSaver:
             max_size = max(1, int(settings.research_checkpoint_pool_size))
             conn_kwargs: dict[str, Any] = {
                 "autocommit": True,
-                "prepare_threshold": 0,
+                # psycopg3: `None` disables server-side prepared statements (required for Supavisor/PgBouncer
+                # transaction poolers on port 6543; `0` would prepare every statement immediately).
+                "prepare_threshold": None,
                 "row_factory": dict_row,
             }
             if _is_proactor_loop():

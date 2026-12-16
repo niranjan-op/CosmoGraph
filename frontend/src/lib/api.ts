@@ -201,28 +201,52 @@ export interface KnowledgeBaseStatsRecord {
   graph_status: 'synced' | 'ready' | string
 }
 
+export interface ProjectGraphSourceDocRecord {
+  doc_uuid: string
+  filename: string
+}
+
+export interface ProjectGraphEvidenceRecord {
+  kind: string
+  ref: string
+  doc_uuid: string | null
+  filename: string | null
+  excerpt: string | null
+}
+
+export interface ProjectGraphNodeRecord {
+  node_uuid: string
+  type: string
+  role: string | null
+  layer: string | null
+  name: string
+  summary: string | null
+  text: string | null
+  aliases: string[]
+  status: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  source_docs?: ProjectGraphSourceDocRecord[]
+  evidence?: ProjectGraphEvidenceRecord[]
+}
+
+export interface ProjectGraphEdgeRecord {
+  edge_uuid: string
+  src_node: string
+  dst_node: string
+  type: string
+  kind: string | null
+  scope: string | null
+  aspects: string[]
+  status: string | null
+}
+
 export interface ProjectGraphRecord {
-  nodes: Array<{
-    node_uuid: string
-    type: string
-    role: string | null
-    layer: string | null
-    name: string
-    summary: string | null
-    text: string | null
-    aliases: string[]
-    status: string | null
-  }>
-  edges: Array<{
-    edge_uuid: string
-    src_node: string
-    dst_node: string
-    type: string
-    kind: string | null
-    scope: string | null
-    aspects: string[]
-    status: string | null
-  }>
+  nodes: ProjectGraphNodeRecord[]
+  edges: ProjectGraphEdgeRecord[]
+  total_nodes?: number
+  total_edges?: number
+  truncated?: boolean
 }
 
 export interface ConversationTraceStepApiRecord {
@@ -825,8 +849,9 @@ function normalizeUploadFile(file: File): File {
 export async function checkBackendHealth(): Promise<boolean> {
   try {
     const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 2200)
-    const res = await fetch(`${API_BASE_URL}/healthz`, {
+    const timer = window.setTimeout(() => controller.abort(), 8000)
+    // Use /system/status rather than /healthz because Google Frontend on Cloud Run intercepts /healthz with 404.
+    const res = await fetch(`${API_BASE_URL}/system/status`, {
       signal: controller.signal,
     })
     window.clearTimeout(timer)
