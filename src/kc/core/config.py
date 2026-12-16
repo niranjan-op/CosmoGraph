@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import SettingsConfigDict
 
 from src.kc.core.dbconfig import DbSettings
@@ -18,8 +18,14 @@ class Settings(DbSettings):
     # S3 API: MinIO locally, Supabase/Oracle later. On GCS with no keys set, storage.py uses the
     # native client with the runtime service account (orgs often block HMAC/SA key creation).
     s3_endpoint: str
-    s3_access_key: str = ""
-    s3_secret_key: str = ""
+    s3_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("s3_access_key", "s3_access_key_id"),
+    )
+    s3_secret_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("s3_secret_key", "s3_secret_access_key"),
+    )
     s3_bucket: str
     s3_region: str = "us-east-1"
 

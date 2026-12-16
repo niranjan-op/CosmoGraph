@@ -8,6 +8,7 @@ import {
   Lock,
   Mail,
   Moon,
+  Sparkles,
   Sun,
   User,
 } from 'lucide-react'
@@ -77,6 +78,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
     signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
+    enterDemoWorkspace,
     signOutWorkspace,
     clearError,
   } = useAuth()
@@ -234,6 +236,11 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
     } finally {
       setSubmitting(false)
     }
+  }
+
+  const handleQuickDemo = (): void => {
+    enterDemoWorkspace()
+    finishAuthSuccess('demo', 'Demo workspace activated')
   }
 
   return (
@@ -692,6 +699,21 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                 </form>
               </TabsContent>
             </Tabs>
+
+            <div className="mt-6 border-t border-border pt-4 text-center">
+              <button
+                type="button"
+                onClick={handleQuickDemo}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <Sparkles
+                  size={14}
+                  className="text-primary"
+                  aria-hidden="true"
+                />
+                <span>Just exploring? Open instant demo workspace</span>
+              </button>
+            </div>
           </div>
         </div>
       </main>

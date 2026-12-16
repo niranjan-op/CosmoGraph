@@ -1,17 +1,28 @@
 from logging.config import fileConfig
-
-from sqlalchemy import engine_from_config
-from sqlalchemy import pool
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+from src.kc.core.dbconfig import DbSettings
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config
 
-from src.kc.core.dbconfig import DbSettings
+_raw_db_url = DbSettings().database_url.strip()  # pyright: ignore[reportCallIssue]
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = "postgresql+psycopg://" + _raw_db_url[len("postgres://") :]
+_parts = urlsplit(_raw_db_url)
+if _parts.query:
+    _filtered_q = [
+        (k, v)
+        for k, v in parse_qsl(_parts.query, keep_blank_values=True)
+        if k.lower() not in {"pgbouncer", "connection_limit", "pool_timeout"}
+    ]
+    _raw_db_url = urlunsplit(_parts._replace(query=urlencode(_filtered_q, safe="/:")))
 
-config.set_main_option("sqlalchemy.url", DbSettings().database_url.replace("%", "%%"))
+config.set_main_option("sqlalchemy.url", _raw_db_url.replace("%", "%%"))
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.

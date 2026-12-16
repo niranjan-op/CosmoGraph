@@ -4,7 +4,6 @@ import time
 
 from src.kc.core.config import settings
 from src.kc.modules.artifacts.service import run_artifact_job
-from src.kc.modules.ingestion.parsers.ingestion import chunker
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
     claim,
@@ -63,8 +62,15 @@ async def _run_with_heartbeat(handler, job, worker_id: str) -> None:
             await asyncio.gather(task, return_exceptions=True)
 
 
+async def _run_ingest(job):
+    # Lazy-import Docling/PyTorch so FastAPI/Uvicorn binds PORT=8080 immediately on cold start.
+    from src.kc.modules.ingestion.parsers.ingestion import chunker
+
+    return await chunker(job)
+
+
 HANDLERS = {
-    "ingest": chunker,
+    "ingest": _run_ingest,
     "research": run_research_job,
     "artifact": run_artifact_job,
 }

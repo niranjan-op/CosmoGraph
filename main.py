@@ -101,7 +101,7 @@ from src.kc.modules.ingestion.parsers.parse import (
     request_job_cancel,
 )
 from src.kc.modules.ingestion.parsers.types import verify_file_size, verify_file_type
-from src.kc.modules.research.checkpoint import close_checkpointer, setup_checkpointer
+from src.kc.modules.research.checkpoint import close_checkpointer
 from src.kc.modules.research.events import read_events as read_research_events
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.service import (
@@ -130,20 +130,20 @@ from src.kc.modules.usage.service import (
     upsert_search_limits,
 )
 from src.kc.modules.websearch.service import WebSearchRestrictedError
-from src.kc.worker.runner import run_worker
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await setup_checkpointer()
-    # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
-    tasks = (
-        [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
-        if settings.run_local_workers
-        else []
-    )
+    # Keep startup free of blocking DB calls/migrations so Cloud Run binds $PORT immediately;
+    # the research checkpointer initializes lazily on first use.
+    tasks = []
+    if settings.run_local_workers:
+        # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
+        from src.kc.worker.runner import run_worker
+
+        tasks = [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
     yield
     await chat_turn_manager.shutdown()
     await detached_research_runner.shutdown()

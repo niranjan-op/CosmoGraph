@@ -12,26 +12,32 @@ from src.kc.core.config import settings
 
 LOCAL_STORAGE_ROOT = Path(".local_storage")
 
-s3 = boto3.client(
-    "s3",
-    endpoint_url=settings.s3_endpoint,
-    aws_access_key_id=settings.s3_access_key,
-    aws_secret_access_key=settings.s3_secret_key,
-    region_name=settings.s3_region,
-    config=Config(
-        s3={"addressing_style": "path"},
-        connect_timeout=5,
-        read_timeout=30,
-        retries={"max_attempts": 3},
-    ),
-)
-
+_s3_client = None
 _BUCKET_READY = False
 
+
+def _s3():
+    global _s3_client
+    if _s3_client is None:
+        _s3_client = boto3.client(
+            "s3",
+            endpoint_url=settings.s3_endpoint,
+            aws_access_key_id=settings.s3_access_key,
+            aws_secret_access_key=settings.s3_secret_key,
+            region_name=settings.s3_region,
+            config=Config(
+                s3={"addressing_style": "path"},
+                connect_timeout=5,
+                read_timeout=30,
+                retries={"max_attempts": 3},
+            ),
+        )
+    return _s3_client
+
+
 # Keyless GCS: endpoint is GCS and no HMAC key configured -> native client on ADC.
-_USE_NATIVE_GCS = (
-    (urlparse(settings.s3_endpoint).hostname or "") == "storage.googleapis.com" and not settings.s3_access_key
-)
+_endpoint_host = (urlparse(settings.s3_endpoint).hostname or settings.s3_endpoint.strip()).lower()
+_USE_NATIVE_GCS = _endpoint_host == "storage.googleapis.com" and not settings.s3_access_key
 _gcs_bucket = None
 
 
@@ -74,12 +80,13 @@ def _ensure_bucket_sync() -> None:
     global _BUCKET_READY
     if _BUCKET_READY:
         return
+    client = _s3()
     try:
-        s3.head_bucket(Bucket=settings.s3_bucket)
+        client.head_bucket(Bucket=settings.s3_bucket)
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         if code in ("404", "NoSuchBucket"):
-            s3.create_bucket(Bucket=settings.s3_bucket)
+            client.create_bucket(Bucket=settings.s3_bucket)
         else:
             raise
     _BUCKET_READY = True
@@ -109,8 +116,9 @@ def _upload_sync(file_obj, content_type: str | None, path: str) -> None:
         _write_local(file_obj, path)
         return
     try:
-        _ensure_bucket_sync()
-        s3.upload_fileobj(
+        if is_local:
+            _ensure_bucket_sync()
+        _s3().upload_fileobj(
             file_obj,
             settings.s3_bucket,
             path,
@@ -129,7 +137,7 @@ def _download_sync(path: str) -> bytes:
     if is_local and not _local_s3_reachable():
         return _read_local(path)
     try:
-        obj = s3.get_object(Bucket=settings.s3_bucket, Key=path)
+        obj = _s3().get_object(Bucket=settings.s3_bucket, Key=path)
         return obj["Body"].read()
     except (BotoCoreError, ClientError):
         if not is_local:

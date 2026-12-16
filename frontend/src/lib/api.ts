@@ -849,8 +849,9 @@ function normalizeUploadFile(file: File): File {
 export async function checkBackendHealth(): Promise<boolean> {
   try {
     const controller = new AbortController()
-    const timer = window.setTimeout(() => controller.abort(), 2200)
-    const res = await fetch(`${API_BASE_URL}/healthz`, {
+    const timer = window.setTimeout(() => controller.abort(), 8000)
+    // Use /system/status rather than /healthz because Google Frontend on Cloud Run intercepts /healthz with 404.
+    const res = await fetch(`${API_BASE_URL}/system/status`, {
       signal: controller.signal,
     })
     window.clearTimeout(timer)
