@@ -104,6 +104,7 @@ export function GraphToolbar({
     if (e.key === 'Escape' && searchQuery.length > 0) {
       e.preventDefault()
       e.stopPropagation()
+      e.nativeEvent.stopPropagation()
       onSearchChange('')
     }
   }

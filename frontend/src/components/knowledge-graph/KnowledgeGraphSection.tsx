@@ -133,6 +133,9 @@ export function KnowledgeGraphSection({
   const [forcesOpen, setForcesOpen] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const [autoSpin, setAutoSpin] = useState(false)
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
+    getInitialReducedMotion(),
+  )
 
   // Chronological Timelapse state
   const [timelapseActive, setTimelapseActive] = useState(false)
@@ -270,7 +273,13 @@ export function KnowledgeGraphSection({
   const fetchSeqRef = useRef(0)
 
   const effectiveToken = useMemo(() => getEffectiveIdToken(idToken), [idToken])
-  const effectiveForcesOpen = forcesOpen && (expanded || fullscreen)
+  const showLoadingSkeleton =
+    initialLoading && Boolean(projectId) && Boolean(effectiveToken)
+  const canFullscreen =
+    !showLoadingSkeleton && !error && Boolean(graph && graph.nodes.length > 0)
+  const effectiveFullscreen = fullscreen && canFullscreen
+  const effectiveForcesOpen = forcesOpen && (expanded || effectiveFullscreen)
+  const canFullscreenRef = useRef(canFullscreen)
 
   useEffect(() => {
     forcesOpenRef.current = effectiveForcesOpen
@@ -281,8 +290,9 @@ export function KnowledgeGraphSection({
   }, [searchQuery])
 
   useEffect(() => {
-    fullscreenRef.current = fullscreen
-  }, [fullscreen])
+    fullscreenRef.current = effectiveFullscreen
+    canFullscreenRef.current = canFullscreen
+  }, [effectiveFullscreen, canFullscreen])
 
   // Lazy engine accessors
   const getPhysics = useCallback((): KnowledgeGraphPhysics => {
@@ -314,6 +324,7 @@ export function KnowledgeGraphSection({
 
     const onChange = (e: MediaQueryListEvent): void => {
       reducedMotionRef.current = e.matches
+      setReducedMotion(e.matches)
       dirtyRef.current = true
     }
 
@@ -370,6 +381,7 @@ export function KnowledgeGraphSection({
       panX: -projected.sx,
       panY: -projected.sy,
     }
+    orbitInertiaRef.current = { vyaw: 0, vpitch: 0 }
     targetCameraRef.current = nextCam
     if (reducedMotionRef.current) {
       cameraRef.current = { ...nextCam }
@@ -393,8 +405,10 @@ export function KnowledgeGraphSection({
       if (isFirstLoadForProject) {
         setInitialLoading(true)
         setGraph(null)
+        selectedIdRef.current = null
         setSelectedNodeId(null)
         setLocalGraph(false)
+        setFullscreen(false)
         hasInitialFitRef.current = false
       } else {
         setRefreshing(true)
@@ -410,13 +424,18 @@ export function KnowledgeGraphSection({
         const built = buildKnowledgeGraph(record)
         hasLoadedProjectRef.current = projectId
         setGraph(built)
-        setSelectedNodeId((prev) => {
-          if (prev && built.nodeMap.has(prev)) return prev
+        if (built.nodes.length === 0) {
+          setFullscreen(false)
+        }
+        const prevSelectedId = selectedIdRef.current
+        if (prevSelectedId && !built.nodeMap.has(prevSelectedId)) {
+          selectedIdRef.current = null
+          setSelectedNodeId(null)
           setLocalGraph(false)
-          return null
-        })
+        }
       } catch (err) {
         if (fetchSeqRef.current !== reqId) return
+        setFullscreen(false)
         setError(
           err instanceof Error
             ? err.message
@@ -477,7 +496,9 @@ export function KnowledgeGraphSection({
 
   // Timelapse chronological playback timer
   useEffect(() => {
-    if (!timelapseActive || !graph) return undefined
+    if (!timelapseActive || !graph || !(expanded || effectiveFullscreen)) {
+      return undefined
+    }
     const total = graph.chronologicalNodeIds.length
     if (total === 0) return undefined
 
@@ -514,22 +535,23 @@ export function KnowledgeGraphSection({
     return () => {
       window.clearInterval(timer)
     }
-  }, [timelapseActive, graph])
+  }, [timelapseActive, graph, expanded, effectiveFullscreen])
 
-  // Lock document body scroll while fullscreen is active
+  // Lock document body scroll only while fullscreen overlay is actually rendered
   useEffect(() => {
-    if (!fullscreen || typeof document === 'undefined') return undefined
+    if (!effectiveFullscreen || typeof document === 'undefined') return undefined
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     return () => {
       document.body.style.overflow = prevOverflow
     }
-  }, [fullscreen])
+  }, [effectiveFullscreen])
 
   // Global keyboard shortcuts: F11 fullscreen + prioritized Escape step-back
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'F11') {
+        if (!canFullscreenRef.current) return
         e.preventDefault()
         setFullscreen((prev) => !prev)
         return
@@ -548,6 +570,7 @@ export function KnowledgeGraphSection({
         }
         if (selectedIdRef.current !== null) {
           e.preventDefault()
+          selectedIdRef.current = null
           setSelectedNodeId(null)
           setLocalGraph(false)
           return
@@ -565,16 +588,9 @@ export function KnowledgeGraphSection({
     }
   }, [])
 
-  const showLoadingSkeleton =
-    initialLoading && Boolean(projectId) && Boolean(effectiveToken)
-
   // Whether the interactive canvas viewport is mounted
   const isCanvasMounted = Boolean(
-    !showLoadingSkeleton &&
-      !error &&
-      graph &&
-      graph.nodes.length > 0 &&
-      (expanded || fullscreen),
+    canFullscreen && (expanded || effectiveFullscreen),
   )
 
   // Canvas ResizeObserver, pointer/wheel/key interactions, and single rAF loop
@@ -826,32 +842,32 @@ export function KnowledgeGraphSection({
       window.cancelAnimationFrame(loopState.rafId)
       resizeObserver.disconnect()
       detachInteractions()
+      viewportRef.current = { width: 0, height: 0, dpr: 1 }
     }
   }, [isCanvasMounted, getPhysics, getSpriteCache, fitCameraToNodes])
 
   // Toolbar & overlay action handlers
   const handleToggle3D = useCallback((): void => {
-    setMode3d((prev) => {
-      const next = !prev
-      const physics = getPhysics()
-      physics.setMode3D(next)
-      if (!next) {
-        setAutoSpin(false)
-        autoSpinRef.current = false
-        orbitInertiaRef.current = { vyaw: 0, vpitch: 0 }
-      }
-      const nodes = subgraphRef.current?.nodes ?? []
-      if (nodes.length > 0) {
-        fitCameraToNodes(
-          nodes,
-          next,
-          false,
-          next ? DEFAULT_YAW_3D : 0,
-          next ? DEFAULT_PITCH_3D : DEFAULT_CAMERA_2D.pitch,
-        )
-      }
-      return next
-    })
+    const next = !mode3dRef.current
+    mode3dRef.current = next
+    setMode3d(next)
+    const physics = getPhysics()
+    physics.setMode3D(next)
+    if (!next) {
+      autoSpinRef.current = false
+      setAutoSpin(false)
+      orbitInertiaRef.current = { vyaw: 0, vpitch: 0 }
+    }
+    const nodes = subgraphRef.current?.nodes ?? []
+    if (nodes.length > 0) {
+      fitCameraToNodes(
+        nodes,
+        next,
+        false,
+        next ? DEFAULT_YAW_3D : 0,
+        next ? DEFAULT_PITCH_3D : DEFAULT_CAMERA_2D.pitch,
+      )
+    }
   }, [getPhysics, fitCameraToNodes])
 
   const handleResetView = useCallback((): void => {
@@ -1112,7 +1128,7 @@ export function KnowledgeGraphSection({
       aria-label="Knowledge Graph"
       data-workspace-theme={theme}
       className={cn(
-        fullscreen
+        effectiveFullscreen
           ? 'fixed inset-0 z-50 flex flex-col bg-background'
           : 'relative rounded-xl border border-border bg-card shadow-xs',
       )}
@@ -1136,11 +1152,17 @@ export function KnowledgeGraphSection({
         refreshing={refreshing}
         forcesOpen={effectiveForcesOpen}
         onToggleForces={() => setForcesOpen((prev) => !prev)}
-        fullscreen={fullscreen}
+        fullscreen={effectiveFullscreen}
         onToggleFullscreen={() => setFullscreen((prev) => !prev)}
         expanded={expanded}
         onToggleExpanded={() => {
-          if (expanded) setForcesOpen(false)
+          if (expanded) {
+            setForcesOpen(false)
+            setTimelapseActive(false)
+            setTimelapseStep(null)
+            popInTimesRef.current.clear()
+            viewportRef.current = { width: 0, height: 0, dpr: 1 }
+          }
           onExpandedChange(!expanded)
         }}
       >
@@ -1157,12 +1179,14 @@ export function KnowledgeGraphSection({
         />
       </GraphToolbar>
 
-      {(expanded || fullscreen) && (
+      {(expanded || effectiveFullscreen) && (
         <div
           ref={canvasContainerRef}
           className={cn(
             'relative w-full overflow-hidden select-none',
-            fullscreen ? 'min-h-0 flex-1' : 'h-[540px] rounded-b-xl lg:h-[620px]',
+            effectiveFullscreen
+              ? 'min-h-0 flex-1'
+              : 'h-[540px] rounded-b-xl lg:h-[620px]',
           )}
         >
           <canvas
@@ -1207,6 +1231,7 @@ export function KnowledgeGraphSection({
             onYawDegChange={handleYawDegChange}
             onPitchDegChange={handlePitchDegChange}
             inspectorOpen={selectedNode !== null}
+            reducedMotion={reducedMotion}
           />
 
           <NodeInspectorDrawer

@@ -90,7 +90,7 @@ export function NodeInspectorDrawer({
   return (
     <aside
       aria-label={`Entity inspector: ${node.name}`}
-      className="absolute inset-y-0 right-0 z-20 flex w-80 max-w-full flex-col border-l border-border bg-card/95 text-card-foreground shadow-xl backdrop-blur-md animate-in duration-200 slide-in-from-right-4 sm:w-96"
+      className="absolute inset-y-0 right-0 z-20 flex w-80 max-w-full flex-col border-l border-border bg-card/95 text-card-foreground shadow-xl backdrop-blur-md animate-in duration-200 slide-in-from-right-4 motion-reduce:animate-none sm:w-96"
     >
       {/* Header */}
       <div className="shrink-0 border-b border-border/80 px-4 py-3">

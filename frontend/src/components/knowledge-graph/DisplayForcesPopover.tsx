@@ -40,7 +40,7 @@ export function DisplayForcesPopover({
   useEffect(() => {
     if (!open) return undefined
 
-    const handlePointerDown = (e: MouseEvent): void => {
+    const handlePointerDown = (e: PointerEvent): void => {
       const target = e.target as HTMLElement | null
       if (!target) return
       if (panelRef.current?.contains(target)) return
@@ -48,9 +48,9 @@ export function DisplayForcesPopover({
       onClose()
     }
 
-    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('pointerdown', handlePointerDown)
     return () => {
-      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('pointerdown', handlePointerDown)
     }
   }, [open, onClose])
 
@@ -85,7 +85,7 @@ export function DisplayForcesPopover({
           Color by
         </span>
         <div
-          role="radiogroup"
+          role="group"
           aria-label="Color entities by"
           className="grid grid-cols-2 gap-1 rounded-lg border border-border/70 bg-muted/45 p-1"
         >
@@ -95,8 +95,7 @@ export function DisplayForcesPopover({
               <button
                 key={option.value}
                 type="button"
-                role="radio"
-                aria-checked={active}
+                aria-pressed={active}
                 onClick={() => onColorModeChange(option.value)}
                 className={cn(
                   'rounded-md px-2 py-1 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',

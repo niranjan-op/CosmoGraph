@@ -23,6 +23,7 @@ export interface GraphOverlaysProps {
   onYawDegChange: (deg: number) => void
   onPitchDegChange: (deg: number) => void
   inspectorOpen?: boolean
+  reducedMotion?: boolean
 }
 
 interface LegendItem {
@@ -66,6 +67,7 @@ export function GraphOverlays({
   onYawDegChange,
   onPitchDegChange,
   inspectorOpen = false,
+  reducedMotion = false,
 }: GraphOverlaysProps): React.ReactElement {
   const rotateWheelRef = useRef<HTMLDivElement | null>(null)
   const tiltWheelRef = useRef<HTMLDivElement | null>(null)
@@ -96,7 +98,9 @@ export function GraphOverlays({
       const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX
       if (delta === 0) return
       const step = delta < 0 ? 10 : -10
-      onYawChangeRef.current(wrapDegrees(yawRef.current + step))
+      const next = wrapDegrees(yawRef.current + step)
+      yawRef.current = next
+      onYawChangeRef.current(next)
     }
 
     const handleTiltWheel = (e: WheelEvent): void => {
@@ -105,7 +109,9 @@ export function GraphOverlays({
       const delta = e.deltaY !== 0 ? e.deltaY : e.deltaX
       if (delta === 0) return
       const step = delta < 0 ? 6 : -6
-      onPitchChangeRef.current(clampTilt(pitchRef.current + step))
+      const next = clampTilt(pitchRef.current + step)
+      pitchRef.current = next
+      onPitchChangeRef.current(next)
     }
 
     rotateEl?.addEventListener('wheel', handleRotateWheel, { passive: false })
@@ -312,18 +318,30 @@ export function GraphOverlays({
             type="button"
             variant="outline"
             size="xs"
-            aria-pressed={autoSpin}
-            aria-label={autoSpin ? 'Stop turntable auto-spin' : 'Start turntable auto-spin'}
-            title="Toggle 3D turntable auto-spin (Space)"
+            disabled={reducedMotion}
+            aria-pressed={autoSpin && !reducedMotion}
+            aria-label={
+              reducedMotion
+                ? 'Turntable auto-spin disabled due to reduced motion preference'
+                : autoSpin
+                  ? 'Stop turntable auto-spin'
+                  : 'Start turntable auto-spin'
+            }
+            title={
+              reducedMotion
+                ? 'Auto-spin is disabled while reduced motion is enabled'
+                : 'Toggle 3D turntable auto-spin (Space)'
+            }
             onClick={onToggleAutoSpin}
             className={cn(
               autoSpin &&
+                !reducedMotion &&
                 'border-aurora-cyan/45 bg-aurora-cyan/15 text-foreground hover:bg-aurora-cyan/20',
             )}
           >
             <Rotate3dIcon
               data-icon="inline-start"
-              className={cn(autoSpin && 'text-aurora-cyan')}
+              className={cn(autoSpin && !reducedMotion && 'text-aurora-cyan')}
               aria-hidden="true"
             />
             <span>Spin</span>
