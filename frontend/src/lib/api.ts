@@ -201,28 +201,52 @@ export interface KnowledgeBaseStatsRecord {
   graph_status: 'synced' | 'ready' | string
 }
 
+export interface ProjectGraphSourceDocRecord {
+  doc_uuid: string
+  filename: string
+}
+
+export interface ProjectGraphEvidenceRecord {
+  kind: string
+  ref: string
+  doc_uuid: string | null
+  filename: string | null
+  excerpt: string | null
+}
+
+export interface ProjectGraphNodeRecord {
+  node_uuid: string
+  type: string
+  role: string | null
+  layer: string | null
+  name: string
+  summary: string | null
+  text: string | null
+  aliases: string[]
+  status: string | null
+  created_at?: string | null
+  updated_at?: string | null
+  source_docs?: ProjectGraphSourceDocRecord[]
+  evidence?: ProjectGraphEvidenceRecord[]
+}
+
+export interface ProjectGraphEdgeRecord {
+  edge_uuid: string
+  src_node: string
+  dst_node: string
+  type: string
+  kind: string | null
+  scope: string | null
+  aspects: string[]
+  status: string | null
+}
+
 export interface ProjectGraphRecord {
-  nodes: Array<{
-    node_uuid: string
-    type: string
-    role: string | null
-    layer: string | null
-    name: string
-    summary: string | null
-    text: string | null
-    aliases: string[]
-    status: string | null
-  }>
-  edges: Array<{
-    edge_uuid: string
-    src_node: string
-    dst_node: string
-    type: string
-    kind: string | null
-    scope: string | null
-    aspects: string[]
-    status: string | null
-  }>
+  nodes: ProjectGraphNodeRecord[]
+  edges: ProjectGraphEdgeRecord[]
+  total_nodes?: number
+  total_edges?: number
+  truncated?: boolean
 }
 
 export interface ConversationTraceStepApiRecord {
