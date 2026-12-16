@@ -1408,6 +1408,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
     let cancelled = false
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       void Promise.all([
         hasInFlightDocs || hasActiveJobs
           ? fetchProjectDocumentsApi(token, projectId).catch(() => null)
@@ -1478,7 +1479,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         .catch(() => {
           // Transient polling errors are retried automatically on the next tick
         })
-    }, 2500)
+    }, 4000)
 
     return () => {
       cancelled = true

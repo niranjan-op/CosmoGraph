@@ -183,7 +183,9 @@ async def global_daily_limit_middleware(request: Request, call_next):
         return await call_next(request)
     try:
         assert_not_shutdown_sync()
-        if get_session not in app.dependency_overrides:
+        # Only meter mutating API requests in Postgres; read-only GET polling (/jobs, /documents, etc.)
+        # still respects the circuit breaker above without burning DB connections or tripping the daily cap.
+        if request.method != "GET" and get_session not in app.dependency_overrides:
             try:
                 await consume_global_resource(
                     None,
