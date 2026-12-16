@@ -25,7 +25,10 @@ export interface GraphToolbarStats {
   visibleNodes: number
   visibleEdges: number
   componentCount: number
+  loadedNodes: number
   totalNodes: number
+  loadedEdges: number
+  totalEdges: number
   truncated: boolean
 }
 
@@ -144,9 +147,13 @@ export function GraphToolbar({
           <Badge
             variant="outline"
             className="border-amber-500/35 bg-amber-500/10 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-300"
-            title="Graph capped to the highest-connectivity entities for smooth performance"
+            title="Graph view is capped at 500 recent entities and 2,000 links for smooth interactive performance."
           >
-            Showing top {stats.totalNodes}
+            {stats.loadedNodes < stats.totalNodes
+              ? `Showing ${stats.loadedNodes} of ${stats.totalNodes}`
+              : stats.loadedEdges < stats.totalEdges
+                ? `Showing ${stats.loadedEdges} of ${stats.totalEdges} links`
+                : `Showing ${stats.loadedNodes} entities`}
           </Badge>
         )}
       </div>

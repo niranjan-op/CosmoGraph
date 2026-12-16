@@ -536,7 +536,7 @@ export function attachGraphInteractions(
 
     if (e.code === 'Space') {
       e.preventDefault();
-      if (!e.repeat) {
+      if (!e.repeat && !hooks.isReducedMotion()) {
         hooks.setAutoSpin(!hooks.getAutoSpin());
         hooks.onActivity();
       }

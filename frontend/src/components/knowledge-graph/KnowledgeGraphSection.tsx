@@ -550,6 +550,13 @@ export function KnowledgeGraphSection({
   // Global keyboard shortcuts: F11 fullscreen + prioritized Escape step-back
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent): void => {
+      if (
+        e.defaultPrevented ||
+        document.querySelector('[data-slot="dialog-content"]')
+      ) {
+        return
+      }
+
       if (e.key === 'F11') {
         if (!canFullscreenRef.current) return
         e.preventDefault()
@@ -986,7 +993,10 @@ export function KnowledgeGraphSection({
       visibleNodes: visibleSubgraph?.nodes.length ?? 0,
       visibleEdges: visibleSubgraph?.directedEdges.length ?? 0,
       componentCount: visibleSubgraph?.componentCount ?? 0,
+      loadedNodes: graph?.nodes.length ?? 0,
       totalNodes: graph?.totalNodes ?? 0,
+      loadedEdges: graph?.directedEdges.length ?? 0,
+      totalEdges: graph?.totalEdges ?? 0,
       truncated: graph?.truncated ?? false,
     }),
     [visibleSubgraph, graph],

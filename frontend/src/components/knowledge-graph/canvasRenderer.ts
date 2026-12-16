@@ -28,6 +28,8 @@ const AMBIENT_AMPLITUDE_PX = 2.0;
 const LABEL_MAX_CHARS = 22;
 const POP_IN_DURATION_SEC = 0.45;
 const POP_IN_START_SCALE = 1.45;
+const CANVAS_FONT_FAMILY =
+  "'Geist Variable', 'Geist', ui-sans-serif, system-ui, sans-serif";
 
 export interface ProjectedPoint {
   sx: number;
@@ -804,7 +806,7 @@ export function renderGraphFrame(
           ctx.strokeStyle = hexToRgba(highlightHex, 0.45);
           ctx.stroke();
 
-          ctx.font = '500 9.5px "Geist", system-ui, -apple-system, sans-serif';
+          ctx.font = `500 9.5px ${CANVAS_FONT_FAMILY}`;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillStyle = palette.textMuted;
@@ -943,8 +945,8 @@ export function renderGraphFrame(
 
     ctx.save();
     ctx.font = label.priority
-      ? '600 11.5px "Geist", system-ui, -apple-system, sans-serif'
-      : '500 10.5px "Geist", system-ui, -apple-system, sans-serif';
+      ? `600 11.5px ${CANVAS_FONT_FAMILY}`
+      : `500 10.5px ${CANVAS_FONT_FAMILY}`;
 
     const depthAlpha = mode3d
       ? 0.5 + 0.48 * (DEPTH_BUCKET_OPACITIES[label.depthBucket] ?? 1.0)
