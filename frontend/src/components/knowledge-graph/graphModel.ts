@@ -313,7 +313,7 @@ export function buildKnowledgeGraph(record: ProjectGraphRecord): BuiltKnowledgeG
 
     const node: GraphNode = {
       id: raw.node_uuid,
-      name: trimmedName ? raw.name : 'Untitled',
+      name: trimmedName || 'Untitled',
       type: raw.type,
       role: raw.role ?? null,
       layer: raw.layer ?? null,
@@ -499,10 +499,10 @@ export function computeVisibleSubgraph(
   opts: SubgraphFilterOptions,
 ): VisibleSubgraph {
   let candidateIds: Set<string>;
-  if (opts.timelapseLimit !== null) {
+  if (opts.timelapseLimit !== null && Number.isFinite(opts.timelapseLimit)) {
     const limit = Math.max(
       0,
-      Math.min(opts.timelapseLimit, graph.chronologicalNodeIds.length),
+      Math.min(Math.floor(opts.timelapseLimit), graph.chronologicalNodeIds.length),
     );
     candidateIds = new Set(graph.chronologicalNodeIds.slice(0, limit));
   } else {

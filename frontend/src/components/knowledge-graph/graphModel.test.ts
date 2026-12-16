@@ -70,6 +70,22 @@ describe('buildKnowledgeGraph', () => {
     assert.equal(graph.truncated, false);
   });
 
+  it('handles a single isolated node with zero edges', () => {
+    const graph = buildKnowledgeGraph({
+      nodes: [makeNode('solo', { name: '  Solo Entity  ' })],
+      edges: [],
+    });
+    assert.equal(graph.nodes.length, 1);
+    assert.equal(graph.componentCount, 0);
+    const solo = graph.nodeMap.get('solo')!;
+    assert.equal(solo.name, 'Solo Entity');
+    assert.equal(solo.degree, 0);
+    assert.equal(solo.tier, 3);
+    assert.equal(solo.cluster, -1);
+    assert.equal(solo.community, -1);
+    assert.ok(Number.isFinite(solo.x) && Number.isFinite(solo.y) && Number.isFinite(solo.z));
+  });
+
   it('deduplicates nodes by node_uuid and falls back to Untitled for blank names', () => {
     const record: ProjectGraphRecord = {
       nodes: [
@@ -216,37 +232,32 @@ describe('buildKnowledgeGraph', () => {
     assert.equal(big.nodeMap.get('o1')?.tier, 3);
   });
 
-  it('computes deterministic topic communities and topicNames via label propagation', () => {
-    // Two dense cliques connected by a weak bridge edge
-    const record: ProjectGraphRecord = {
-      nodes: [
-        makeNode('a1', { name: 'Alpha Lead' }),
-        makeNode('a2', { name: 'Alpha Two' }),
-        makeNode('a3', { name: 'Alpha Three' }),
-        makeNode('a4', { name: 'Alpha Four' }),
-        makeNode('b1', { name: 'Beta Lead' }),
-        makeNode('b2', { name: 'Beta Two' }),
-        makeNode('b3', { name: 'Beta Three' }),
-        makeNode('b4', { name: 'Beta Four' }),
-        makeNode('orphan', { name: 'Lone' }),
-      ],
-      edges: [
-        makeEdge('ea12', 'a1', 'a2'),
-        makeEdge('ea13', 'a1', 'a3'),
-        makeEdge('ea14', 'a1', 'a4'),
-        makeEdge('ea23', 'a2', 'a3'),
-        makeEdge('ea24', 'a2', 'a4'),
-        makeEdge('ea34', 'a3', 'a4'),
-        makeEdge('eb12', 'b1', 'b2'),
-        makeEdge('eb13', 'b1', 'b3'),
-        makeEdge('eb14', 'b1', 'b4'),
-        makeEdge('eb23', 'b2', 'b3'),
-        makeEdge('eb24', 'b2', 'b4'),
-        makeEdge('eb34', 'b3', 'b4'),
-        makeEdge('bridge', 'a4', 'b4'),
-      ],
-    };
+  it('keeps two 5-node cliques linked through a central dense hub in distinct topic communities', () => {
+    const cliqueA = ['a1', 'a2', 'a3', 'a4', 'a5'];
+    const cliqueB = ['b1', 'b2', 'b3', 'b4', 'b5'];
+    const nodes = [
+      makeNode('hub', { name: 'Central Hub' }),
+      ...cliqueA.map((id) => makeNode(id, { name: `Alpha ${id}` })),
+      ...cliqueB.map((id) => makeNode(id, { name: `Beta ${id}` })),
+      makeNode('orphan', { name: 'Lone' }),
+    ];
 
+    const edges = [];
+    let edgeCounter = 0;
+    for (let i = 0; i < cliqueA.length; i++) {
+      for (let j = i + 1; j < cliqueA.length; j++) {
+        edges.push(makeEdge(`ea-${edgeCounter++}`, cliqueA[i], cliqueA[j]));
+      }
+      edges.push(makeEdge(`eh-a-${i}`, 'hub', cliqueA[i]));
+    }
+    for (let i = 0; i < cliqueB.length; i++) {
+      for (let j = i + 1; j < cliqueB.length; j++) {
+        edges.push(makeEdge(`eb-${edgeCounter++}`, cliqueB[i], cliqueB[j]));
+      }
+      edges.push(makeEdge(`eh-b-${i}`, 'hub', cliqueB[i]));
+    }
+
+    const record: ProjectGraphRecord = { nodes, edges };
     const g1 = buildKnowledgeGraph(record);
     const g2 = buildKnowledgeGraph({
       nodes: [...record.nodes].reverse(),
@@ -254,11 +265,24 @@ describe('buildKnowledgeGraph', () => {
     });
 
     assert.equal(g1.nodeMap.get('orphan')?.community, -1);
-    for (const node of g1.nodes) {
-      const other = g2.nodeMap.get(node.id)!;
-      assert.equal(node.community, other.community);
+    assert.equal(g1.nodeMap.get('hub')?.tier, 0);
+
+    const communityA = g1.nodeMap.get('a1')!.community;
+    const communityB = g1.nodeMap.get('b1')!.community;
+    assert.ok(communityA >= 0);
+    assert.ok(communityB >= 0);
+    assert.notEqual(communityA, communityB);
+    assert.ok(g1.topicNames.size >= 2);
+
+    for (const id of cliqueA) {
+      assert.equal(g1.nodeMap.get(id)?.community, communityA);
     }
-    assert.ok(g1.topicNames.size >= 1);
+    for (const id of cliqueB) {
+      assert.equal(g1.nodeMap.get(id)?.community, communityB);
+    }
+    for (const node of g1.nodes) {
+      assert.equal(node.community, g2.nodeMap.get(node.id)!.community);
+    }
     for (const [commId, name] of g1.topicNames.entries()) {
       assert.ok(commId >= 0);
       assert.ok(name.length > 0);
