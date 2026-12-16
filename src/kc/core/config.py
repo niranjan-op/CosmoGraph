@@ -44,7 +44,7 @@ class Settings(DbSettings):
     global_daily_web_searches: int = 150
     global_daily_worker_runs: int = 100
     global_daily_worker_seconds: int = 3600
-    global_daily_api_requests: int = 5000
+    global_daily_api_requests: int = 50000
     global_daily_exports: int = 100
 
     # App-wide daily USD spend cap & conservative per-service unit cost estimates
