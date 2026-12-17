@@ -5978,7 +5978,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   {/* Bottom Prompt Composer (Gemini/ChatGPT-style Tools menu + Deep Research suite selector) */}
                   <ChatComposer
                     variant="docked"
-                    onOpenGraphView={() => handleSelectWorkspaceView('graph')}
                     theme={store.theme}
                     composerFileInputRef={composerFileInputRef}
                     promptInput={promptInput}
