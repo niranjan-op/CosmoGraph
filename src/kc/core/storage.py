@@ -1,4 +1,5 @@
 import asyncio
+import io
 import socket
 from pathlib import Path
 from urllib.parse import urlparse
@@ -151,3 +152,7 @@ async def download_file(path: str) -> bytes:
 
 async def upload_file(file: UploadFile, path: str):
     await asyncio.to_thread(_upload_sync, file.file, file.content_type, path)
+
+
+async def upload_bytes(data: bytes, content_type: str, path: str) -> None:
+    await asyncio.to_thread(_upload_sync, io.BytesIO(data), content_type, path)

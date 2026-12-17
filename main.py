@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal, NoReturn
@@ -14,6 +15,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     Query,
@@ -33,7 +35,7 @@ from src.kc.core.db import SessionLocal, engine, get_session
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import allowed_models_for_set
 from src.kc.core.rate_limit import query_rate_limiter
-from src.kc.core.storage import upload_file
+from src.kc.core.storage import download_file, upload_bytes, upload_file
 from src.kc.core.trigger import trigger_worker
 from src.kc.modules.artifacts.service import (
     add_artifact_to_knowledge_base,
@@ -93,7 +95,10 @@ from src.kc.modules.graph.proposals import (
     approve_graph_proposal,
     propose_from_conversation,
 )
-from src.kc.modules.graph.read_tools import _is_node_allowed, invalidate_allowed_nodes_cache
+from src.kc.modules.graph.read_tools import (
+    _is_node_allowed,
+    invalidate_allowed_nodes_cache,
+)
 from src.kc.modules.graph.sync import purge_project_from_aura, sync_project_to_aura
 from src.kc.modules.ingestion.parsers.parse import (
     enqueue_job,
@@ -110,9 +115,17 @@ from src.kc.modules.research.service import (
     ResearchQuotaError,
     create_run,
     detached_research_runner,
+)
+from src.kc.modules.research.service import (
     get_run as get_research_run,
+)
+from src.kc.modules.research.service import (
     list_runs as list_research_runs,
+)
+from src.kc.modules.research.service import (
     respond as respond_research_run,
+)
+from src.kc.modules.research.service import (
     stop_run as stop_research_run,
 )
 from src.kc.modules.usage.budget import (
@@ -128,6 +141,18 @@ from src.kc.modules.usage.service import (
     get_user_usage_summary,
     refund_usage_event,
     upsert_search_limits,
+)
+from src.kc.modules.vault.importer import VaultArchiveError, validate_and_read_vault_zip
+from src.kc.modules.vault.jobs import (
+    launch_detached_vault_export_job,
+    launch_detached_vault_import_job,
+    vault_task_registry,
+)
+from src.kc.modules.vault.schema import (
+    MAX_VAULT_ZIP_BYTES,
+    VAULT_GENERATOR_PROMPT,
+    VAULT_SCHEMA_VERSION,
+    stage_progress,
 )
 from src.kc.modules.websearch.service import WebSearchRestrictedError
 
@@ -148,6 +173,7 @@ async def lifespan(app: FastAPI):
     await chat_turn_manager.shutdown()
     await detached_research_runner.shutdown()
     await artifact_task_registry.shutdown()
+    await vault_task_registry.shutdown()
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -1216,6 +1242,8 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
             pass
     elif row["type"] == "artifact":
         artifact_task_registry.cancel(str(job_uuid))
+    elif row["type"] in ("vault_export", "vault_import"):
+        vault_task_registry.cancel(str(job_uuid))
     await session.commit()
     return updated
 
@@ -3069,3 +3097,342 @@ async def promote_artifact_to_kb(
     except Exception as exc:  # noqa: BLE001
         await session.rollback()
         _raise_domain_http_error(exc)
+
+
+# ---------------------------------------------------------------------------
+# Project State Vault (Export, Import & Preset Generator Prompt — kc.vault.v1)
+# ---------------------------------------------------------------------------
+
+
+class VaultExportRequest(BaseModel):
+    include_ai_synthesis: bool = True
+    include_research: bool = True
+    include_conversations: bool = False
+    mode: Literal["managed", "byok"] = "managed"
+    model: str | None = Field(default=None, max_length=120)
+    base_url: str | None = Field(default=None, max_length=500)
+
+
+def _sanitize_vault_result(raw_result: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_result, dict):
+        return None
+    return {k: v for k, v in raw_result.items() if k != "storage_path"}
+
+
+def _serialize_vault_job(row: dict[str, Any], job_type: str) -> dict[str, Any]:
+    raw_payload = row.get("payload")
+    if isinstance(raw_payload, str):
+        try:
+            raw_payload = json.loads(raw_payload)
+        except ValueError:
+            raw_payload = {}
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    status = str(row.get("status") or "queued")
+    stage = str(row.get("stage") or "queued")
+    pct, label = stage_progress(job_type, stage, status)
+    out: dict[str, Any] = {
+        "job_id": str(row["job_id"]),
+        "project_uuid": str(row["project_uuid"]),
+        "type": job_type,
+        "status": status,
+        "stage": stage,
+        "stage_label": label,
+        "progress": pct,
+        "error": row.get("error"),
+        "result": _sanitize_vault_result(payload.get("result")),
+        "created_at": _format_iso_ts(row.get("created_at")),
+        "started_at": _format_iso_ts(row.get("started_at")),
+        "finished_at": _format_iso_ts(row.get("finished_at")),
+    }
+    if job_type == "vault_export":
+        out["include_ai_synthesis"] = bool(payload.get("include_ai_synthesis", True))
+    return out
+
+
+@app.get("/vault/generator-prompt")
+async def get_vault_generator_prompt(user: CurrentUser):
+    """Return the preset prompt instructing external LLMs / coding agents to build a CosmoGraph vault."""
+    _ = user
+    return {
+        "schema": VAULT_SCHEMA_VERSION,
+        "title": "CosmoGraph Vault Generator Prompt",
+        "prompt": VAULT_GENERATOR_PROMPT,
+    }
+
+
+@app.post("/projects/{project_uuid}/exports/vault", status_code=202)
+async def start_project_vault_export(
+    project_uuid: uuid.UUID,
+    body: VaultExportRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    """Start an asynchronous Project State Vault `.zip` export job with staged progress tracking."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    clean_byok = (x_llm_api_key or "").strip() or None
+    if body.mode == "byok" and body.include_ai_synthesis and not clean_byok:
+        raise HTTPException(
+            400,
+            "BYOK mode with AI synthesis requires an X-LLM-Api-Key header.",
+        )
+
+    try:
+        if hasattr(session, "execute"):
+            await consume_global_resource(
+                session,
+                kind="doc_export",
+                amount=1,
+                cap=settings.global_daily_exports,
+                cost_micros=usd_to_micros(settings.cost_per_export_usd),
+            )
+        has_secret = bool(clean_byok)
+        use_queue_worker = (not has_secret) and body.mode == "managed" and _has_background_worker()
+        job_payload = {
+            "include_ai_synthesis": body.include_ai_synthesis,
+            "include_research": body.include_research,
+            "include_conversations": body.include_conversations,
+            "mode": body.mode,
+            "model": body.model,
+            "base_url": body.base_url,
+        }
+        initial_stage = "queued" if use_queue_worker else "collecting_state"
+        job_id = await enqueue_job(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            job_type="vault_export",
+            payload=job_payload,
+            initial_status="queued" if use_queue_worker else "running",
+            locked_by=None if use_queue_worker else "api-detached",
+            stage=initial_stage,
+        )
+        await session.commit()
+        if use_queue_worker:
+            await trigger_worker()
+        elif job_id:
+            launch_detached_vault_export_job(
+                job_id=job_id,
+                project_uuid=str(project_uuid),
+                user_uuid=str(user["user_uuid"]),
+                include_ai_synthesis=body.include_ai_synthesis,
+                include_research=body.include_research,
+                include_conversations=body.include_conversations,
+                mode=body.mode,
+                byok_api_key=clean_byok,
+                base_url=body.base_url,
+                model=body.model,
+            )
+        pct, label = stage_progress("vault_export", initial_stage, "queued" if use_queue_worker else "running")
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued" if use_queue_worker else "running",
+                "stage": initial_stage,
+                "stage_label": label,
+                "progress": pct,
+                "include_ai_synthesis": body.include_ai_synthesis,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/exports/vault/{job_id}")
+async def get_project_vault_export_status(
+    project_uuid: uuid.UUID,
+    job_id: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    """Poll staged progress and completion metadata for a Project State Vault export job."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT job_id, project_uuid, type, status, stage, error, payload,
+                       created_at, started_at, finished_at
+                FROM jobs
+                WHERE job_id = :jid AND project_uuid = :p AND type = 'vault_export'
+                """
+            ),
+            {"jid": str(job_id), "p": str(project_uuid)},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Vault export job not found")
+    return _serialize_vault_job(dict(row), "vault_export")
+
+
+@app.get("/projects/{project_uuid}/exports/vault/{job_id}/download")
+async def download_project_vault_export(
+    project_uuid: uuid.UUID,
+    job_id: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    """Stream the completed Project State Vault `.zip` archive."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT job_id, project_uuid, status, payload
+                FROM jobs
+                WHERE job_id = :jid AND project_uuid = :p AND type = 'vault_export'
+                """
+            ),
+            {"jid": str(job_id), "p": str(project_uuid)},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Vault export job not found")
+    if row.get("status") != "succeeded":
+        raise HTTPException(409, "Vault export is not ready for download yet")
+
+    raw_payload = row.get("payload")
+    if isinstance(raw_payload, str):
+        try:
+            raw_payload = json.loads(raw_payload)
+        except ValueError:
+            raw_payload = {}
+    result_obj = (raw_payload or {}).get("result") if isinstance(raw_payload, dict) else None
+    if not isinstance(result_obj, dict):
+        raise HTTPException(404, "Vault export file metadata missing")
+
+    storage_path = str(result_obj.get("storage_path") or "")
+    expected_prefix = f"exports/{project_uuid}/{job_id}/"
+    if not storage_path.startswith(expected_prefix):
+        raise HTTPException(404, "Vault export file not found")
+    filename = str(result_obj.get("filename") or "project-vault.zip").replace('"', "")
+    try:
+        zip_bytes = await download_file(storage_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "Vault export file is no longer available") from exc
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/projects/{project_uuid}/imports/vault", status_code=202)
+async def start_project_vault_import(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    file: Annotated[UploadFile, File(...)],
+    mode: Annotated[Literal["managed", "byok"], Form()] = "managed",
+    model: Annotated[str | None, Form()] = None,
+    base_url: Annotated[str | None, Form()] = None,
+    x_llm_api_key: Annotated[str | None, Header()] = None,
+):
+    """Upload a CosmoGraph or external Markdown Vault `.zip` and start an async staged import job."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    raw_name = (file.filename or "").strip()
+    if not raw_name.lower().endswith(".zip"):
+        raise HTTPException(400, "Vault import requires a .zip archive")
+
+    data = await file.read(MAX_VAULT_ZIP_BYTES + 1)
+    if not data:
+        raise HTTPException(400, "Uploaded vault archive is empty")
+    if len(data) > MAX_VAULT_ZIP_BYTES:
+        raise HTTPException(
+            413,
+            f"Vault archive exceeds maximum size ({MAX_VAULT_ZIP_BYTES // (1024 * 1024)} MB)",
+        )
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        raise HTTPException(400, "Uploaded file is not a valid ZIP archive")
+    try:
+        validate_and_read_vault_zip(data)
+    except VaultArchiveError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    clean_byok = (x_llm_api_key or "").strip() or None
+    upload_id = str(uuid.uuid4())
+    storage_path = f"imports/{project_uuid}/{upload_id}/upload.zip"
+    try:
+        await upload_bytes(data, "application/zip", storage_path)
+        has_secret = bool(clean_byok)
+        use_queue_worker = (not has_secret) and mode == "managed" and _has_background_worker()
+        job_payload = {
+            "storage_path": storage_path,
+            "filename": raw_name[:200],
+            "mode": mode,
+            "model": model,
+            "base_url": base_url,
+        }
+        initial_stage = "queued" if use_queue_worker else "validating_archive"
+        job_id = await enqueue_job(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            job_type="vault_import",
+            payload=job_payload,
+            initial_status="queued" if use_queue_worker else "running",
+            locked_by=None if use_queue_worker else "api-detached",
+            stage=initial_stage,
+        )
+        await session.commit()
+        if use_queue_worker:
+            await trigger_worker()
+        elif job_id:
+            launch_detached_vault_import_job(
+                job_id=job_id,
+                project_uuid=str(project_uuid),
+                user_uuid=str(user["user_uuid"]),
+                storage_path=storage_path,
+                mode=mode,
+                byok_api_key=clean_byok,
+                base_url=base_url,
+                model=model,
+            )
+        pct, label = stage_progress("vault_import", initial_stage, "queued" if use_queue_worker else "running")
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued" if use_queue_worker else "running",
+                "stage": initial_stage,
+                "stage_label": label,
+                "progress": pct,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/imports/vault/{job_id}")
+async def get_project_vault_import_status(
+    project_uuid: uuid.UUID,
+    job_id: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    """Poll staged progress and completion counts for a Project State Vault import job."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT job_id, project_uuid, type, status, stage, error, payload,
+                       created_at, started_at, finished_at
+                FROM jobs
+                WHERE job_id = :jid AND project_uuid = :p AND type = 'vault_import'
+                """
+            ),
+            {"jid": str(job_id), "p": str(project_uuid)},
+        )
+    ).mappings().first()
+    if row is None:
+        raise HTTPException(404, "Vault import job not found")
+    return _serialize_vault_job(dict(row), "vault_import")

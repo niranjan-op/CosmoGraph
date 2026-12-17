@@ -206,6 +206,15 @@ async def enqueue_job(
     return str(jid) if jid is not None else None
 
 
+def _sanitize_job_payload(raw_payload: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_payload, dict):
+        return None
+    cleaned = {k: v for k, v in raw_payload.items() if k != "storage_path"}
+    if isinstance(cleaned.get("result"), dict):
+        cleaned["result"] = {k: v for k, v in cleaned["result"].items() if k != "storage_path"}
+    return cleaned
+
+
 def _serialize_job_row(row: Any) -> dict[str, Any]:
     return {
         "job_id": str(row["job_id"]),
@@ -218,7 +227,7 @@ def _serialize_job_row(row: Any) -> dict[str, Any]:
         "attempts": int(row.get("attempts") or 0),
         "max_attempts": int(row.get("max_attempts") or 3),
         "error": row.get("error"),
-        "payload": row.get("payload") if isinstance(row.get("payload"), dict) else None,
+        "payload": _sanitize_job_payload(row.get("payload")),
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         "started_at": row["started_at"].isoformat() if row.get("started_at") else None,
         "finished_at": row["finished_at"].isoformat() if row.get("finished_at") else None,
@@ -268,6 +277,26 @@ async def _mark_docs_failed(session, rows):
         await session.execute(text(
             "UPDATE documents SET status = 'failed', error = :e WHERE doc_uuid = :d"),
             {"e": error, "d": doc_uuid})
+
+
+async def mark_failed_terminal(job_id, error: str) -> None:
+    """Mark a detached or non-retryable job as terminally `failed` (never requeuing it for a worker)."""
+    async with SessionLocal() as session:
+        await session.execute(
+            text(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    finished_at = now(),
+                    locked_by = NULL,
+                    locked_until = NULL,
+                    error = :e
+                WHERE job_id = :j
+                """
+            ),
+            {"j": job_id, "e": error},
+        )
+        await session.commit()
 
 
 async def fail(job_id, error: str):

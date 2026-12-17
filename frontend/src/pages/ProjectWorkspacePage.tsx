@@ -43,6 +43,7 @@ import { BrandGlyph } from '../components/patterns/GraphPatterns'
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
+import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
 import { PasswordInput } from '../components/shared/PasswordInput'
 import {
   Attachment,
@@ -892,6 +893,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   // Collaborators dialog state
   const [collabDialogOpen, setCollabDialogOpen] = useState(false)
+  const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
   const [inviteEmail, setInviteEmail] = useState('')
   const [inviteRole, setInviteRole] = useState<InviteRole>('edit')
   const [inviteError, setInviteError] = useState<string | null>(null)
@@ -3664,8 +3666,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
           </div>
         </div>
 
-        {/* Right Header Controls: Knowledge Base, Manage Access Dialog, Workspace Settings Dialog, Theme Toggle, Sources Sidebar Toggle */}
+        {/* Right Header Controls: Project Vault, Knowledge Base, Manage Access Dialog, Workspace Settings Dialog, Theme Toggle, Sources Sidebar Toggle */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setVaultDialogOpen(true)}
+            title="Export or import compressed project state vault"
+            data-testid="kc-open-vault-dialog-btn"
+          >
+            <DownloadIcon data-icon="inline-start" />
+            <span className="hidden lg:inline">Vault</span>
+          </Button>
+
           <Button
             type="button"
             variant="outline"
@@ -7242,6 +7256,36 @@ export function ProjectWorkspacePage(): React.ReactElement {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ProjectVaultDialog
+        open={vaultDialogOpen}
+        onOpenChange={setVaultDialogOpen}
+        projectUuid={project.project_uuid}
+        projectName={project.name}
+        initialTab="export"
+        canImport={project.role !== 'view'}
+        executionMode={executionMode}
+        selectedModel={selectedModel}
+        byokApiKey={executionMode === 'byok' ? getLlmByokKey() : null}
+        theme={store.theme}
+        onImported={async () => {
+          const token = getEffectiveIdToken(user?.idToken)
+          if (!token) return
+          const synced = await syncProjectWorkspaceData(token, project.project_uuid)
+          if (!synced) return
+          setStore((prev) => {
+            const next = {
+              ...prev,
+              documents: [
+                ...synced.documents,
+                ...prev.documents.filter((d) => d.project_uuid !== project.project_uuid),
+              ],
+            }
+            saveWorkspaceState(next)
+            return next
+          })
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}
