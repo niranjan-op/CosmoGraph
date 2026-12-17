@@ -1,22 +1,17 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
+import { usePanelRef } from 'react-resizable-panels'
 import {
   ArrowLeftIcon,
   BookOpenIcon,
-  ChevronDownIcon,
   CpuIcon,
   DatabaseIcon,
   DownloadIcon,
-  EyeIcon,
-  FileCodeIcon,
-  FileSpreadsheetIcon,
   FileTextIcon,
   FolderKanbanIcon,
   GlobeIcon,
-  ImageIcon,
   LayersIcon,
   LockIcon,
-  MessageSquarePlusIcon,
   MoonIcon,
   MoreHorizontalIcon,
   MoreVerticalIcon,
@@ -25,16 +20,13 @@ import {
   PanelRightCloseIcon,
   PanelRightOpenIcon,
   PencilIcon,
-  PlusIcon,
   SearchCheckIcon,
-  SearchIcon,
   SettingsIcon,
   Share2Icon,
   SparklesIcon,
   SunIcon,
   Trash2Icon,
   TriangleAlertIcon,
-  UploadIcon,
   UserPlusIcon,
   UsersIcon,
   XIcon,
@@ -45,6 +37,23 @@ import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
 import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
 import { PasswordInput } from '../components/shared/PasswordInput'
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from '../components/ui/resizable'
+import {
+  WorkspaceLeftPane,
+  type LeftPaneMode,
+} from '../components/workspace/WorkspaceLeftPane'
+import { WorkspaceModeNav } from '../components/workspace/WorkspaceModeNav'
+import { WorkspaceProjectHub } from '../components/workspace/WorkspaceProjectHub'
+import { WorkspaceRightPane } from '../components/workspace/WorkspaceRightPane'
+import {
+  getWorkspacePaneLayoutStorageKey,
+  loadWorkspacePaneLayout,
+  saveWorkspacePaneLayout,
+} from '../components/workspace/workspaceHelpers'
 import {
   Attachment,
   AttachmentGroup,
@@ -101,7 +110,6 @@ import {
   EmptyContent,
   EmptyDescription,
   EmptyHeader,
-  EmptyMedia,
   EmptyTitle,
 } from '../components/ui/empty'
 import {
@@ -143,6 +151,7 @@ import {
   SheetContent,
   SheetTitle,
 } from '../components/ui/sheet'
+import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
 import { useMediaQuery } from '../hooks/use-media-query'
 import {
@@ -165,7 +174,6 @@ import {
 import { useAuth } from '../lib/auth'
 import {
   ApiError,
-  SUPPORTED_EXTENSIONS,
   addArtifactToKbApi,
   cancelConversationMessageApi,
   cancelJobApi,
@@ -190,10 +198,12 @@ import {
   fetchProjectArtifactsApi,
   fetchProjectDocumentsApi,
   fetchProjectJobsApi,
+  fetchProjectSummaryApi,
   fetchResearchRunApi,
   fetchUsageSummaryApi,
   getEffectiveIdToken,
   listResearchRunsApi,
+  refreshProjectSummaryApi,
   respondResearchRunApi,
   resumeConversationMessageStreamApi,
   stopResearchRunApi,
@@ -269,17 +279,6 @@ import {
   type ModelSuiteId,
 } from '../lib/modelCatalog'
 import { cn } from '../lib/utils'
-
-const WELCOME_GREETINGS = [
-  (name: string) => `Hi${name ? `, ${name}` : ''} — I'm Rustin AI. What's on your mind?`,
-  (name: string) => `Ready when you are${name ? `, ${name}` : ''}. Chat freely or explore your documents with Rustin AI.`,
-  (name: string) => `Good to see you${name ? `, ${name}` : ''}. Want to think through an idea or dissect your sources?`,
-  (name: string) => `Rustin AI is standing by${name ? `, ${name}` : ''}. Where shall we begin?`,
-  () => `Ask anything, brainstorm freely, or trace connections across your workspace.`,
-  (name: string) => `Welcome back${name ? `, ${name}` : ''}. Let's connect the dots together.`,
-  (name: string) => `How can Rustin AI help you think, draft, or analyze today${name ? `, ${name}` : ''}?`,
-  (name: string) => `Your workspace is ready${name ? `, ${name}` : ''}. Talk through a problem or dive into your files.`,
-]
 
 interface AgentOrbProps {
   styleType: AgentOrbStyle
@@ -423,51 +422,6 @@ function AgentResponseOrbAvatar({
   )
 }
 
-function ResponsiveSidePanel({
-  side,
-  isDesktop,
-  desktopOpen,
-  mobileOpen,
-  onMobileOpenChange,
-  title,
-  theme,
-  asideClassName,
-  children,
-}: {
-  side: 'left' | 'right'
-  isDesktop: boolean
-  desktopOpen: boolean
-  mobileOpen: boolean
-  onMobileOpenChange: (open: boolean) => void
-  title: string
-  theme: 'dark' | 'light'
-  asideClassName: string
-  children: React.ReactNode
-}): React.ReactElement | null {
-  if (isDesktop) {
-    if (!desktopOpen) return null
-    return (
-      <aside aria-label={title} className={asideClassName}>
-        {children}
-      </aside>
-    )
-  }
-  return (
-    <Sheet open={mobileOpen} onOpenChange={onMobileOpenChange}>
-      <SheetContent
-        side={side}
-        data-workspace-theme={theme}
-        className="flex w-[min(21rem,90dvw)] max-w-[90dvw] flex-col gap-0 border-border bg-sidebar p-0 text-sidebar-foreground"
-      >
-        <SheetTitle className="sr-only">{title}</SheetTitle>
-        <div className="pb-safe flex min-h-0 flex-1 flex-col pt-10">
-          {children}
-        </div>
-      </SheetContent>
-    </Sheet>
-  )
-}
-
 function formatCompactNumber(value: number): string {
   if (!Number.isFinite(value)) return '0'
   if (Math.abs(value) >= 1_000_000) {
@@ -508,10 +462,35 @@ function formatUsageWindowLabel(windowName: string): string {
   }
 }
 
+const LazyKnowledgeGraphSection = React.lazy(
+  () => import('../components/knowledge-graph/KnowledgeGraphSection'),
+)
+
 export function ProjectWorkspacePage(): React.ReactElement {
   const { projectId } = useParams<{ projectId: string }>()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const { user } = useAuth()
+
+  const activeWorkspaceView: 'workspace' | 'graph' =
+    searchParams.get('view') === 'graph' ? 'graph' : 'workspace'
+  const handleSelectWorkspaceView = useCallback(
+    (view: 'workspace' | 'graph'): void => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          if (view === 'graph') {
+            next.set('view', 'graph')
+          } else {
+            next.delete('view')
+          }
+          return next
+        },
+        { replace: true },
+      )
+    },
+    [setSearchParams],
+  )
 
   const [store, setStore] = useState(() => loadWorkspaceState())
   const [workspaceLoading, setWorkspaceLoading] = useState(true)
@@ -519,26 +498,66 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [usageSummary, setUsageSummary] = useState<UsageSummaryRecord | null>(null)
   const [pendingTraceSteps, setPendingTraceSteps] = useState<MessageTraceStep[]>([])
 
-  // Sidebar visibility states (inline rails on >= 1280px, slide-over Sheets below 1280px)
+  // Sidebar visibility states (resizable panes on >= 1280px, slide-over Sheets below 1280px)
   const isDesktopLayout = useMediaQuery('(min-width: 1280px)')
+  const leftPanelRef = usePanelRef()
+  const rightPanelRef = usePanelRef()
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true)
   const [rightSidebarOpen, setRightSidebarOpen] = useState(true)
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false)
   const [mobileRightOpen, setMobileRightOpen] = useState(false)
+  const [leftPaneMode, setLeftPaneMode] = useState<LeftPaneMode>('summary')
+  const [refreshingSummary, setRefreshingSummary] = useState(false)
   const [rightSidebarTab, setRightSidebarTab] = useState<'sources' | 'artifacts'>('sources')
+  const [graphRefreshNonce, setGraphRefreshNonce] = useState(0)
+  const [graphStats, setGraphStats] = useState<{
+    totalNodes: number
+    totalEdges: number
+  } | null>(null)
+
+  const paneLayoutStorageKey = useMemo(
+    () => getWorkspacePaneLayoutStorageKey(projectId),
+    [projectId],
+  )
+  const savedPaneLayout = useMemo(
+    () => loadWorkspacePaneLayout(paneLayoutStorageKey),
+    [paneLayoutStorageKey],
+  )
 
   const isLeftPanelOpen = isDesktopLayout ? leftSidebarOpen : mobileLeftOpen
   const isRightPanelOpen = isDesktopLayout ? rightSidebarOpen : mobileRightOpen
   const handleToggleLeftPanel = (): void => {
     if (isDesktopLayout) {
-      setLeftSidebarOpen((prev) => !prev)
+      const panel = leftPanelRef.current
+      if (panel) {
+        if (panel.isCollapsed()) {
+          panel.expand()
+          setLeftSidebarOpen(true)
+        } else {
+          panel.collapse()
+          setLeftSidebarOpen(false)
+        }
+      } else {
+        setLeftSidebarOpen((prev) => !prev)
+      }
     } else {
       setMobileLeftOpen((prev) => !prev)
     }
   }
   const handleToggleRightPanel = (): void => {
     if (isDesktopLayout) {
-      setRightSidebarOpen((prev) => !prev)
+      const panel = rightPanelRef.current
+      if (panel) {
+        if (panel.isCollapsed()) {
+          panel.expand()
+          setRightSidebarOpen(true)
+        } else {
+          panel.collapse()
+          setRightSidebarOpen(false)
+        }
+      } else {
+        setRightSidebarOpen((prev) => !prev)
+      }
     } else {
       setMobileRightOpen((prev) => !prev)
     }
@@ -600,24 +619,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [convoVisibilityFilter, setConvoVisibilityFilter] = useState<
     'all' | 'shared' | 'private'
   >('all')
-  const [welcomeGreetingIndex, setWelcomeGreetingIndex] = useState(() =>
-    Math.floor(Math.random() * WELCOME_GREETINGS.length),
-  )
-
-  const userGreetingName = useMemo(() => {
-    const raw = user?.displayName?.trim() || user?.email?.split('@')[0]?.trim() || ''
-    if (!raw || raw.toLowerCase().startsWith('dev_user')) {
-      return ''
-    }
-    const firstWord = raw.split(/\s+/)[0] || raw
-    return firstWord.charAt(0).toUpperCase() + firstWord.slice(1)
-  }, [user?.displayName, user?.email])
-
-  const currentWelcomeGreeting = useMemo(() => {
-    const template =
-      WELCOME_GREETINGS[welcomeGreetingIndex % WELCOME_GREETINGS.length]
-    return template(userGreetingName)
-  }, [welcomeGreetingIndex, userGreetingName])
 
   const filteredConversations = useMemo(() => {
     const q = convoSearchQuery.trim().toLowerCase()
@@ -662,13 +663,15 @@ export function ProjectWorkspacePage(): React.ReactElement {
     draftExcludedDocUuids,
   ])
 
-  // Reset to a fresh new chat whenever switching projects
+  // Reset to Project Home whenever switching projects
   const prevProjectIdRef = useRef(projectId)
   useEffect(() => {
     if (prevProjectIdRef.current !== projectId) {
       prevProjectIdRef.current = projectId
       setActiveConvoUuid('draft')
       setIsDraftConvo(true)
+      setLeftPaneMode('summary')
+      setGraphStats(null)
       setDraftExcludedDocUuids([])
     }
   }, [projectId])
@@ -830,57 +833,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [streamingMessageUuid, setStreamingMessageUuid] = useState<string | null>(
     null,
   )
-  const emptyOrbRef = useRef<HTMLDivElement | null>(null)
   const orbOriginRectRef = useRef<DOMRect | null>(null)
 
   useEffect(() => {
     setStreamingMessageUuid(null)
   }, [activeConvoUuid])
-
-  // Rotate welcome greeting gently on the empty chat landing screen (respecting prefers-reduced-motion)
-  const isEmptyLandingVisible =
-    !sendingMessage && conversationMessages.length === 0
-  const isTypingOnLanding = isEmptyLandingVisible && promptInput.length > 0
-  const [listeningDotTick, setListeningDotTick] = useState(0)
-
-  useEffect(() => {
-    if (!isEmptyLandingVisible || promptInput.length > 0) {
-      return undefined
-    }
-    if (
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    ) {
-      return undefined
-    }
-    const timer = window.setInterval(() => {
-      setWelcomeGreetingIndex((prev) => (prev + 1) % WELCOME_GREETINGS.length)
-    }, 9000)
-    return () => window.clearInterval(timer)
-  }, [isEmptyLandingVisible, promptInput])
-
-  // Progress "Listening..." dots smoothly as the user types (and gently cycle while composing)
-  useEffect(() => {
-    if (!isTypingOnLanding) {
-      setListeningDotTick(0)
-      return undefined
-    }
-    if (
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    ) {
-      setListeningDotTick(2)
-      return undefined
-    }
-    const timer = window.setInterval(() => {
-      setListeningDotTick((prev) => (prev + 1) % 3)
-    }, 550)
-    return () => window.clearInterval(timer)
-  }, [isTypingOnLanding])
-
-  const listeningDotCount = isTypingOnLanding
-    ? ((promptInput.length + listeningDotTick) % 3) + 1
-    : 3
 
   // Right sidebar upload controls
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -1117,6 +1074,13 @@ export function ProjectWorkspacePage(): React.ReactElement {
   }
 
   const hasInFlightDocs = inFlightProjectDocuments.length > 0
+  const prevInFlightDocsRef = useRef(hasInFlightDocs)
+  useEffect(() => {
+    if (prevInFlightDocsRef.current && !hasInFlightDocs) {
+      setGraphRefreshNonce((n) => n + 1)
+    }
+    prevInFlightDocsRef.current = hasInFlightDocs
+  }, [hasInFlightDocs])
 
   // Hydrate project record, documents, conversations, and usage summary from backend
   useEffect(() => {
@@ -1555,14 +1519,118 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  // Start a new unlogged draft conversation in the workspace
+  // Return to Project Home (unlogged draft state with Project Brief on left)
   const handleStartNewConversation = (): void => {
-    setWelcomeGreetingIndex((prev) => (prev + 1) % WELCOME_GREETINGS.length)
     setIsDraftConvo(true)
     setActiveConvoUuid('draft')
+    setLeftPaneMode('summary')
     setDraftExcludedDocUuids([])
     setPromptInput('')
     setStagedAttachments([])
+    if (!isDesktopLayout) setMobileLeftOpen(false)
+  }
+
+  const applySummaryUpdate = useCallback(
+    (
+      targetProjectId: string,
+      summary: {
+        summary_md?: string | null
+        summary_updated_at?: string | null
+        summary_status?: 'idle' | 'queued' | 'generating' | 'ready' | 'failed'
+        summary_error?: string | null
+        summary_source_count?: number
+      },
+    ) => {
+      setStore((prev) => {
+        const next = {
+          ...prev,
+          projects: prev.projects.map((p) =>
+            p.project_uuid === targetProjectId
+              ? {
+                  ...p,
+                  summary_md:
+                    summary.summary_md !== undefined ? summary.summary_md : p.summary_md,
+                  summary_updated_at:
+                    summary.summary_updated_at !== undefined
+                      ? summary.summary_updated_at
+                      : p.summary_updated_at,
+                  summary_status: summary.summary_status ?? p.summary_status,
+                  summary_error:
+                    summary.summary_error !== undefined
+                      ? summary.summary_error
+                      : p.summary_error,
+                  summary_source_count:
+                    summary.summary_source_count !== undefined
+                      ? summary.summary_source_count
+                      : p.summary_source_count,
+                }
+              : p,
+          ),
+        }
+        saveWorkspaceState(next)
+        return next
+      })
+    },
+    [],
+  )
+
+  const handleRefreshProjectSummary = useCallback(async (): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) return
+    setRefreshingSummary(true)
+    try {
+      const updated = await refreshProjectSummaryApi(token, project.project_uuid)
+      applySummaryUpdate(project.project_uuid, updated)
+    } catch (err) {
+      applySummaryUpdate(project.project_uuid, {
+        summary_status: 'failed',
+        summary_error:
+          err instanceof Error ? err.message : 'Unable to refresh project brief.',
+      })
+    } finally {
+      setRefreshingSummary(false)
+    }
+  }, [project, user?.idToken, applySummaryUpdate])
+
+  const summaryStatus = project?.summary_status ?? 'idle'
+  const hasActiveSummaryJob = activeJobs.some((j) => j.type === 'project_summary')
+  useEffect(() => {
+    if (!project) return
+    if (
+      summaryStatus !== 'queued' &&
+      summaryStatus !== 'generating' &&
+      !hasActiveSummaryJob
+    ) {
+      return
+    }
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const fresh = await fetchProjectSummaryApi(token, project.project_uuid)
+        if (!cancelled) {
+          applySummaryUpdate(project.project_uuid, fresh)
+        }
+      } catch {
+        // ignore transient polling errors
+      }
+    }
+    const timer = window.setInterval(() => {
+      void poll()
+    }, 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [project, summaryStatus, hasActiveSummaryJob, user?.idToken, applySummaryUpdate])
+
+  const handleSelectConversation = (convoUuid: string): void => {
+    setIsDraftConvo(false)
+    setActiveConvoUuid(convoUuid)
+    setLeftPaneMode('chats')
+    if (!isDesktopLayout) setMobileLeftOpen(false)
   }
 
   const handleCompactConversation = async (): Promise<void> => {
@@ -1672,6 +1740,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }))
       setIsDraftConvo(false)
       setActiveConvoUuid(mapped.convo_uuid)
+      setLeftPaneMode('chats')
       setPromptInput('')
       setStagedAttachments([])
     } catch (err) {
@@ -2127,6 +2196,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
           excluded_doc_uuids: c.excluded_doc_uuids.filter((id) => id !== docUuid),
         })),
       }))
+      setGraphRefreshNonce((n) => n + 1)
     } catch (err) {
       setWorkspaceError(
         err instanceof Error ? err.message : 'Failed to delete document.',
@@ -2775,6 +2845,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         targetConvoTitle = draftConvoToSave.title
         setActiveConvoUuid(createdConvo.convo_uuid)
         setIsDraftConvo(false)
+        setLeftPaneMode('chats')
         setDraftExcludedDocUuids([])
       }
 
@@ -2786,10 +2857,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
         convoUuid: activeConvoId,
         messageUuid: null,
         researchRunUuid: null,
-      }
-
-      if (emptyOrbRef.current) {
-        orbOriginRectRef.current = emptyOrbRef.current.getBoundingClientRect()
       }
 
       const currentStaged = [...stagedAttachments]
@@ -3260,6 +3327,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
+  const handleInspectGraphDocument = useCallback(
+    (docUuid: string): void => {
+      const targetDoc = projectDocuments.find((d) => d.doc_uuid === docUuid)
+      void handleOpenPassageInspector({
+        docUuid,
+        filename: targetDoc?.filename || 'Source document',
+      })
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [projectDocuments, project?.project_uuid, user?.idToken],
+  )
+
   // Queue Project Artifact generation as a background task so the user can keep working uninterrupted
   const handleGenerateArtifact = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -3420,6 +3499,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
           ...prev.documents.filter((d) => d.doc_uuid !== mappedDoc.doc_uuid),
         ],
       }))
+      setGraphRefreshNonce((n) => n + 1)
       setArtifactBanner({
         kind: 'ok',
         text: `Added "${mappedDoc.filename}" to Project Knowledge Base.`,
@@ -3596,32 +3676,176 @@ export function ProjectWorkspacePage(): React.ReactElement {
       ]
       : conversationMessages
 
+  const isProjectHome = isDraftConvo && displayMessages.length === 0
+
+  const isConversationWorking = (convoUuid: string): boolean =>
+    (sendingMessage &&
+      (activeTurnRef.current?.convoUuid === convoUuid ||
+        activeConvoUuid === convoUuid)) ||
+    Boolean(
+      projectConversations.find((c) => c.convo_uuid === convoUuid)
+        ?.has_active_turn,
+    ) ||
+    activeJobs.some(
+      (j) =>
+        (j.type === 'research' || j.type === 'artifact') &&
+        j.payload?.convo_uuid === convoUuid,
+    )
+
+  const leftPanelToggleLabel =
+    leftPaneMode === 'summary'
+      ? isLeftPanelOpen
+        ? 'Hide project brief panel'
+        : 'Show project brief panel'
+      : isLeftPanelOpen
+        ? 'Hide conversations panel'
+        : 'Show conversations panel'
+
+  const leftPaneContent = (
+    <WorkspaceLeftPane
+      mode={leftPaneMode}
+      onModeChange={setLeftPaneMode}
+      isProjectHome={isProjectHome}
+      onReturnToProjectHome={handleStartNewConversation}
+      theme={store.theme}
+      projectName={project.name}
+      projectDescription={project.description}
+      summaryMd={project.summary_md}
+      summaryUpdatedAt={project.summary_updated_at}
+      summaryStatus={project.summary_status ?? 'idle'}
+      summaryError={project.summary_error}
+      summarySourceCount={project.summary_source_count ?? 0}
+      totalSourcesCount={projectDocuments.length}
+      canRefreshSummary={project.role !== 'view'}
+      refreshingSummary={refreshingSummary}
+      onRefreshSummary={() => {
+        void handleRefreshProjectSummary()
+      }}
+      onUploadSources={() => {
+        setRightSidebarTab('sources')
+        if (!isDesktopLayout) setMobileRightOpen(true)
+        fileInputRef.current?.click()
+      }}
+      conversations={filteredConversations}
+      activeConvoUuid={activeConversation?.convo_uuid ?? 'draft'}
+      isDraftConvo={isDraftConvo}
+      convoSearchQuery={convoSearchQuery}
+      onConvoSearchQueryChange={setConvoSearchQuery}
+      convoVisibilityFilter={convoVisibilityFilter}
+      onConvoVisibilityFilterChange={setConvoVisibilityFilter}
+      renamingConvoUuid={renamingSidebarConvoUuid}
+      titleDraft={convoTitleDraft}
+      onTitleDraftChange={setConvoTitleDraft}
+      onStartRename={(convo) => {
+        setConvoTitleDraft(convo.title)
+        setRenamingSidebarConvoUuid(convo.convo_uuid)
+      }}
+      onSaveRename={(convoUuid) => {
+        void handleSaveConvoTitle(convoUuid)
+      }}
+      onCancelRename={() => setRenamingSidebarConvoUuid(null)}
+      onSelectConversation={handleSelectConversation}
+      onChangeVisibility={(convo, visibility) => {
+        void handleSetConversationVisibility(convo, visibility)
+      }}
+      onRequestDelete={(convo) =>
+        setPendingDelete({
+          kind: 'conversation',
+          id: convo.convo_uuid,
+          label: convo.title,
+        })
+      }
+      isConversationWorking={isConversationWorking}
+      onStartNewChat={handleStartNewConversation}
+    />
+  )
+
+  const rightPaneContent = (
+    <WorkspaceRightPane
+      projectUuid={project.project_uuid}
+      maxDocs={project.max_docs}
+      theme={store.theme}
+      activeTab={rightSidebarTab}
+      onTabChange={setRightSidebarTab}
+      fileInputRef={fileInputRef}
+      uploadingDoc={uploadingDoc}
+      hasInFlightDocs={hasInFlightDocs}
+      uploadBanner={uploadBanner}
+      onDismissUploadBanner={() => setUploadBanner(null)}
+      onUploadFiles={(files) => {
+        void handleUploadFiles(files, false)
+      }}
+      projectDocuments={projectDocuments}
+      inFlightProjectDocuments={inFlightProjectDocuments}
+      includedDocuments={includedDocuments}
+      excludedDocUuids={excludedDocUuids}
+      onSelectAllSources={handleSelectAllSources}
+      onClearAllSources={handleClearAllSources}
+      onToggleSourceDocument={handleToggleSourceDocument}
+      onInspectDocument={(doc) => {
+        void handleOpenPassageInspector({
+          docUuid: doc.doc_uuid,
+          filename: doc.filename,
+        })
+      }}
+      onRequestDeleteDocument={(doc) =>
+        setPendingDelete({
+          kind: 'document',
+          id: doc.doc_uuid,
+          label: doc.filename,
+        })
+      }
+      activeJobs={activeJobs}
+      cancellingJobId={cancellingJobId}
+      onCancelBackgroundJob={(jobId) => {
+        void handleCancelBackgroundJob(jobId)
+      }}
+      projectArtifacts={projectArtifacts}
+      artifactBanner={artifactBanner}
+      onDismissArtifactBanner={() => setArtifactBanner(null)}
+      onOpenCreateArtifact={() => setCreateArtifactDialogOpen(true)}
+      onPreviewArtifact={(artifactUuid) => {
+        void handlePreviewArtifact(artifactUuid)
+      }}
+      onDownloadArtifact={(artifactUuid, format) => {
+        void handleDownloadArtifact(artifactUuid, format)
+      }}
+      onPromoteArtifactToKb={(artifact) => {
+        void handlePromoteArtifactToKb(artifact)
+      }}
+      onRequestDeleteArtifact={(artifact) =>
+        setPendingDelete({
+          kind: 'artifact',
+          id: artifact.artifact_uuid,
+          label: artifact.title,
+        })
+      }
+      promotingArtifactId={promotingArtifactId}
+      exportingArtifactKey={exportingArtifactKey}
+    />
+  )
+
   return (
     <div
       data-workspace-theme={store.theme}
       className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground"
     >
       {/* Top Workspace Header Bar */}
-      <header className="pt-safe flex min-h-14 shrink-0 items-center justify-between gap-2 border-b border-border bg-gradient-to-r from-card via-card/95 to-card px-2.5 shadow-2xs backdrop-blur-sm sm:gap-3 sm:px-4">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            onClick={handleToggleLeftPanel}
-            aria-label={
-              isLeftPanelOpen
-                ? 'Hide conversations panel'
-                : 'Show conversations panel'
-            }
-            title={
-              isLeftPanelOpen
-                ? 'Hide conversations panel'
-                : 'Show conversations panel'
-            }
-          >
-            {isLeftPanelOpen ? <PanelLeftCloseIcon /> : <PanelLeftOpenIcon />}
-          </Button>
+      <header className="pt-safe flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-2.5 sm:gap-3 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
+          {activeWorkspaceView === 'workspace' && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              onClick={handleToggleLeftPanel}
+              aria-label={leftPanelToggleLabel}
+              title={leftPanelToggleLabel}
+              data-testid="kc-toggle-left-panel-btn"
+            >
+              {isLeftPanelOpen ? <PanelLeftCloseIcon /> : <PanelLeftOpenIcon />}
+            </Button>
+          )}
 
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <Link
@@ -3631,10 +3855,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
               aria-label="Back to all workspaces"
             >
               <BrandGlyph size={20} />
-              <span className="hidden text-sm font-medium md:inline">Workspaces</span>
+              <span className="hidden text-sm font-medium xl:inline">Workspaces</span>
             </Link>
 
-            <span className="hidden text-sm text-muted-foreground/60 select-none md:inline">
+            <span className="hidden text-sm text-muted-foreground/60 select-none xl:inline">
               /
             </span>
 
@@ -3656,18 +3880,24 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   e.currentTarget.blur()
                 }
               }}
-              className="h-8 min-w-0 flex-1 truncate rounded border border-transparent bg-transparent px-1 text-base font-semibold tracking-tight text-foreground transition-colors hover:border-border hover:bg-muted/30 focus:border-input focus:bg-background focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:flex-initial sm:field-sizing-content sm:max-w-md sm:text-base md:max-w-xl"
+              className="h-8 min-w-0 flex-1 truncate rounded border border-transparent bg-transparent px-1 text-sm font-semibold tracking-tight text-foreground transition-colors hover:border-border hover:bg-muted/30 focus:border-input focus:bg-background focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:flex-initial sm:field-sizing-content sm:max-w-xs sm:text-[15px] md:max-w-sm"
               title="Click to rename workspace"
               aria-label="Workspace Name"
             />
-            <Badge variant="secondary" className="hidden shrink-0 font-mono text-[10px] uppercase lg:inline-flex">
-              {project.role}
-            </Badge>
           </div>
         </div>
 
-        {/* Right Header Controls: Project Vault, Knowledge Base, Manage Access Dialog, Workspace Settings Dialog, Theme Toggle, Sources Sidebar Toggle */}
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
+        {/* Center Workspace View Switcher: Workspace | Graph | Knowledge Base */}
+        <WorkspaceModeNav
+          projectId={project.project_uuid}
+          activeView={activeWorkspaceView}
+          sourcesCount={projectDocuments.length}
+          graphNodesCount={graphStats?.totalNodes ?? null}
+          onSelectWorkspaceView={handleSelectWorkspaceView}
+        />
+
+        {/* Right Header Controls: Project Vault, Manage Access Dialog, Workspace Settings Dialog, Theme Toggle, Sources Sidebar Toggle */}
+        <div className="flex shrink-0 items-center justify-end gap-1.5 sm:gap-2 lg:flex-1">
           <Button
             type="button"
             variant="outline"
@@ -3678,25 +3908,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
           >
             <DownloadIcon data-icon="inline-start" />
             <span className="hidden lg:inline">Vault</span>
-          </Button>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => navigate(`/projects/${project.project_uuid}/knowledge-base`)}
-            title="Open dedicated Knowledge Base manager"
-            data-testid="kc-open-kb-page-btn"
-            className="hidden md:inline-flex"
-          >
-            <DatabaseIcon data-icon="inline-start" />
-            <span className="hidden lg:inline">Knowledge Base</span>
-            <Badge
-              variant="secondary"
-              className="ml-0.5 px-1.5 py-0 font-mono text-[10px] tabular-nums"
-            >
-              {projectDocuments.length}
-            </Badge>
           </Button>
 
           {/* Manage Access / Collaborators Dialog (`invites` & `project_members`) */}
@@ -4946,33 +5157,35 @@ export function ProjectWorkspacePage(): React.ReactElement {
           </DropdownMenu>
 
           {/* Toggle Right Sources & Upload Sidebar / Drawer */}
-          <Button
-            type="button"
-            variant={isRightPanelOpen ? 'secondary' : 'outline'}
-            size="sm"
-            onClick={handleToggleRightPanel}
-            aria-label={
-              isRightPanelOpen
-                ? 'Hide sources and artifacts sidebar'
-                : 'Show sources and artifacts sidebar'
-            }
-            title={
-              isRightPanelOpen
-                ? 'Hide sources and artifacts sidebar'
-                : 'Show sources and artifacts sidebar'
-            }
-            className="gap-1.5 px-2 xl:size-8 xl:px-0"
-            data-testid="kc-toggle-right-panel-btn"
-          >
-            {isRightPanelOpen ? (
-              <PanelRightCloseIcon className="size-4" />
-            ) : (
-              <PanelRightOpenIcon className="size-4" />
-            )}
-            <span className="font-mono text-[11px] tabular-nums xl:hidden">
-              {includedDocuments.length}
-            </span>
-          </Button>
+          {activeWorkspaceView === 'workspace' && (
+            <Button
+              type="button"
+              variant={isRightPanelOpen ? 'secondary' : 'outline'}
+              size="sm"
+              onClick={handleToggleRightPanel}
+              aria-label={
+                isRightPanelOpen
+                  ? 'Hide sources and artifacts sidebar'
+                  : 'Show sources and artifacts sidebar'
+              }
+              title={
+                isRightPanelOpen
+                  ? 'Hide sources and artifacts sidebar'
+                  : 'Show sources and artifacts sidebar'
+              }
+              className="gap-1.5 px-2 xl:size-8 xl:px-0"
+              data-testid="kc-toggle-right-panel-btn"
+            >
+              {isRightPanelOpen ? (
+                <PanelRightCloseIcon className="size-4" />
+              ) : (
+                <PanelRightOpenIcon className="size-4" />
+              )}
+              <span className="font-mono text-[11px] tabular-nums xl:hidden">
+                {includedDocuments.length}
+              </span>
+            </Button>
+          )}
         </div>
       </header>
 
@@ -4993,1758 +5206,1010 @@ export function ProjectWorkspacePage(): React.ReactElement {
         </div>
       )}
 
-      {/* 3-Pane Workspace Body (inline sidebars on xl+, slide-over Sheets below xl) */}
+      {/* 3-Pane Resizable Workspace Body (inline panels on xl+, slide-over Sheets below xl) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* LEFT PANEL: Conversations Sidebar (`conversations` table) */}
-        <ResponsiveSidePanel
-          side="left"
-          isDesktop={isDesktopLayout}
-          desktopOpen={leftSidebarOpen}
-          mobileOpen={mobileLeftOpen}
-          onMobileOpenChange={setMobileLeftOpen}
-          title="Project Conversations"
-          theme={store.theme}
-          asideClassName="flex w-72 shrink-0 flex-col border-r border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs"
-        >
-          <div className="flex flex-col gap-2 border-b border-border bg-muted/30 p-3">
-            {/* Search Bar with Search Icon */}
-            <div className="relative">
-              <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                type="text"
-                placeholder="Search conversations..."
-                value={convoSearchQuery}
-                onChange={(e) => setConvoSearchQuery(e.target.value)}
-                className="h-9 pl-8 pr-7 text-base sm:h-8 sm:text-xs bg-card/70 border-border/80 text-foreground placeholder:text-muted-foreground/70 focus-visible:bg-card focus-visible:border-primary/50"
-              />
-              {convoSearchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setConvoSearchQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                  aria-label="Clear search"
-                >
-                  <XIcon className="size-3" />
-                </button>
-              )}
-            </div>
-
-            {/* Visibility Filter (All / Shared / Private) */}
-            <div
-              role="tablist"
-              aria-label="Filter conversations by visibility"
-              className="grid grid-cols-3 gap-0.5 rounded-lg border border-border/80 bg-card/50 p-0.5"
+        {(() => {
+          const centerMainContent = (
+            <main
+              id="main-content"
+              tabIndex={-1}
+              aria-label={
+                isProjectHome
+                  ? 'Project Overview and Chat'
+                  : 'Workspace Agent Chat'
+              }
+              className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background outline-none"
             >
-              {(
-                [
-                  { id: 'all', label: 'All' },
-                  { id: 'shared', label: 'Shared' },
-                  { id: 'private', label: 'Private' },
-                ] as const
-              ).map((tab) => {
-                const isActive = convoVisibilityFilter === tab.id
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    data-compact-target="true"
-                    data-testid={`kc-convo-filter-${tab.id}`}
-                    onClick={() => setConvoVisibilityFilter(tab.id)}
-                    className={cn(
-                      'rounded-md px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-                      isActive
-                        ? 'bg-secondary text-foreground shadow-2xs'
-                        : 'text-muted-foreground hover:text-foreground',
-                    )}
-                  >
-                    {tab.label}
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* New chat button */}
-            <button
-              type="button"
-              onClick={() => {
-                handleStartNewConversation()
-                if (!isDesktopLayout) setMobileLeftOpen(false)
-              }}
-              className="flex w-full items-center gap-2.5 rounded-lg border border-border/90 bg-card/80 px-3 py-2 text-left font-sans text-[13.5px] font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              aria-label="New chat"
-              title="New chat"
-              data-testid="kc-new-chat-btn"
-            >
-              <MessageSquarePlusIcon className="size-4 shrink-0 text-primary" />
-              <span>New chat</span>
-            </button>
-          </div>
-
-          {/* Conversation Thread List */}
-          <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto p-2">
-            {filteredConversations.length === 0 ? (
-              <div className="px-3 py-8 text-center text-xs text-muted-foreground">
-                {convoSearchQuery.trim()
-                  ? `No conversations match "${convoSearchQuery}".`
-                  : convoVisibilityFilter === 'private'
-                    ? 'No private conversations yet.'
-                    : convoVisibilityFilter === 'shared'
-                      ? 'No shared conversations yet.'
-                      : 'No conversations yet. Start a new chat above.'}
-              </div>
-            ) : (
-              <div className="flex flex-col gap-0.5">
-                {filteredConversations.map((convo) => {
-                  const isSelected =
-                    !isDraftConvo && convo.convo_uuid === activeConversation?.convo_uuid
-                  const isRenamingRow = renamingSidebarConvoUuid === convo.convo_uuid
-                  const isWorking =
-                    (sendingMessage &&
-                      (activeTurnRef.current?.convoUuid === convo.convo_uuid ||
-                        activeConvoUuid === convo.convo_uuid)) ||
-                    Boolean(convo.has_active_turn) ||
-                    activeJobs.some(
-                      (j) =>
-                        (j.type === 'research' || j.type === 'artifact') &&
-                        j.payload?.convo_uuid === convo.convo_uuid,
+              {isProjectHome ? (
+                <WorkspaceProjectHub
+                  project={project}
+                  totalSourcesCount={projectDocuments.length}
+                  inFlightDocsCount={inFlightProjectDocuments.length}
+                  totalChatsCount={projectConversations.length}
+                  graphStats={graphStats}
+                  theme={store.theme}
+                  composerFileInputRef={composerFileInputRef}
+                  promptInput={promptInput}
+                  onPromptInputChange={setPromptInput}
+                  stagedAttachments={stagedAttachments}
+                  onRemoveStagedAttachment={(id) =>
+                    setStagedAttachments((prev) =>
+                      prev.filter((item) => item.id !== id),
                     )
-
-                  return (
-                    <div
-                      key={convo.convo_uuid}
-                      data-working={isWorking ? 'true' : undefined}
-                      className={cn(
-                        'group relative flex items-center rounded-lg border px-2.5 py-2 text-left transition-colors',
-                        isSelected
-                          ? 'border-primary/50 bg-secondary text-foreground shadow-xs'
-                          : 'border-transparent hover:bg-sidebar-accent/70 text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      {isRenamingRow ? (
-                        <input
-                          type="text"
-                          value={convoTitleDraft}
-                          onChange={(e) => setConvoTitleDraft(e.target.value)}
-                          onBlur={() => void handleSaveConvoTitle(convo.convo_uuid)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              void handleSaveConvoTitle(convo.convo_uuid)
-                            } else if (e.key === 'Escape') {
-                              setRenamingSidebarConvoUuid(null)
-                            }
-                          }}
-                          autoFocus
-                          aria-label="Rename conversation"
-                          className="h-7 min-w-0 flex-1 rounded border border-border bg-card px-2 font-sans text-[13px] font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                        />
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsDraftConvo(false)
-                              setActiveConvoUuid(convo.convo_uuid)
-                              if (!isDesktopLayout) setMobileLeftOpen(false)
-                            }}
-                            className="flex min-w-0 flex-1 items-center gap-2 pr-8 text-left focus-visible:outline-none"
-                          >
-                            {isWorking ? (
-                              <Spinner
-                                className="size-3.5 shrink-0 text-primary"
-                                aria-label="Generating response"
-                              />
-                            ) : convo.visibility === 'private' ? (
-                              <LockIcon
-                                className="size-3.5 shrink-0 text-foreground/65"
-                                aria-label="Private conversation"
-                              />
-                            ) : null}
-                            <span className="flex min-w-0 flex-1 flex-col">
-                              <span className="truncate font-sans text-[13px] font-medium leading-snug text-foreground">
-                                {convo.title}
-                              </span>
-                              {isWorking && (
-                                <span className="text-[11px] leading-tight text-primary">
-                                  Generating…
-                                </span>
-                              )}
-                            </span>
-                          </button>
-
-                          <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center opacity-100 transition-opacity focus-within:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  aria-label={`Options for ${convo.title}`}
-                                  title="More options"
-                                  data-testid={`kc-convo-menu-${convo.convo_uuid}`}
-                                  className="text-foreground/75 hover:bg-card hover:text-foreground"
-                                >
-                                  <MoreHorizontalIcon className="size-4" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent
-                                data-workspace-theme={store.theme}
-                                align="end"
-                                className="w-52 font-sans"
-                              >
-                                <DropdownMenuSub>
-                                  <DropdownMenuSubTrigger className="text-sm">
-                                    {convo.visibility === 'private' ? (
-                                      <LockIcon className="size-3.5 text-foreground/80" />
-                                    ) : (
-                                      <Share2Icon className="size-3.5 text-foreground/80" />
-                                    )}
-                                    <span className="flex-1">Visibility</span>
-                                    <span className="text-xs font-medium capitalize text-foreground/70">
-                                      {convo.visibility}
-                                    </span>
-                                  </DropdownMenuSubTrigger>
-                                  <DropdownMenuSubContent
-                                    data-workspace-theme={store.theme}
-                                    className="w-48 font-sans"
-                                  >
-                                    <DropdownMenuRadioGroup
-                                      value={convo.visibility}
-                                      onValueChange={(val) =>
-                                        void handleSetConversationVisibility(
-                                          convo,
-                                          val as ConversationVisibility,
-                                        )
-                                      }
-                                    >
-                                      <DropdownMenuRadioItem value="shared" className="text-sm">
-                                        <UsersIcon className="size-3.5 text-foreground/80" />
-                                        <span>Shared</span>
-                                      </DropdownMenuRadioItem>
-                                      <DropdownMenuRadioItem value="private" className="text-sm">
-                                        <LockIcon className="size-3.5 text-foreground/80" />
-                                        <span>Private</span>
-                                      </DropdownMenuRadioItem>
-                                    </DropdownMenuRadioGroup>
-                                  </DropdownMenuSubContent>
-                                </DropdownMenuSub>
-
-                                <DropdownMenuItem
-                                  onSelect={() => {
-                                    setConvoTitleDraft(convo.title)
-                                    setRenamingSidebarConvoUuid(convo.convo_uuid)
-                                  }}
-                                  className="text-sm"
-                                >
-                                  <PencilIcon className="size-3.5" />
-                                  <span>Rename</span>
-                                </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                  onSelect={() =>
-                                    setPendingDelete({
-                                      kind: 'conversation',
-                                      id: convo.convo_uuid,
-                                      label: convo.title,
-                                    })
-                                  }
-                                  className="text-sm text-destructive focus:text-destructive"
-                                >
-                                  <Trash2Icon className="size-3.5" />
-                                  <span>Delete</span>
-                                </DropdownMenuItem>
-                              </DropdownMenuContent>
-                            </DropdownMenu>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-        </ResponsiveSidePanel>
-
-        {/* CENTER PANEL: Agent Chatbot (shadcn AI Elements, zero Aurora UI) */}
-        <main
-          id="main-content"
-          tabIndex={-1}
-          aria-label="Workspace Agent Chat"
-          className="relative flex min-w-0 flex-1 flex-col bg-background outline-none"
-        >
-          {/* Top Chat Header (matching Image 1 / ChatGPT clean style) */}
-          {activeConversation && !isDraftConvo && displayMessages.length > 0 && (
-            <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/40 px-4 sm:px-6">
-              <div className="flex min-w-0 items-center gap-2">
-                {isRenamingConvo ? (
-                  <input
-                    type="text"
-                    value={convoTitleDraft}
-                    onChange={(e) => setConvoTitleDraft(e.target.value)}
-                    onBlur={() => handleSaveConvoTitle(activeConversation.convo_uuid)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        handleSaveConvoTitle(activeConversation.convo_uuid)
-                      } else if (e.key === 'Escape') {
-                        setIsRenamingConvo(false)
-                      }
-                    }}
-                    autoFocus
-                    className="h-8 w-full max-w-xs rounded border border-border bg-card px-2 text-base font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:w-80 sm:text-sm"
-                  />
-                ) : (
-                  <h2
-                    className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-[15px]"
-                    title={activeConversation.title}
-                  >
-                    {activeConversation.title}
-                  </h2>
-                )}
-              </div>
-
-              <div className="flex items-center gap-1">
-                {/* Conversation Options Menu (...) */}
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      className="text-foreground/75 hover:text-foreground"
-                      aria-label="Conversation options"
-                      title="More options"
-                    >
-                      <MoreHorizontalIcon className="size-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent data-workspace-theme={store.theme} align="end" className="w-52 font-sans">
-                    <DropdownMenuSub>
-                      <DropdownMenuSubTrigger className="text-sm">
-                        {activeConversation.visibility === 'private' ? (
-                          <LockIcon className="size-3.5 text-foreground/80" />
-                        ) : (
-                          <Share2Icon className="size-3.5 text-foreground/80" />
-                        )}
-                        <span className="flex-1">Visibility</span>
-                        <span className="text-xs font-medium capitalize text-foreground/70">
-                          {activeConversation.visibility}
-                        </span>
-                      </DropdownMenuSubTrigger>
-                      <DropdownMenuSubContent
-                        data-workspace-theme={store.theme}
-                        className="w-48 font-sans"
-                      >
-                        <DropdownMenuRadioGroup
-                          value={activeConversation.visibility}
-                          onValueChange={(val) =>
-                            void handleSetConversationVisibility(
-                              activeConversation,
-                              val as ConversationVisibility,
-                            )
-                          }
-                        >
-                          <DropdownMenuRadioItem value="shared" className="text-sm">
-                            <UsersIcon className="size-3.5 text-foreground/80" />
-                            <span>Shared</span>
-                          </DropdownMenuRadioItem>
-                          <DropdownMenuRadioItem value="private" className="text-sm">
-                            <LockIcon className="size-3.5 text-foreground/80" />
-                            <span>Private</span>
-                          </DropdownMenuRadioItem>
-                        </DropdownMenuRadioGroup>
-                      </DropdownMenuSubContent>
-                    </DropdownMenuSub>
-
-                    <DropdownMenuItem
-                      disabled={compactingConvo || convoMessageCount < 2}
-                      onClick={() => void handleCompactConversation()}
-                      className="text-sm"
-                    >
-                      <LayersIcon className="size-3.5" />
-                      {compactingConvo ? 'Compacting...' : 'Compact chat'}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onClick={() => {
-                        setConvoTitleDraft(activeConversation.title)
-                        setIsRenamingConvo(true)
-                      }}
-                      className="text-sm"
-                    >
-                      <PencilIcon className="size-3.5" />
-                      Rename
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() =>
-                        setPendingDelete({
-                          kind: 'conversation',
-                          id: activeConversation.convo_uuid,
-                          label: activeConversation.title,
-                        })
-                      }
-                      className="text-sm text-destructive focus:text-destructive"
-                    >
-                      <Trash2Icon className="size-3.5" />
-                      Delete
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
-            </div>
-          )}
-
-          {/* Message Scroller Thread (`@shadcn/message-scroller`) */}
-          <MessageScrollerProvider autoScroll>
-            <MessageScroller className="flex-1">
-              <MessageScrollerViewport className="px-3 py-2 sm:px-6">
-                <MessageScrollerContent
-                  className={cn(
-                    'mx-auto w-full max-w-3xl gap-4',
-                    displayMessages.length === 0 && 'h-full justify-center',
-                  )}
-                >
-                  {displayMessages.length === 0 ? (
-                    <MessageScrollerItem className="flex w-full flex-1 flex-col items-center justify-center py-6">
-                      <div className="flex flex-col items-center justify-center text-center">
-                        <div
-                          ref={emptyOrbRef}
-                          className="relative mx-auto mb-5 size-40 sm:mb-6 sm:size-52 md:size-60"
-                          data-testid="kc-chat-empty-orb"
-                        >
-                          <AgentOrb
-                            styleType={currentOrbStyle}
-                            variant="hero"
-                            color={auraPalette.color}
-                            midColor={auraPalette.midColor}
-                            deepColor={auraPalette.deepColor}
-                            backgroundColor="transparent"
-                            cursorInteraction
-                            className="size-full"
-                          />
-                        </div>
-                        <h1
-                          key={isTypingOnLanding ? 'listening' : welcomeGreetingIndex}
-                          data-testid="kc-chat-welcome-greeting"
-                          aria-live="polite"
-                          className="max-w-xl px-4 text-center font-sans text-xl font-medium tracking-tight text-foreground sm:text-2xl motion-safe:animate-in motion-safe:fade-in-0 motion-safe:slide-in-from-bottom-1 motion-safe:duration-300"
-                        >
-                          {isTypingOnLanding ? (
-                            <span className="inline-flex items-baseline justify-center text-foreground/95">
-                              <span>Listening</span>
-                              <span
-                                className="inline-flex w-[1.6ch] justify-start text-left text-primary"
-                                aria-hidden="true"
-                              >
-                                <span
-                                  className={cn(
-                                    'transition-opacity duration-150',
-                                    listeningDotCount >= 1
-                                      ? 'opacity-100'
-                                      : 'opacity-20',
-                                  )}
-                                >
-                                  .
-                                </span>
-                                <span
-                                  className={cn(
-                                    'transition-opacity duration-150',
-                                    listeningDotCount >= 2
-                                      ? 'opacity-100'
-                                      : 'opacity-20',
-                                  )}
-                                >
-                                  .
-                                </span>
-                                <span
-                                  className={cn(
-                                    'transition-opacity duration-150',
-                                    listeningDotCount >= 3
-                                      ? 'opacity-100'
-                                      : 'opacity-20',
-                                  )}
-                                >
-                                  .
-                                </span>
-                              </span>
-                            </span>
-                          ) : (
-                            currentWelcomeGreeting
-                          )}
-                        </h1>
-                      </div>
-                    </MessageScrollerItem>
-                  ) : (
-                    displayMessages.map((msg) => {
-                      if (msg.type === 'human') {
-                        return (
-                          <MessageScrollerItem
-                            key={msg.message_uuid}
-                            scrollAnchor
-                          >
-                            <Message align="end">
-                              <MessageContent>
-                                {msg.attachments && msg.attachments.length > 0 && (
-                                  <AttachmentGroup className="justify-end">
-                                    {msg.attachments.map((att) => (
-                                      <Attachment key={att.id} size="sm">
-                                        <AttachmentMedia>
-                                          <FileTextIcon />
-                                        </AttachmentMedia>
-                                        <AttachmentTitle>{att.name}</AttachmentTitle>
-                                      </Attachment>
-                                    ))}
-                                  </AttachmentGroup>
-                                )}
-                                <Bubble align="end" variant="secondary">
-                                  <BubbleContent>{msg.content}</BubbleContent>
-                                </Bubble>
-                                <div className="flex items-center justify-end gap-2 self-end">
-                                  <span className="font-mono text-[10px] text-muted-foreground">
-                                    Scoped to {msg.source_scope.length} source
-                                    {msg.source_scope.length === 1 ? '' : 's'} · {msg.mode.toUpperCase()}
-                                  </span>
-                                  {msg.content.trim() && (
-                                    <CopyButton
-                                      value={msg.content}
-                                      label="Copy"
-                                      copiedLabel="Copied"
-                                      showLabel
-                                      ariaLabel="Copy prompt"
-                                      data-testid="kc-copy-user-prompt-btn"
-                                      className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-                                    />
-                                  )}
-                                </div>
-                              </MessageContent>
-                            </Message>
-                          </MessageScrollerItem>
-                        )
-                      }
-
-                      const linkedResearchState = msg.research_run_uuid
-                        ? researchRunsByUuid[msg.research_run_uuid]
-                        : undefined
-                      const isThinkingMsg = !linkedResearchState && msg.status === 'streaming'
-                      const isResearchActivelyRunning = Boolean(
-                        linkedResearchState &&
-                        !isResearchRunTerminal(linkedResearchState.run.status) &&
-                        !linkedResearchState.run.pending_interrupt,
-                      )
-                      const isTokenStreaming = msg.message_uuid === streamingMessageUuid
-
-                      return (
-                        <MessageScrollerItem key={msg.message_uuid}>
-                          <Message align="start">
-                            <MessageAvatar className="hidden self-start overflow-visible bg-transparent sm:flex">
-                              <AgentResponseOrbAvatar
-                                color={auraPalette.color}
-                                midColor={auraPalette.midColor}
-                                deepColor={auraPalette.deepColor}
-                                thinking={
-                                  isThinkingMsg ||
-                                  isResearchActivelyRunning ||
-                                  isTokenStreaming
-                                }
-                                orbStyle={currentOrbStyle}
-                                originRectRef={orbOriginRectRef}
-                              />
-                            </MessageAvatar>
-
-                            <MessageContent className="min-w-0 flex-1 gap-3">
-                              <div className="flex items-center gap-2 sm:hidden">
-                                <div className="size-6 shrink-0">
-                                  <AgentOrb
-                                    styleType={currentOrbStyle}
-                                    variant="avatar"
-                                    thinking={
-                                      isThinkingMsg ||
-                                      isResearchActivelyRunning ||
-                                      isTokenStreaming
-                                    }
-                                    color={auraPalette.color}
-                                    midColor={auraPalette.midColor}
-                                    deepColor={auraPalette.deepColor}
-                                    backgroundColor="transparent"
-                                    cursorInteraction={false}
-                                    className="size-full"
-                                  />
-                                </div>
-                                <span className="font-sans text-xs font-medium text-foreground/80">
-                                  Rustin AI
-                                </span>
-                              </div>
-                              {isThinkingMsg ? (
-                                pendingTraceSteps.length > 0 ? (
-                                  <Trace>
-                                    {pendingTraceSteps.map((step) => {
-                                      const isGraphHint =
-                                        step.kind === 'graph_query' ||
-                                        step.title.toLowerCase().includes('graph')
-                                      const StepIcon =
-                                        step.kind === 'rag_hybrid'
-                                          ? SearchCheckIcon
-                                          : isGraphHint
-                                            ? DatabaseIcon
-                                            : step.kind === 'web_search'
-                                              ? GlobeIcon
-                                              : CpuIcon
-                                      if (step.status !== 'running' && step.output) {
-                                        return (
-                                          <TraceCollapsible key={step.id}>
-                                            <TraceCollapsibleTrigger>
-                                              <TraceLine status={step.status}>
-                                                <TraceIcon>
-                                                  <StepIcon />
-                                                </TraceIcon>
-                                                <TraceTitle>{step.title}</TraceTitle>
-                                                {step.description && (
-                                                  <TraceDescription>
-                                                    {step.description}
-                                                  </TraceDescription>
-                                                )}
-                                              </TraceLine>
-                                            </TraceCollapsibleTrigger>
-                                            <TraceCollapsibleContent>
-                                              <CodeBlock size="sm" className="my-1">
-                                                <CodeBlockHeader>
-                                                  <CodeBlockTitle>
-                                                    {isGraphHint
-                                                      ? 'Knowledge Graph Lookup'
-                                                      : step.kind === 'rag_hybrid'
-                                                        ? 'Document Passage Search'
-                                                        : step.kind === 'web_search'
-                                                          ? 'Web Search Lookup'
-                                                          : 'Reasoning Step'}
-                                                  </CodeBlockTitle>
-                                                </CodeBlockHeader>
-                                                <CodeBlockContent wrap>
-                                                  {step.output}
-                                                </CodeBlockContent>
-                                              </CodeBlock>
-                                            </TraceCollapsibleContent>
-                                          </TraceCollapsible>
-                                        )
-                                      }
-                                      return (
-                                        <TraceLine key={step.id} status={step.status}>
-                                          <TraceIcon>
-                                            {step.status === 'running' ? (
-                                              <Spinner className="size-3.5" />
-                                            ) : (
-                                              <StepIcon />
-                                            )}
-                                          </TraceIcon>
-                                          <TraceTitle>{step.title}</TraceTitle>
-                                          {step.description && (
-                                            <TraceDescription>{step.description}</TraceDescription>
-                                          )}
-                                        </TraceLine>
-                                      )
-                                    })}
-                                  </Trace>
-                                ) : (
-                                  <Trace>
-                                    <TraceLine status="running">
-                                      <TraceIcon>
-                                        <Spinner className="size-3.5" />
-                                      </TraceIcon>
-                                      <TraceTitle>Preparing retrieval &amp; tools...</TraceTitle>
-                                    </TraceLine>
-                                  </Trace>
-                                )
-                              ) : msg.research_run_uuid &&
-                                researchRunsByUuid[msg.research_run_uuid] ? (
-                                <DeepResearchPanel
-                                  theme={store.theme}
-                                  liveState={researchRunsByUuid[msg.research_run_uuid]}
-                                  documents={projectDocuments}
-                                  excludedDocUuids={excludedDocUuids}
-                                  defaultByokModel={selectedModel}
-                                  onRespond={handleRespondResearchRun}
-                                  onSubmitKeys={handleSubmitResearchKeys}
-                                  onStop={handleStopResearchRun}
-                                  onRefreshRun={handleRefreshResearchRun}
-                                  onInspectCitation={handleInspectResearchCitation}
-                                  onExportReport={handleExportResearchReport}
-                                />
-                              ) : (
-                                <>
-                                  {/* 1. Agent Activity Trace (`@shadcn/trace` + `@shadcn/code-block`) */}
-                                  {msg.trace_steps && msg.trace_steps.length > 0 && (
-                                    <Trace>
-                                      {msg.trace_steps.map((step) => {
-                                        const StepIcon =
-                                          step.kind === 'rag_hybrid'
-                                            ? SearchCheckIcon
-                                            : step.kind === 'graph_query'
-                                              ? DatabaseIcon
-                                              : step.kind === 'web_search'
-                                                ? GlobeIcon
-                                                : CpuIcon
-
-                                        if (!step.output) {
-                                          return (
-                                            <TraceLine key={step.id} status={step.status}>
-                                              <TraceIcon>
-                                                <StepIcon />
-                                              </TraceIcon>
-                                              <TraceTitle>{step.title}</TraceTitle>
-                                              {step.description && (
-                                                <TraceDescription>
-                                                  {step.description}
-                                                </TraceDescription>
-                                              )}
-                                            </TraceLine>
-                                          )
-                                        }
-
-                                        return (
-                                          <TraceCollapsible key={step.id}>
-                                            <TraceCollapsibleTrigger>
-                                              <TraceLine status={step.status}>
-                                                <TraceIcon>
-                                                  <StepIcon />
-                                                </TraceIcon>
-                                                <TraceTitle>{step.title}</TraceTitle>
-                                                {step.description && (
-                                                  <TraceDescription>
-                                                    {step.description}
-                                                  </TraceDescription>
-                                                )}
-                                              </TraceLine>
-                                            </TraceCollapsibleTrigger>
-                                            <TraceCollapsibleContent>
-                                              <CodeBlock size="sm" className="my-1">
-                                                <CodeBlockHeader>
-                                                  <CodeBlockTitle>
-                                                    {step.kind === 'graph_query'
-                                                      ? 'Knowledge Graph Lookup'
-                                                      : step.kind === 'rag_hybrid'
-                                                        ? 'Document Passage Search'
-                                                        : step.kind === 'web_search'
-                                                          ? 'Web Search Lookup'
-                                                          : 'Reasoning Step'}
-                                                  </CodeBlockTitle>
-                                                  <CodeBlockActions>
-                                                    <CodeBlockCopyButton
-                                                      value={step.output}
-                                                    />
-                                                  </CodeBlockActions>
-                                                </CodeBlockHeader>
-                                                <CodeBlockContent wrap>
-                                                  {step.output}
-                                                </CodeBlockContent>
-                                              </CodeBlock>
-                                            </TraceCollapsibleContent>
-                                          </TraceCollapsible>
-                                        )
-                                      })}
-                                    </Trace>
-                                  )}
-
-                                  {/* 2. Sources Used Collapsible (`ai-elements/sources` pattern) */}
-                                  {msg.citations && msg.citations.length > 0 && (
-                                    <Trace>
-                                      <TraceCollapsible>
-                                        <TraceCollapsibleTrigger>
-                                          <TraceLine>
-                                            <TraceIcon>
-                                              <BookOpenIcon />
-                                            </TraceIcon>
-                                            <TraceTitle>
-                                              Used {msg.citations.length} cited source
-                                              {msg.citations.length === 1 ? '' : 's'}
-                                            </TraceTitle>
-                                            <TraceDescription>
-                                              {msg.model} · {msg.effort} effort
-                                            </TraceDescription>
-                                          </TraceLine>
-                                        </TraceCollapsibleTrigger>
-                                        <TraceCollapsibleContent className="flex flex-col gap-1.5">
-                                          {msg.citations.map((cit) => {
-                                            const isCurrentlyExcluded =
-                                              cit.doc_uuid &&
-                                              excludedDocUuids.includes(cit.doc_uuid)
-                                            const kindBadge =
-                                              cit.source_kind === 'url' ? 'web' : 'document'
-                                            return (
-                                              <div
-                                                key={cit.citation_id}
-                                                className="flex flex-wrap items-center gap-2 text-xs"
-                                              >
-                                                <Badge
-                                                  variant="secondary"
-                                                  className="font-mono text-[10px] tabular-nums"
-                                                >
-                                                  [{cit.rank}] {kindBadge}
-                                                </Badge>
-                                                {cit.doc_uuid ? (
-                                                  <button
-                                                    type="button"
-                                                    onClick={() =>
-                                                      void handleOpenPassageInspector({
-                                                        docUuid: cit.doc_uuid!,
-                                                        filename: cit.filename,
-                                                        targetPage: cit.page_start,
-                                                        targetPara: cit.para_start,
-                                                        targetChunkId: cit.source_id,
-                                                        highlightExcerpt: cit.excerpt,
-                                                      })
-                                                    }
-                                                    className="font-medium text-foreground underline-offset-2 hover:text-primary hover:underline"
-                                                  >
-                                                    {cit.filename}
-                                                  </button>
-                                                ) : (
-                                                  <span className="font-medium text-foreground">
-                                                    {cit.filename}
-                                                  </span>
-                                                )}
-                                                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                                  ({cit.heading_path} · {cit.page_label})
-                                                </span>
-                                                {isCurrentlyExcluded && (
-                                                  <Badge
-                                                    variant="outline"
-                                                    className="border-destructive/40 text-[10px] text-destructive"
-                                                  >
-                                                    Unticked now
-                                                  </Badge>
-                                                )}
-                                              </div>
-                                            )
-                                          })}
-                                        </TraceCollapsibleContent>
-                                      </TraceCollapsible>
-                                    </Trace>
-                                  )}
-
-                                  {/* 3. Formatted Answer Text */}
-                                  {msg.status === 'cancelled' && (
-                                    <div className="flex items-center gap-1.5">
-                                      <Badge
-                                        variant="outline"
-                                        className="border-amber-500/40 bg-amber-500/10 font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300"
-                                      >
-                                        Stopped
-                                      </Badge>
-                                    </div>
-                                  )}
-                                  <AgentMarkdown
-                                    content={msg.content}
-                                    animateTokens={isTokenStreaming}
-                                    onStreamComplete={() =>
-                                      setStreamingMessageUuid((curr) =>
-                                        curr === msg.message_uuid ? null : curr,
-                                      )
-                                    }
-                                  />
-
-                                  {/* 4. Inline Citations (`ai-elements/inline-citation` HoverCard pattern) */}
-                                  {!isTokenStreaming && msg.citations && msg.citations.length > 0 && (
-                                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                      {msg.citations.map((cit) => {
-                                        const isCurrentlyExcluded =
-                                          cit.doc_uuid &&
-                                          excludedDocUuids.includes(cit.doc_uuid)
-
-                                        return (
-                                          <HoverCard
-                                            key={cit.citation_id}
-                                            openDelay={150}
-                                            closeDelay={100}
-                                          >
-                                            <HoverCardTrigger asChild>
-                                              <Button
-                                                type="button"
-                                                variant="secondary"
-                                                size="xs"
-                                                onClick={() => {
-                                                  if (cit.doc_uuid) {
-                                                    void handleOpenPassageInspector({
-                                                      docUuid: cit.doc_uuid,
-                                                      filename: cit.filename,
-                                                      targetPage: cit.page_start,
-                                                      targetPara: cit.para_start,
-                                                      targetChunkId: cit.source_id,
-                                                      highlightExcerpt: cit.excerpt,
-                                                    })
-                                                  } else if (
-                                                    cit.source_kind === 'url' &&
-                                                    cit.source_id.startsWith('http')
-                                                  ) {
-                                                    window.open(
-                                                      cit.source_id,
-                                                      '_blank',
-                                                      'noopener,noreferrer',
-                                                    )
-                                                  }
-                                                }}
-                                                className="font-mono text-[11px] tabular-nums"
-                                                title={
-                                                  cit.doc_uuid
-                                                    ? `Inspect ${cit.filename} at ${cit.page_label}`
-                                                    : cit.filename
-                                                }
-                                              >
-                                                [{cit.rank}] {cit.filename} · {cit.page_label}
-                                              </Button>
-                                            </HoverCardTrigger>
-                                            <HoverCardContent
-                                              data-workspace-theme={store.theme}
-                                              align="start"
-                                              className="flex w-80 flex-col gap-2 text-xs"
-                                            >
-                                              <div className="flex items-center justify-between gap-2">
-                                                <span className="truncate font-semibold text-foreground">
-                                                  {cit.filename}
-                                                </span>
-                                                <Badge
-                                                  variant="outline"
-                                                  className="font-mono text-[10px] tabular-nums"
-                                                >
-                                                  {cit.page_label}
-                                                </Badge>
-                                              </div>
-                                              <div className="font-mono text-[11px] text-muted-foreground">
-                                                {cit.heading_path}
-                                              </div>
-                                              <blockquote className="border-l-2 border-primary/50 pl-2.5 italic text-muted-foreground">
-                                                &ldquo;{cit.excerpt}&rdquo;
-                                              </blockquote>
-                                              {cit.doc_uuid && (
-                                                <Button
-                                                  type="button"
-                                                  variant="outline"
-                                                  size="xs"
-                                                  onClick={() =>
-                                                    void handleOpenPassageInspector({
-                                                      docUuid: cit.doc_uuid!,
-                                                      filename: cit.filename,
-                                                      targetPage: cit.page_start,
-                                                      targetPara: cit.para_start,
-                                                      targetChunkId: cit.source_id,
-                                                      highlightExcerpt: cit.excerpt,
-                                                    })
-                                                  }
-                                                  className="mt-0.5 w-full justify-center font-mono text-[11px]"
-                                                >
-                                                  <BookOpenIcon data-icon="inline-start" />
-                                                  Inspect passage ({cit.page_label})
-                                                </Button>
-                                              )}
-                                              {isCurrentlyExcluded && (
-                                                <p className="font-mono text-[11px] text-destructive">
-                                                  Note: This source is currently unticked in the right sidebar.
-                                                </p>
-                                              )}
-                                            </HoverCardContent>
-                                          </HoverCard>
-                                        )
-                                      })}
-                                    </div>
-                                  )}
-
-                                  {/* 5. Copy + PDF/DOCX export, only for answers saved on the server */}
-                                  {!isTokenStreaming &&
-                                    msg.status === 'answered' &&
-                                    !msg.local_only &&
-                                    msg.convo_uuid !== 'draft' &&
-                                    project && (
-                                      <MessageActions
-                                        content={msg.content}
-                                        getToken={() => getEffectiveIdToken(user?.idToken)}
-                                        projectUuid={project.project_uuid}
-                                        convoUuid={msg.convo_uuid}
-                                        messageUuid={msg.message_uuid}
-                                        theme={store.theme}
-                                        onError={setWorkspaceError}
-                                      />
-                                    )}
-                                </>
-                              )}
-                            </MessageContent>
-                          </Message>
-                        </MessageScrollerItem>
-                      )
+                  }
+                  onUploadFiles={(files) => {
+                    handlePromptChatAttachments(files)
+                  }}
+                  extractingAttachment={extractingTempAttachments}
+                  onSendMessage={() => {
+                    void handleSendMessage()
+                  }}
+                  onStopResponse={() => {
+                    void handleStopResponse()
+                  }}
+                  sendingMessage={sendingMessage}
+                  stoppingMessage={stoppingMessage}
+                  includedDocsCount={includedDocuments.length}
+                  dailyLlmCalls={project.daily_llm_calls}
+                  selectedModel={selectedModel}
+                  onSelectModel={handleSelectModel}
+                  selectedEffort={selectedEffort}
+                  onSelectEffort={setSelectedEffort}
+                  researchMode={researchMode}
+                  onChangeResearchMode={setResearchMode}
+                  selectedResearchSuite={selectedResearchSuite}
+                  onSelectResearchSuite={handleSelectResearchSuite}
+                  modelSetOverrides={modelSetOverrides}
+                  deepResearchWebEnabled={deepResearchWebEnabled}
+                  onToggleDeepResearchWeb={setDeepResearchWebEnabled}
+                  executionMode={executionMode}
+                  onChangeExecutionMode={setExecutionMode}
+                  webSearchConfigured={webSearchConfigured}
+                  onOpenKeysSettings={() => openSettingsDialog('keys')}
+                  isConvoWindowFull={isConvoWindowFull}
+                  convoMessageCount={convoMessageCount}
+                  maxConvoMessages={maxConvoMessages}
+                  contextPercent={contextPercent}
+                  convoWindowPercent={convoWindowPercent}
+                  totalConvoTokens={totalConvoTokens}
+                  compactedMsgCount={compactedMsgCount}
+                  compactingConvo={compactingConvo}
+                  onCompactConversation={() => {
+                    void handleCompactConversation()
+                  }}
+                  onStartFreshChatWithMemory={() => {
+                    void handleStartFreshChatWithMemory()
+                  }}
+                  conversations={filteredConversations}
+                  activeConvoUuid={activeConversation?.convo_uuid ?? 'draft'}
+                  isDraftConvo={isDraftConvo}
+                  convoSearchQuery={convoSearchQuery}
+                  onConvoSearchQueryChange={setConvoSearchQuery}
+                  convoVisibilityFilter={convoVisibilityFilter}
+                  onConvoVisibilityFilterChange={setConvoVisibilityFilter}
+                  renamingConvoUuid={renamingSidebarConvoUuid}
+                  titleDraft={convoTitleDraft}
+                  onTitleDraftChange={setConvoTitleDraft}
+                  onStartRename={(convo) => {
+                    setConvoTitleDraft(convo.title)
+                    setRenamingSidebarConvoUuid(convo.convo_uuid)
+                  }}
+                  onSaveRename={(convoUuid) => {
+                    void handleSaveConvoTitle(convoUuid)
+                  }}
+                  onCancelRename={() => setRenamingSidebarConvoUuid(null)}
+                  onSelectConversation={handleSelectConversation}
+                  onChangeVisibility={(convo, visibility) => {
+                    void handleSetConversationVisibility(convo, visibility)
+                  }}
+                  onRequestDelete={(convo) =>
+                    setPendingDelete({
+                      kind: 'conversation',
+                      id: convo.convo_uuid,
+                      label: convo.title,
                     })
-                  )}
-                </MessageScrollerContent>
-              </MessageScrollerViewport>
-              <MessageScrollerButton />
-            </MessageScroller>
-          </MessageScrollerProvider>
-
-          {/* Bottom Prompt Composer (Gemini/ChatGPT-style Tools menu + Deep Research suite selector) */}
-          <ChatComposer
-            theme={store.theme}
-            composerFileInputRef={composerFileInputRef}
-            promptInput={promptInput}
-            onPromptInputChange={setPromptInput}
-            stagedAttachments={stagedAttachments}
-            onRemoveStagedAttachment={(id) =>
-              setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
-            }
-            onUploadFiles={(files) => {
-              handlePromptChatAttachments(files)
-            }}
-            extractingAttachment={extractingTempAttachments}
-            onSendMessage={() => {
-              void handleSendMessage()
-            }}
-            onStopResponse={() => {
-              void handleStopResponse()
-            }}
-            sendingMessage={sendingMessage}
-            stoppingMessage={stoppingMessage}
-            includedDocsCount={includedDocuments.length}
-            totalDocsCount={projectDocuments.length}
-            dailyLlmCalls={project.daily_llm_calls}
-            selectedModel={selectedModel}
-            onSelectModel={handleSelectModel}
-            selectedEffort={selectedEffort}
-            onSelectEffort={setSelectedEffort}
-            researchMode={researchMode}
-            onChangeResearchMode={setResearchMode}
-            selectedResearchSuite={selectedResearchSuite}
-            onSelectResearchSuite={handleSelectResearchSuite}
-            modelSetOverrides={modelSetOverrides}
-            deepResearchWebEnabled={deepResearchWebEnabled}
-            onToggleDeepResearchWeb={setDeepResearchWebEnabled}
-            executionMode={executionMode}
-            onChangeExecutionMode={setExecutionMode}
-            webSearchConfigured={webSearchConfigured}
-            onOpenKeysSettings={() => openSettingsDialog('keys')}
-            isConvoWindowFull={isConvoWindowFull}
-            convoMessageCount={convoMessageCount}
-            maxConvoMessages={maxConvoMessages}
-            contextPercent={contextPercent}
-            convoWindowPercent={convoWindowPercent}
-            totalConvoTokens={totalConvoTokens}
-            compactedMsgCount={compactedMsgCount}
-            compactingConvo={compactingConvo}
-            canCompactConvo={
-              !isDraftConvo && activeConversation?.convo_uuid !== 'draft'
-            }
-            onCompactConversation={() => {
-              void handleCompactConversation()
-            }}
-            onStartFreshChatWithMemory={() => {
-              void handleStartFreshChatWithMemory()
-            }}
-          />
-        </main>
-
-        {/* RIGHT PANEL: Collapsible Sources & Artifacts Sidebar / Mobile Sheet */}
-        <ResponsiveSidePanel
-          side="right"
-          isDesktop={isDesktopLayout}
-          desktopOpen={rightSidebarOpen}
-          mobileOpen={mobileRightOpen}
-          onMobileOpenChange={setMobileRightOpen}
-          title="Project Sources and Artifacts"
-          theme={store.theme}
-          asideClassName="flex w-80 shrink-0 flex-col border-l border-border bg-gradient-to-b from-sidebar via-sidebar to-sidebar/95 text-sidebar-foreground shadow-2xs sm:w-88"
-        >
-          {/* Sidebar Segmented Toggle Header (`Sources | Artifacts`) */}
-          <div className="flex flex-col gap-2.5 border-b border-border bg-muted/25 px-3.5 py-3">
-            <div
-              role="tablist"
-              aria-label="Right sidebar mode"
-              className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-card/80 p-1"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightSidebarTab === 'sources'}
-                data-testid="kc-sidebar-tab-sources"
-                onClick={() => setRightSidebarTab('sources')}
-                className={cn(
-                  'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                  rightSidebarTab === 'sources'
-                    ? 'bg-primary text-primary-foreground shadow-2xs'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                <DatabaseIcon className="size-3.5" />
-                <span>Sources</span>
-                <span
-                  className={cn(
-                    'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
-                    rightSidebarTab === 'sources'
-                      ? 'bg-primary-foreground/20 text-primary-foreground'
-                      : 'bg-muted text-foreground/80',
-                  )}
-                >
-                  {projectDocuments.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightSidebarTab === 'artifacts'}
-                data-testid="kc-sidebar-tab-artifacts"
-                onClick={() => setRightSidebarTab('artifacts')}
-                className={cn(
-                  'flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                  rightSidebarTab === 'artifacts'
-                    ? 'bg-primary text-primary-foreground shadow-2xs'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {activeJobs.some((j) => j.type === 'artifact') ? (
-                  <Spinner className="size-3.5 shrink-0" />
-                ) : (
-                  <LayersIcon className="size-3.5" />
-                )}
-                <span>Artifacts</span>
-                <span
-                  className={cn(
-                    'rounded px-1.5 py-0.2 text-[11px] font-medium tabular-nums',
-                    rightSidebarTab === 'artifacts'
-                      ? 'bg-primary-foreground/20 text-primary-foreground'
-                      : 'bg-muted text-foreground/80',
-                  )}
-                >
-                  {projectArtifacts.length}
-                </span>
-              </button>
-            </div>
-
-            {rightSidebarTab === 'artifacts' && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="min-w-0 truncate text-xs text-foreground/75">
-                  Generated workspace documents
-                </span>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="xs"
-                  data-testid="kc-open-create-artifact-btn"
-                  onClick={() => setCreateArtifactDialogOpen(true)}
-                  className="h-7 shrink-0 px-2.5 text-xs font-medium"
-                >
-                  <PlusIcon data-icon="inline-start" />
-                  New Artifact
-                </Button>
-              </div>
-            )}
-          </div>
-
-          {rightSidebarTab === 'sources' ? (
-            <>
-              {/* Upload Documents Dropzone (`POST /upload`) */}
-              <div className="border-b border-border p-3.5">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="sr-only"
-                  onChange={(e) => {
-                    void handleUploadFiles(e.target.files, false)
-                    e.target.value = ''
-                  }}
+                  }
+                  isConversationWorking={isConversationWorking}
                 />
-
-                <div
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    void handleUploadFiles(e.dataTransfer.files, false)
-                  }}
-                  className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/80 px-3.5 py-4 text-center transition-colors hover:border-primary/60 hover:bg-card"
-                >
-                  <div className="flex size-8 items-center justify-center rounded-md bg-muted text-primary">
-                    {uploadingDoc || hasInFlightDocs ? (
-                      <Spinner className="size-4" />
-                    ) : (
-                      <UploadIcon className="size-4" />
-                    )}
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-[13.5px] font-semibold text-foreground">
-                      Upload Source Documents
-                    </span>
-                    <span className="text-xs leading-relaxed text-foreground/75">
-                      {SUPPORTED_EXTENSIONS.join(', ')}
-                    </span>
-                    <span className="text-xs font-medium text-foreground/65">
-                      Max 5 MB
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={uploadingDoc}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="mt-1 h-8 px-3 text-xs font-medium"
-                  >
-                    <PlusIcon data-icon="inline-start" />
-                    {uploadingDoc || hasInFlightDocs
-                      ? 'Preprocessing & chunking...'
-                      : 'Select Files'}
-                  </Button>
-                </div>
-
-                {uploadBanner && (
-                  <div
-                    role="status"
-                    className={cn(
-                      'mt-2 flex items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
-                      uploadBanner.kind === 'ok'
-                        ? 'border-primary/30 bg-primary/10 text-foreground'
-                        : 'border-destructive/40 bg-destructive/10 text-destructive',
-                    )}
-                  >
-                    <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">{uploadBanner.text}</span>
-                    <button
-                      type="button"
-                      onClick={() => setUploadBanner(null)}
-                      className="shrink-0 text-muted-foreground hover:text-foreground"
-                      aria-label="Dismiss upload message"
-                    >
-                      <XIcon className="size-3.5" />
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Source Selection Controls Header (`conversation_excluded_sources`) */}
-              <div className="flex items-center justify-between border-b border-border bg-muted/25 px-3.5 py-2">
-                <span className="text-xs font-medium text-foreground tabular-nums">
-                  Included: {includedDocuments.length} of {projectDocuments.length}
-                </span>
-                <div className="flex items-center gap-1">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={handleSelectAllSources}
-                    disabled={excludedDocUuids.length === 0}
-                    className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
-                  >
-                    All
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    onClick={handleClearAllSources}
-                    disabled={includedDocuments.length === 0}
-                    className="h-7 px-2 text-xs font-medium text-foreground/85 hover:text-foreground disabled:text-muted-foreground/50"
-                  >
-                    None
-                  </Button>
-                </div>
-              </div>
-
-              {/* Uploaded Documents List with Checkboxes */}
-              <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
-                {inFlightProjectDocuments.length > 0 && (
-                  <div
-                    data-testid="kc-sources-processing-queue"
-                    className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
-                  >
-                    <div className="flex items-center justify-between text-xs font-medium text-primary">
-                      <span className="flex items-center gap-1.5">
-                        <Spinner className="size-3.5" />
-                        Processing ({inFlightProjectDocuments.length})
-                      </span>
-                      <span className="text-[11px] text-foreground/70">Background</span>
-                    </div>
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      {inFlightProjectDocuments.map((doc) => {
-                        const matchingJob = activeJobs.find(
-                          (j) =>
-                            j.type === 'ingest' &&
-                            (j.doc_uuid === doc.doc_uuid ||
-                              j.payload?.doc_uuid === doc.doc_uuid),
-                        )
-                        const stageLabel =
-                          matchingJob?.stage ||
-                          matchingJob?.status ||
-                          doc.status
-                        const isCancelling = Boolean(
-                          matchingJob &&
-                          (cancellingJobId === matchingJob.job_id ||
-                            matchingJob.cancel_requested),
-                        )
-                        return (
-                          <div
-                            key={doc.doc_uuid}
-                            className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
-                          >
-                            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                              <span
-                                title={doc.filename}
-                                className="truncate font-medium text-foreground"
-                              >
-                                {doc.filename}
-                              </span>
-                              <span className="text-[11px] capitalize text-foreground/70">
-                                {isCancelling
-                                  ? 'Cancelling...'
-                                  : stageLabel.replace(/_/g, ' ')}
-                              </span>
-                            </div>
-                            {matchingJob && (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="xs"
-                                disabled={isCancelling}
-                                onClick={() =>
-                                  void handleCancelBackgroundJob(
-                                    matchingJob.job_id,
-                                  )
-                                }
-                                className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              >
-                                Cancel
-                              </Button>
-                            )}
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {projectDocuments.length === 0 &&
-                  inFlightProjectDocuments.length === 0 ? (
-                  <Empty className="border border-dashed border-border bg-card/30 py-8">
-                    <EmptyHeader>
-                      <EmptyMedia variant="icon">
-                        <FileTextIcon />
-                      </EmptyMedia>
-                      <EmptyTitle className="text-sm">No sources uploaded</EmptyTitle>
-                      <EmptyDescription className="text-xs">
-                        Upload PDFs, Markdown notes, tables, or architecture diagrams above to ground agent answers.
-                      </EmptyDescription>
-                    </EmptyHeader>
-                  </Empty>
-                ) : projectDocuments.length === 0 ? null : (
-                  <div
-                    role="group"
-                    aria-label="Uploaded source documents"
-                    className="flex min-w-0 flex-col gap-1.5"
-                  >
-                    {projectDocuments.map((doc) => {
-                      const isIncluded = !excludedDocUuids.includes(doc.doc_uuid)
-                      const checkboxId = `source-check-${doc.doc_uuid}`
-                      const DocIcon =
-                        doc.doc_kind === 'architecture_diagram' ||
-                          doc.doc_kind === 'photo' ||
-                          doc.doc_kind === 'screenshot'
-                          ? ImageIcon
-                          : doc.doc_kind === 'table'
-                            ? FileSpreadsheetIcon
-                            : FileTextIcon
-
-                      return (
-                        <div
-                          key={doc.doc_uuid}
-                          className={cn(
-                            'group relative flex w-full min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 transition-colors',
-                            isIncluded
-                              ? 'border-border/80 bg-card text-foreground hover:border-primary/50'
-                              : 'border-border/40 bg-muted/20 text-muted-foreground opacity-65 hover:opacity-95',
-                          )}
-                        >
-                          <Checkbox
-                            id={checkboxId}
-                            checked={isIncluded}
-                            onCheckedChange={(checked) =>
-                              handleToggleSourceDocument(
-                                doc.doc_uuid,
-                                checked === true,
-                              )
-                            }
-                            className="shrink-0"
-                          />
-                          <label
-                            htmlFor={checkboxId}
-                            title={doc.filename}
-                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-[13px] font-medium leading-snug text-foreground"
-                          >
-                            <DocIcon className="size-3.5 shrink-0 text-primary" />
-                            <span className="truncate">{doc.filename}</span>
-                          </label>
-
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            onClick={() =>
-                              setPendingDelete({
-                                kind: 'document',
-                                id: doc.doc_uuid,
-                                label: doc.filename,
-                              })
-                            }
-                            aria-label={`Remove ${doc.filename}`}
-                            title="Delete document from Knowledge Base & Knowledge Graph"
-                            className="shrink-0 opacity-100 transition-opacity focus-visible:opacity-100 hover:text-destructive [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
-                          >
-                            <Trash2Icon />
-                          </Button>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Sidebar Footer Quota Summary */}
-              <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
-                <div className="flex items-center justify-between tabular-nums">
-                  <span>Project Document Quota</span>
-                  <span className="font-medium text-foreground">
-                    {projectDocuments.length} / {project.max_docs} docs
-                  </span>
-                </div>
-              </div>
-            </>
-          ) : (
-            /* ARTIFACTS TAB PANEL */
-            <>
-              <div className="border-b border-border p-3.5">
-                <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-card/80 p-3.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[13.5px] font-semibold text-foreground">
-                        Project Artifacts
-                      </span>
-                      <span className="text-xs leading-relaxed text-foreground/75">
-                        Generate grounded documents in .txt, .md, .pdf, or .docx format. Download locally or add to your Knowledge Base.
-                      </span>
-                    </div>
-                    <FileCodeIcon className="size-4 shrink-0 text-primary" />
-                  </div>
-                  <Button
-                    type="button"
-                    variant="default"
-                    size="sm"
-                    onClick={() => setCreateArtifactDialogOpen(true)}
-                    className="mt-0.5 h-8 w-full justify-center text-xs font-medium"
-                  >
-                    <SparklesIcon data-icon="inline-start" />
-                    Generate Artifact
-                  </Button>
-                </div>
-
-                {artifactBanner && (
-                  <div
-                    role="status"
-                    className={cn(
-                      'mt-2 flex flex-col gap-2 rounded-md border px-2.5 py-2 text-xs leading-snug',
-                      artifactBanner.kind === 'ok'
-                        ? 'border-primary/30 bg-primary/10 text-foreground'
-                        : 'border-destructive/40 bg-destructive/10 text-destructive',
-                    )}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="line-clamp-2 min-w-0 [overflow-wrap:anywhere]">
-                        {artifactBanner.text}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setArtifactBanner(null)}
-                        className="shrink-0 text-muted-foreground hover:text-foreground"
-                        aria-label="Dismiss artifact message"
-                      >
-                        <XIcon className="size-3.5" />
-                      </button>
-                    </div>
-                    {artifactBanner.artifact && (
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          onClick={() =>
-                            void handleDownloadArtifact(
-                              artifactBanner.artifact!.uuid,
-                              artifactBanner.artifact!.format,
-                            )
-                          }
-                          className="h-7 px-2 text-xs font-medium"
-                        >
-                          <DownloadIcon data-icon="inline-start" />
-                          Download .{artifactBanner.artifact.format.toUpperCase()}
-                        </Button>
+              ) : (
+                <>
+                  {/* Active Chat Header with Back to Project Home */}
+                  {activeConversation && (
+                    <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-3 sm:px-5">
+                      <div className="flex min-w-0 items-center gap-2">
                         <Button
                           type="button"
                           variant="ghost"
                           size="xs"
-                          onClick={() =>
-                            void handlePreviewArtifact(artifactBanner.artifact!.uuid)
-                          }
-                          className="h-7 px-2 text-xs font-medium"
+                          onClick={handleStartNewConversation}
+                          className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                          title="Back to Project overview"
                         >
-                          <EyeIcon data-icon="inline-start" />
-                          Preview
+                          <ArrowLeftIcon data-icon="inline-start" aria-hidden="true" />
+                          <span>Project</span>
                         </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-x-hidden overflow-y-auto p-3">
-                {activeJobs.filter((j) => j.type === 'artifact').length > 0 && (
-                  <div
-                    data-testid="kc-artifacts-processing-queue"
-                    className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-primary/30 bg-primary/5 p-2.5"
-                  >
-                    <div className="flex items-center justify-between text-xs font-medium text-primary">
-                      <span className="flex items-center gap-1.5">
-                        <Spinner className="size-3.5" />
-                        Synthesizing Artifacts
-                      </span>
-                      <span className="text-[11px] text-foreground/70">Background</span>
-                    </div>
-                    <div className="flex min-w-0 flex-col gap-1.5">
-                      {activeJobs
-                        .filter((j) => j.type === 'artifact')
-                        .map((job) => {
-                          const title =
-                            typeof job.payload?.title === 'string' &&
-                              job.payload.title
-                              ? job.payload.title
-                              : 'Project Artifact'
-                          const jobFormat =
-                            typeof job.payload?.format === 'string' && job.payload.format
-                              ? job.payload.format
-                              : typeof job.payload?.preferred_format === 'string' &&
-                                job.payload.preferred_format
-                                ? job.payload.preferred_format
-                                : null
-                          const isCancelling =
-                            cancellingJobId === job.job_id ||
-                            job.cancel_requested
-                          return (
-                            <div
-                              key={job.job_id}
-                              className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs"
-                            >
-                              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                                <span
-                                  title={title}
-                                  className="truncate font-medium text-foreground"
-                                >
-                                  {title}
-                                </span>
-                                <span className="text-[11px] text-foreground/70">
-                                  <span className="capitalize">
-                                    {isCancelling
-                                      ? 'Cancelling...'
-                                      : (job.stage || job.status).replace(
-                                        /_/g,
-                                        ' ',
-                                      )}
-                                  </span>
-                                  {jobFormat && (
-                                    <span className="uppercase">
-                                      {' '}
-                                      · .{jobFormat}
-                                    </span>
-                                  )}
-                                </span>
-                              </div>
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                size="xs"
-                                disabled={isCancelling}
-                                onClick={() =>
-                                  void handleCancelBackgroundJob(job.job_id)
-                                }
-                                className="h-7 shrink-0 px-2 text-xs font-medium text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              >
-                                Cancel
-                              </Button>
-                            </div>
-                          )
-                        })}
-                    </div>
-                  </div>
-                )}
-
-                {projectArtifacts.length === 0 &&
-                  activeJobs.filter((j) => j.type === 'artifact').length === 0 ? (
-                  <Empty className="border border-dashed border-border bg-card/30 py-8">
-                    <EmptyHeader>
-                      <EmptyMedia variant="icon">
-                        <LayersIcon />
-                      </EmptyMedia>
-                      <EmptyTitle className="text-sm">No artifacts yet</EmptyTitle>
-                      <EmptyDescription className="text-xs">
-                        Ask the agent in chat to create a document, or click &ldquo;Generate Artifact&rdquo; above.
-                      </EmptyDescription>
-                    </EmptyHeader>
-                  </Empty>
-                ) : projectArtifacts.length === 0 ? null : (
-                  <div className="flex min-w-0 flex-col gap-2.5">
-                    {projectArtifacts.map((art) => {
-                      const isPromoting = promotingArtifactId === art.artifact_uuid
-                      const preferredFmt = (
-                        art.preferred_format ||
-                        art.format ||
-                        'md'
-                      ).toUpperCase()
-                      return (
-                        <div
-                          key={art.artifact_uuid}
-                          className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/50"
+                        <span
+                          className="text-xs text-border select-none"
+                          aria-hidden="true"
                         >
-                          <div className="flex min-w-0 items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                              className="flex min-w-0 flex-1 flex-col gap-1 text-left"
-                            >
-                              <span
-                                title={art.title}
-                                className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-foreground hover:text-primary [overflow-wrap:anywhere]"
-                              >
-                                {art.title}
-                              </span>
-                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-foreground/75 tabular-nums">
-                                <Badge
-                                  variant="secondary"
-                                  className="border border-border/80 px-1.5 py-0.5 text-[11px] font-medium uppercase text-foreground/90"
-                                >
-                                  .{preferredFmt}
-                                </Badge>
-                                <span>v{art.current_version}</span>
-                              </div>
-                            </button>
+                          /
+                        </span>
+                        {isRenamingConvo ? (
+                          <input
+                            type="text"
+                            value={convoTitleDraft}
+                            onChange={(e) => setConvoTitleDraft(e.target.value)}
+                            onBlur={() =>
+                              handleSaveConvoTitle(activeConversation.convo_uuid)
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                handleSaveConvoTitle(activeConversation.convo_uuid)
+                              } else if (e.key === 'Escape') {
+                                setIsRenamingConvo(false)
+                              }
+                            }}
+                            autoFocus
+                            className="h-8 w-full max-w-xs rounded border border-border bg-card px-2 text-base font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-ring sm:h-7 sm:w-80 sm:text-sm"
+                          />
+                        ) : (
+                          <h2
+                            className="truncate text-sm font-semibold tracking-tight text-foreground sm:text-[15px]"
+                            title={activeConversation.title}
+                          >
+                            {activeConversation.title}
+                          </h2>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        {/* Conversation Options Menu (...) */}
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
                             <Button
                               type="button"
                               variant="ghost"
                               size="icon-xs"
-                              onClick={() =>
-                                setPendingDelete({
-                                  kind: 'artifact',
-                                  id: art.artifact_uuid,
-                                  label: art.title,
-                                })
-                              }
-                              aria-label={`Delete ${art.title}`}
-                              title="Delete artifact"
-                              className="shrink-0 text-muted-foreground hover:text-destructive"
+                              className="text-foreground/75 hover:text-foreground"
+                              aria-label="Conversation options"
+                              title="More options"
                             >
-                              <Trash2Icon />
+                              <MoreHorizontalIcon className="size-4" />
                             </Button>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-2.5">
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() => void handlePreviewArtifact(art.artifact_uuid)}
-                              className="h-7 px-2.5 text-xs font-medium"
-                            >
-                              <EyeIcon data-icon="inline-start" />
-                              Preview
-                            </Button>
-
-                            {/* Install / Download Dropdown (TXT / MD / PDF / DOCX) */}
-                            <DropdownMenu>
-                              <DropdownMenuTrigger asChild>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="xs"
-                                  className="h-7 px-2.5 text-xs font-medium"
-                                  disabled={
-                                    exportingArtifactKey !== null &&
-                                    exportingArtifactKey.startsWith(art.artifact_uuid)
-                                  }
-                                >
-                                  <DownloadIcon data-icon="inline-start" />
-                                  Install
-                                  <ChevronDownIcon data-icon="inline-end" />
-                                </Button>
-                              </DropdownMenuTrigger>
-                              <DropdownMenuContent
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent
+                            data-workspace-theme={store.theme}
+                            align="end"
+                            className="w-52 font-sans"
+                          >
+                            <DropdownMenuSub>
+                              <DropdownMenuSubTrigger className="text-sm">
+                                {activeConversation.visibility === 'private' ? (
+                                  <LockIcon className="size-3.5 text-foreground/80" />
+                                ) : (
+                                  <Share2Icon className="size-3.5 text-foreground/80" />
+                                )}
+                                <span className="flex-1">Visibility</span>
+                                <span className="text-xs font-medium capitalize text-foreground/70">
+                                  {activeConversation.visibility}
+                                </span>
+                              </DropdownMenuSubTrigger>
+                              <DropdownMenuSubContent
                                 data-workspace-theme={store.theme}
-                                align="start"
                                 className="w-48 font-sans"
                               >
-                                <DropdownMenuLabel className="text-xs text-foreground/75">
-                                  Download Format
-                                </DropdownMenuLabel>
-                                <DropdownMenuItem
-                                  onClick={() =>
-                                    void handleDownloadArtifact(art.artifact_uuid, 'txt')
+                                <DropdownMenuRadioGroup
+                                  value={activeConversation.visibility}
+                                  onValueChange={(val) =>
+                                    void handleSetConversationVisibility(
+                                      activeConversation,
+                                      val as ConversationVisibility,
+                                    )
                                   }
                                 >
-                                  Plain Text (.txt)
-                                </DropdownMenuItem>
-                                <DropdownMenuItem
-                                  onClick={() =>
-                                    void handleDownloadArtifact(art.artifact_uuid, 'md')
-                                  }
-                                >
-                                  Markdown (.md)
-                                </DropdownMenuItem>
-                                <DropdownMenuItem
-                                  onClick={() =>
-                                    void handleDownloadArtifact(art.artifact_uuid, 'pdf')
-                                  }
-                                >
-                                  PDF Document (.pdf)
-                                </DropdownMenuItem>
-                                <DropdownMenuItem
-                                  onClick={() =>
-                                    void handleDownloadArtifact(art.artifact_uuid, 'docx')
-                                  }
-                                >
-                                  Word Document (.docx)
-                                </DropdownMenuItem>
-                              </DropdownMenuContent>
-                            </DropdownMenu>
+                                  <DropdownMenuRadioItem value="shared" className="text-sm">
+                                    <UsersIcon className="size-3.5 text-foreground/80" />
+                                    <span>Shared</span>
+                                  </DropdownMenuRadioItem>
+                                  <DropdownMenuRadioItem value="private" className="text-sm">
+                                    <LockIcon className="size-3.5 text-foreground/80" />
+                                    <span>Private</span>
+                                  </DropdownMenuRadioItem>
+                                </DropdownMenuRadioGroup>
+                              </DropdownMenuSubContent>
+                            </DropdownMenuSub>
 
-                            {/* Add to Knowledge Base button */}
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="xs"
-                              disabled={isPromoting}
-                              onClick={() => void handlePromoteArtifactToKb(art)}
-                              className="h-7 px-2.5 text-xs font-medium"
-                              title="Index this artifact into the project Knowledge Base"
+                            <DropdownMenuItem
+                              disabled={compactingConvo || convoMessageCount < 2}
+                              onClick={() => void handleCompactConversation()}
+                              className="text-sm"
                             >
-                              {isPromoting ? (
-                                <Spinner className="size-3" />
-                              ) : (
-                                <DatabaseIcon data-icon="inline-start" />
-                              )}
-                              Add to KB
-                            </Button>
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
+                              <LayersIcon className="size-3.5" />
+                              {compactingConvo ? 'Compacting...' : 'Compact chat'}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              onClick={() => {
+                                setConvoTitleDraft(activeConversation.title)
+                                setIsRenamingConvo(true)
+                              }}
+                              className="text-sm"
+                            >
+                              <PencilIcon className="size-3.5" />
+                              Rename
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'conversation',
+                                  id: activeConversation.convo_uuid,
+                                  label: activeConversation.title,
+                                })
+                              }
+                              className="text-sm text-destructive focus:text-destructive"
+                            >
+                              <Trash2Icon className="size-3.5" />
+                              Delete
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>
+                    </div>
+                  )}
 
-              <div className="border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
-                <div className="flex items-center justify-between tabular-nums">
-                  <span>Project Artifacts</span>
-                  <span className="font-medium text-foreground">{projectArtifacts.length} saved</span>
+                  {/* Message Scroller Thread (`@shadcn/message-scroller`) */}
+                  <MessageScrollerProvider autoScroll>
+                    <MessageScroller className="flex-1">
+                      <MessageScrollerViewport className="px-3 py-2 sm:px-6">
+                        <MessageScrollerContent
+                          className={cn(
+                            'mx-auto w-full max-w-3xl gap-4',
+                            displayMessages.length === 0 && 'h-full justify-center',
+                          )}
+                        >
+                          {displayMessages.length === 0 ? (
+                            <MessageScrollerItem className="flex w-full flex-1 flex-col items-center justify-center py-8 text-center">
+                              <p className="text-sm text-muted-foreground">
+                                Send a message below to continue this conversation.
+                              </p>
+                            </MessageScrollerItem>
+                          ) : (
+                            displayMessages.map((msg) => {
+                              if (msg.type === 'human') {
+                                return (
+                                  <MessageScrollerItem
+                                    key={msg.message_uuid}
+                                    scrollAnchor
+                                  >
+                                    <Message align="end">
+                                      <MessageContent>
+                                        {msg.attachments && msg.attachments.length > 0 && (
+                                          <AttachmentGroup className="justify-end">
+                                            {msg.attachments.map((att) => (
+                                              <Attachment key={att.id} size="sm">
+                                                <AttachmentMedia>
+                                                  <FileTextIcon />
+                                                </AttachmentMedia>
+                                                <AttachmentTitle>{att.name}</AttachmentTitle>
+                                              </Attachment>
+                                            ))}
+                                          </AttachmentGroup>
+                                        )}
+                                        <Bubble align="end" variant="secondary">
+                                          <BubbleContent>{msg.content}</BubbleContent>
+                                        </Bubble>
+                                        <div className="flex items-center justify-end gap-2 self-end">
+                                          <span className="font-mono text-[10px] text-muted-foreground">
+                                            Scoped to {msg.source_scope.length} source
+                                            {msg.source_scope.length === 1 ? '' : 's'} · {msg.mode.toUpperCase()}
+                                          </span>
+                                          {msg.content.trim() && (
+                                            <CopyButton
+                                              value={msg.content}
+                                              label="Copy"
+                                              copiedLabel="Copied"
+                                              showLabel
+                                              ariaLabel="Copy prompt"
+                                              data-testid="kc-copy-user-prompt-btn"
+                                              className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                            />
+                                          )}
+                                        </div>
+                                      </MessageContent>
+                                    </Message>
+                                  </MessageScrollerItem>
+                                )
+                              }
+
+                              const linkedResearchState = msg.research_run_uuid
+                                ? researchRunsByUuid[msg.research_run_uuid]
+                                : undefined
+                              const isThinkingMsg = !linkedResearchState && msg.status === 'streaming'
+                              const isResearchActivelyRunning = Boolean(
+                                linkedResearchState &&
+                                !isResearchRunTerminal(linkedResearchState.run.status) &&
+                                !linkedResearchState.run.pending_interrupt,
+                              )
+                              const isTokenStreaming = msg.message_uuid === streamingMessageUuid
+
+                              return (
+                                <MessageScrollerItem key={msg.message_uuid}>
+                                  <Message align="start">
+                                    <MessageAvatar className="hidden self-start overflow-visible bg-transparent sm:flex">
+                                      <AgentResponseOrbAvatar
+                                        color={auraPalette.color}
+                                        midColor={auraPalette.midColor}
+                                        deepColor={auraPalette.deepColor}
+                                        thinking={
+                                          isThinkingMsg ||
+                                          isResearchActivelyRunning ||
+                                          isTokenStreaming
+                                        }
+                                        orbStyle={currentOrbStyle}
+                                        originRectRef={orbOriginRectRef}
+                                      />
+                                    </MessageAvatar>
+
+                                    <MessageContent className="min-w-0 flex-1 gap-3">
+                                      <div className="flex items-center gap-2 sm:hidden">
+                                        <div className="size-6 shrink-0">
+                                          <AgentOrb
+                                            styleType={currentOrbStyle}
+                                            variant="avatar"
+                                            thinking={
+                                              isThinkingMsg ||
+                                              isResearchActivelyRunning ||
+                                              isTokenStreaming
+                                            }
+                                            color={auraPalette.color}
+                                            midColor={auraPalette.midColor}
+                                            deepColor={auraPalette.deepColor}
+                                            backgroundColor="transparent"
+                                            cursorInteraction={false}
+                                            className="size-full"
+                                          />
+                                        </div>
+                                        <span className="font-sans text-xs font-medium text-foreground/80">
+                                          Rustin AI
+                                        </span>
+                                      </div>
+                                      {isThinkingMsg ? (
+                                        pendingTraceSteps.length > 0 ? (
+                                          <Trace>
+                                            {pendingTraceSteps.map((step) => {
+                                              const isGraphHint =
+                                                step.kind === 'graph_query' ||
+                                                step.title.toLowerCase().includes('graph')
+                                              const StepIcon =
+                                                step.kind === 'rag_hybrid'
+                                                  ? SearchCheckIcon
+                                                  : isGraphHint
+                                                    ? DatabaseIcon
+                                                    : step.kind === 'web_search'
+                                                      ? GlobeIcon
+                                                      : CpuIcon
+                                              if (step.status !== 'running' && step.output) {
+                                                return (
+                                                  <TraceCollapsible key={step.id}>
+                                                    <TraceCollapsibleTrigger>
+                                                      <TraceLine status={step.status}>
+                                                        <TraceIcon>
+                                                          <StepIcon />
+                                                        </TraceIcon>
+                                                        <TraceTitle>{step.title}</TraceTitle>
+                                                        {step.description && (
+                                                          <TraceDescription>
+                                                            {step.description}
+                                                          </TraceDescription>
+                                                        )}
+                                                      </TraceLine>
+                                                    </TraceCollapsibleTrigger>
+                                                    <TraceCollapsibleContent>
+                                                      <CodeBlock size="sm" className="my-1">
+                                                        <CodeBlockHeader>
+                                                          <CodeBlockTitle>
+                                                            {isGraphHint
+                                                              ? 'Knowledge Graph Lookup'
+                                                              : step.kind === 'rag_hybrid'
+                                                                ? 'Document Passage Search'
+                                                                : step.kind === 'web_search'
+                                                                  ? 'Web Search Lookup'
+                                                                  : 'Reasoning Step'}
+                                                          </CodeBlockTitle>
+                                                        </CodeBlockHeader>
+                                                        <CodeBlockContent wrap>
+                                                          {step.output}
+                                                        </CodeBlockContent>
+                                                      </CodeBlock>
+                                                    </TraceCollapsibleContent>
+                                                  </TraceCollapsible>
+                                                )
+                                              }
+                                              return (
+                                                <TraceLine key={step.id} status={step.status}>
+                                                  <TraceIcon>
+                                                    {step.status === 'running' ? (
+                                                      <Spinner className="size-3.5" />
+                                                    ) : (
+                                                      <StepIcon />
+                                                    )}
+                                                  </TraceIcon>
+                                                  <TraceTitle>{step.title}</TraceTitle>
+                                                  {step.description && (
+                                                    <TraceDescription>{step.description}</TraceDescription>
+                                                  )}
+                                                </TraceLine>
+                                              )
+                                            })}
+                                          </Trace>
+                                        ) : (
+                                          <Trace>
+                                            <TraceLine status="running">
+                                              <TraceIcon>
+                                                <Spinner className="size-3.5" />
+                                              </TraceIcon>
+                                              <TraceTitle>Preparing retrieval &amp; tools...</TraceTitle>
+                                            </TraceLine>
+                                          </Trace>
+                                        )
+                                      ) : msg.research_run_uuid &&
+                                        researchRunsByUuid[msg.research_run_uuid] ? (
+                                        <DeepResearchPanel
+                                          theme={store.theme}
+                                          liveState={researchRunsByUuid[msg.research_run_uuid]}
+                                          documents={projectDocuments}
+                                          excludedDocUuids={excludedDocUuids}
+                                          defaultByokModel={selectedModel}
+                                          onRespond={handleRespondResearchRun}
+                                          onSubmitKeys={handleSubmitResearchKeys}
+                                          onStop={handleStopResearchRun}
+                                          onRefreshRun={handleRefreshResearchRun}
+                                          onInspectCitation={handleInspectResearchCitation}
+                                          onExportReport={handleExportResearchReport}
+                                        />
+                                      ) : (
+                                        <>
+                                          {/* 1. Agent Activity Trace (`@shadcn/trace` + `@shadcn/code-block`) */}
+                                          {msg.trace_steps && msg.trace_steps.length > 0 && (
+                                            <Trace>
+                                              {msg.trace_steps.map((step) => {
+                                                const StepIcon =
+                                                  step.kind === 'rag_hybrid'
+                                                    ? SearchCheckIcon
+                                                    : step.kind === 'graph_query'
+                                                      ? DatabaseIcon
+                                                      : step.kind === 'web_search'
+                                                        ? GlobeIcon
+                                                        : CpuIcon
+
+                                                if (!step.output) {
+                                                  return (
+                                                    <TraceLine key={step.id} status={step.status}>
+                                                      <TraceIcon>
+                                                        <StepIcon />
+                                                      </TraceIcon>
+                                                      <TraceTitle>{step.title}</TraceTitle>
+                                                      {step.description && (
+                                                        <TraceDescription>
+                                                          {step.description}
+                                                        </TraceDescription>
+                                                      )}
+                                                    </TraceLine>
+                                                  )
+                                                }
+
+                                                return (
+                                                  <TraceCollapsible key={step.id}>
+                                                    <TraceCollapsibleTrigger>
+                                                      <TraceLine status={step.status}>
+                                                        <TraceIcon>
+                                                          <StepIcon />
+                                                        </TraceIcon>
+                                                        <TraceTitle>{step.title}</TraceTitle>
+                                                        {step.description && (
+                                                          <TraceDescription>
+                                                            {step.description}
+                                                          </TraceDescription>
+                                                        )}
+                                                      </TraceLine>
+                                                    </TraceCollapsibleTrigger>
+                                                    <TraceCollapsibleContent>
+                                                      <CodeBlock size="sm" className="my-1">
+                                                        <CodeBlockHeader>
+                                                          <CodeBlockTitle>
+                                                            {step.kind === 'graph_query'
+                                                              ? 'Knowledge Graph Lookup'
+                                                              : step.kind === 'rag_hybrid'
+                                                                ? 'Document Passage Search'
+                                                                : step.kind === 'web_search'
+                                                                  ? 'Web Search Lookup'
+                                                                  : 'Reasoning Step'}
+                                                          </CodeBlockTitle>
+                                                          <CodeBlockActions>
+                                                            <CodeBlockCopyButton
+                                                              value={step.output}
+                                                            />
+                                                          </CodeBlockActions>
+                                                        </CodeBlockHeader>
+                                                        <CodeBlockContent wrap>
+                                                          {step.output}
+                                                        </CodeBlockContent>
+                                                      </CodeBlock>
+                                                    </TraceCollapsibleContent>
+                                                  </TraceCollapsible>
+                                                )
+                                              })}
+                                            </Trace>
+                                          )}
+
+                                          {/* 2. Sources Used Collapsible (`ai-elements/sources` pattern) */}
+                                          {msg.citations && msg.citations.length > 0 && (
+                                            <Trace>
+                                              <TraceCollapsible>
+                                                <TraceCollapsibleTrigger>
+                                                  <TraceLine>
+                                                    <TraceIcon>
+                                                      <BookOpenIcon />
+                                                    </TraceIcon>
+                                                    <TraceTitle>
+                                                      Used {msg.citations.length} cited source
+                                                      {msg.citations.length === 1 ? '' : 's'}
+                                                    </TraceTitle>
+                                                    <TraceDescription>
+                                                      {msg.model} · {msg.effort} effort
+                                                    </TraceDescription>
+                                                  </TraceLine>
+                                                </TraceCollapsibleTrigger>
+                                                <TraceCollapsibleContent className="flex flex-col gap-1.5">
+                                                  {msg.citations.map((cit) => {
+                                                    const isCurrentlyExcluded =
+                                                      cit.doc_uuid &&
+                                                      excludedDocUuids.includes(cit.doc_uuid)
+                                                    const kindBadge =
+                                                      cit.source_kind === 'url' ? 'web' : 'document'
+                                                    return (
+                                                      <div
+                                                        key={cit.citation_id}
+                                                        className="flex flex-wrap items-center gap-2 text-xs"
+                                                      >
+                                                        <Badge
+                                                          variant="secondary"
+                                                          className="font-mono text-[10px] tabular-nums"
+                                                        >
+                                                          [{cit.rank}] {kindBadge}
+                                                        </Badge>
+                                                        {cit.doc_uuid ? (
+                                                          <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                              void handleOpenPassageInspector({
+                                                                docUuid: cit.doc_uuid!,
+                                                                filename: cit.filename,
+                                                                targetPage: cit.page_start,
+                                                                targetPara: cit.para_start,
+                                                                targetChunkId: cit.source_id,
+                                                                highlightExcerpt: cit.excerpt,
+                                                              })
+                                                            }
+                                                            className="font-medium text-foreground underline-offset-2 hover:text-primary hover:underline"
+                                                          >
+                                                            {cit.filename}
+                                                          </button>
+                                                        ) : (
+                                                          <span className="font-medium text-foreground">
+                                                            {cit.filename}
+                                                          </span>
+                                                        )}
+                                                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                                          ({cit.heading_path} · {cit.page_label})
+                                                        </span>
+                                                        {isCurrentlyExcluded && (
+                                                          <Badge
+                                                            variant="outline"
+                                                            className="border-destructive/40 text-[10px] text-destructive"
+                                                          >
+                                                            Unticked now
+                                                          </Badge>
+                                                        )}
+                                                      </div>
+                                                    )
+                                                  })}
+                                                </TraceCollapsibleContent>
+                                              </TraceCollapsible>
+                                            </Trace>
+                                          )}
+
+                                          {/* 3. Formatted Answer Text */}
+                                          {msg.status === 'cancelled' && (
+                                            <div className="flex items-center gap-1.5">
+                                              <Badge
+                                                variant="outline"
+                                                className="border-amber-500/40 bg-amber-500/10 font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300"
+                                              >
+                                                Stopped
+                                              </Badge>
+                                            </div>
+                                          )}
+                                          <AgentMarkdown
+                                            content={msg.content}
+                                            animateTokens={isTokenStreaming}
+                                            onStreamComplete={() =>
+                                              setStreamingMessageUuid((curr) =>
+                                                curr === msg.message_uuid ? null : curr,
+                                              )
+                                            }
+                                          />
+
+                                          {/* 4. Inline Citations (`ai-elements/inline-citation` HoverCard pattern) */}
+                                          {!isTokenStreaming && msg.citations && msg.citations.length > 0 && (
+                                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                              {msg.citations.map((cit) => {
+                                                const isCurrentlyExcluded =
+                                                  cit.doc_uuid &&
+                                                  excludedDocUuids.includes(cit.doc_uuid)
+
+                                                return (
+                                                  <HoverCard
+                                                    key={cit.citation_id}
+                                                    openDelay={150}
+                                                    closeDelay={100}
+                                                  >
+                                                    <HoverCardTrigger asChild>
+                                                      <Button
+                                                        type="button"
+                                                        variant="secondary"
+                                                        size="xs"
+                                                        onClick={() => {
+                                                          if (cit.doc_uuid) {
+                                                            void handleOpenPassageInspector({
+                                                              docUuid: cit.doc_uuid,
+                                                              filename: cit.filename,
+                                                              targetPage: cit.page_start,
+                                                              targetPara: cit.para_start,
+                                                              targetChunkId: cit.source_id,
+                                                              highlightExcerpt: cit.excerpt,
+                                                            })
+                                                          } else if (
+                                                            cit.source_kind === 'url' &&
+                                                            cit.source_id.startsWith('http')
+                                                          ) {
+                                                            window.open(
+                                                              cit.source_id,
+                                                              '_blank',
+                                                              'noopener,noreferrer',
+                                                            )
+                                                          }
+                                                        }}
+                                                        className="font-mono text-[11px] tabular-nums"
+                                                        title={
+                                                          cit.doc_uuid
+                                                            ? `Inspect ${cit.filename} at ${cit.page_label}`
+                                                            : cit.filename
+                                                        }
+                                                      >
+                                                        [{cit.rank}] {cit.filename} · {cit.page_label}
+                                                      </Button>
+                                                    </HoverCardTrigger>
+                                                    <HoverCardContent
+                                                      data-workspace-theme={store.theme}
+                                                      align="start"
+                                                      className="flex w-80 flex-col gap-2 text-xs"
+                                                    >
+                                                      <div className="flex items-center justify-between gap-2">
+                                                        <span className="truncate font-semibold text-foreground">
+                                                          {cit.filename}
+                                                        </span>
+                                                        <Badge
+                                                          variant="outline"
+                                                          className="font-mono text-[10px] tabular-nums"
+                                                        >
+                                                          {cit.page_label}
+                                                        </Badge>
+                                                      </div>
+                                                      <div className="font-mono text-[11px] text-muted-foreground">
+                                                        {cit.heading_path}
+                                                      </div>
+                                                      <blockquote className="border-l-2 border-primary/50 pl-2.5 italic text-muted-foreground">
+                                                        &ldquo;{cit.excerpt}&rdquo;
+                                                      </blockquote>
+                                                      {cit.doc_uuid && (
+                                                        <Button
+                                                          type="button"
+                                                          variant="outline"
+                                                          size="xs"
+                                                          onClick={() =>
+                                                            void handleOpenPassageInspector({
+                                                              docUuid: cit.doc_uuid!,
+                                                              filename: cit.filename,
+                                                              targetPage: cit.page_start,
+                                                              targetPara: cit.para_start,
+                                                              targetChunkId: cit.source_id,
+                                                              highlightExcerpt: cit.excerpt,
+                                                            })
+                                                          }
+                                                          className="mt-0.5 w-full justify-center font-mono text-[11px]"
+                                                        >
+                                                          <BookOpenIcon data-icon="inline-start" />
+                                                          Inspect passage ({cit.page_label})
+                                                        </Button>
+                                                      )}
+                                                      {isCurrentlyExcluded && (
+                                                        <p className="font-mono text-[11px] text-destructive">
+                                                          Note: This source is currently unticked in the right sidebar.
+                                                        </p>
+                                                      )}
+                                                    </HoverCardContent>
+                                                  </HoverCard>
+                                                )
+                                              })}
+                                            </div>
+                                          )}
+
+                                          {/* 5. Copy + PDF/DOCX export, only for answers saved on the server */}
+                                          {!isTokenStreaming &&
+                                            msg.status === 'answered' &&
+                                            !msg.local_only &&
+                                            msg.convo_uuid !== 'draft' &&
+                                            project && (
+                                              <MessageActions
+                                                content={msg.content}
+                                                getToken={() => getEffectiveIdToken(user?.idToken)}
+                                                projectUuid={project.project_uuid}
+                                                convoUuid={msg.convo_uuid}
+                                                messageUuid={msg.message_uuid}
+                                                theme={store.theme}
+                                                onError={setWorkspaceError}
+                                              />
+                                            )}
+                                        </>
+                                      )}
+                                    </MessageContent>
+                                  </Message>
+                                </MessageScrollerItem>
+                              )
+                            })
+                          )}
+                        </MessageScrollerContent>
+                      </MessageScrollerViewport>
+                      <MessageScrollerButton />
+                    </MessageScroller>
+                  </MessageScrollerProvider>
+
+                  {/* Bottom Prompt Composer (Gemini/ChatGPT-style Tools menu + Deep Research suite selector) */}
+                  <ChatComposer
+                    variant="docked"
+                    onOpenGraphView={() => handleSelectWorkspaceView('graph')}
+                    theme={store.theme}
+                    composerFileInputRef={composerFileInputRef}
+                    promptInput={promptInput}
+                    onPromptInputChange={setPromptInput}
+                    stagedAttachments={stagedAttachments}
+                    onRemoveStagedAttachment={(id) =>
+                      setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
+                    }
+                    onUploadFiles={(files) => {
+                      handlePromptChatAttachments(files)
+                    }}
+                    extractingAttachment={extractingTempAttachments}
+                    onSendMessage={() => {
+                      void handleSendMessage()
+                    }}
+                    onStopResponse={() => {
+                      void handleStopResponse()
+                    }}
+                    sendingMessage={sendingMessage}
+                    stoppingMessage={stoppingMessage}
+                    includedDocsCount={includedDocuments.length}
+                    totalDocsCount={projectDocuments.length}
+                    dailyLlmCalls={project.daily_llm_calls}
+                    selectedModel={selectedModel}
+                    onSelectModel={handleSelectModel}
+                    selectedEffort={selectedEffort}
+                    onSelectEffort={setSelectedEffort}
+                    researchMode={researchMode}
+                    onChangeResearchMode={setResearchMode}
+                    selectedResearchSuite={selectedResearchSuite}
+                    onSelectResearchSuite={handleSelectResearchSuite}
+                    modelSetOverrides={modelSetOverrides}
+                    deepResearchWebEnabled={deepResearchWebEnabled}
+                    onToggleDeepResearchWeb={setDeepResearchWebEnabled}
+                    executionMode={executionMode}
+                    onChangeExecutionMode={setExecutionMode}
+                    webSearchConfigured={webSearchConfigured}
+                    onOpenKeysSettings={() => openSettingsDialog('keys')}
+                    isConvoWindowFull={isConvoWindowFull}
+                    convoMessageCount={convoMessageCount}
+                    maxConvoMessages={maxConvoMessages}
+                    contextPercent={contextPercent}
+                    convoWindowPercent={convoWindowPercent}
+                    totalConvoTokens={totalConvoTokens}
+                    compactedMsgCount={compactedMsgCount}
+                    compactingConvo={compactingConvo}
+                    canCompactConvo={
+                      !isDraftConvo && activeConversation?.convo_uuid !== 'draft'
+                    }
+                    onCompactConversation={() => {
+                      void handleCompactConversation()
+                    }}
+                    onStartFreshChatWithMemory={() => {
+                      void handleStartFreshChatWithMemory()
+                    }}
+                  />
+                </>
+              )}
+            </main>
+          )
+
+          if (activeWorkspaceView === 'graph') {
+            return (
+              <main
+                id="main-content"
+                tabIndex={-1}
+                aria-label="Project Knowledge Graph"
+                data-testid="kc-workspace-graph-view"
+                className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-background p-4 outline-none sm:p-6"
+              >
+                <div className="mx-auto flex w-full max-w-7xl flex-1 flex-col">
+                  <Suspense
+                    fallback={
+                      <div className="flex flex-1 flex-col gap-3">
+                        <Skeleton className="h-10 w-full rounded-lg" />
+                        <Skeleton className="min-h-[460px] flex-1 rounded-xl" />
+                      </div>
+                    }
+                  >
+                    <LazyKnowledgeGraphSection
+                      variant="standalone"
+                      projectId={project.project_uuid}
+                      idToken={user?.idToken}
+                      theme={store.theme}
+                      refreshNonce={graphRefreshNonce}
+                      expanded
+                      onExpandedChange={() => {}}
+                      onInspectDocument={handleInspectGraphDocument}
+                      onStatsChange={setGraphStats}
+                    />
+                  </Suspense>
                 </div>
-              </div>
+              </main>
+            )
+          }
+
+          if (isDesktopLayout) {
+            return (
+              <ResizablePanelGroup
+                key={project.project_uuid}
+                orientation="horizontal"
+                defaultLayout={{
+                  left: savedPaneLayout[0],
+                  center: savedPaneLayout[1],
+                  right: savedPaneLayout[2],
+                }}
+                onLayoutChanged={(layout, meta) => {
+                  if (
+                    meta.isUserInteraction &&
+                    typeof layout.left === 'number' &&
+                    typeof layout.center === 'number' &&
+                    typeof layout.right === 'number' &&
+                    layout.left > 0 &&
+                    layout.right > 0
+                  ) {
+                    saveWorkspacePaneLayout(paneLayoutStorageKey, [
+                      layout.left,
+                      layout.center,
+                      layout.right,
+                    ])
+                  }
+                }}
+                className="min-h-0 flex-1"
+              >
+                <ResizablePanel
+                  id="left"
+                  panelRef={leftPanelRef}
+                  collapsible
+                  collapsedSize="0%"
+                  minSize="20%"
+                  maxSize="48%"
+                  onResize={(panelSize) => {
+                    const open = panelSize.asPercentage > 0.5
+                    setLeftSidebarOpen((prev) => (prev === open ? prev : open))
+                  }}
+                  className="flex min-h-0 flex-col overflow-hidden"
+                >
+                  <aside
+                    aria-label={
+                      leftPaneMode === 'summary'
+                        ? 'Project Brief'
+                        : 'Project Conversations'
+                    }
+                    className="flex h-full min-h-0 w-full flex-col overflow-hidden"
+                  >
+                    {leftPaneContent}
+                  </aside>
+                </ResizablePanel>
+
+                <ResizableHandle
+                  withHandle={leftSidebarOpen}
+                  aria-label="Resize left panel"
+                  className={cn(!leftSidebarOpen && 'w-0 overflow-hidden border-0')}
+                />
+
+                <ResizablePanel
+                  id="center"
+                  minSize="32%"
+                  className="flex min-h-0 min-w-0 flex-col overflow-hidden"
+                >
+                  {centerMainContent}
+                </ResizablePanel>
+
+                <ResizableHandle
+                  withHandle={rightSidebarOpen}
+                  aria-label="Resize right panel"
+                  className={cn(!rightSidebarOpen && 'w-0 overflow-hidden border-0')}
+                />
+
+                <ResizablePanel
+                  id="right"
+                  panelRef={rightPanelRef}
+                  collapsible
+                  collapsedSize="0%"
+                  minSize="20%"
+                  maxSize="42%"
+                  onResize={(panelSize) => {
+                    const open = panelSize.asPercentage > 0.5
+                    setRightSidebarOpen((prev) => (prev === open ? prev : open))
+                  }}
+                  className="flex min-h-0 flex-col overflow-hidden"
+                >
+                  <aside
+                    aria-label="Project Sources and Artifacts"
+                    className="flex h-full min-h-0 w-full flex-col overflow-hidden"
+                  >
+                    {rightPaneContent}
+                  </aside>
+                </ResizablePanel>
+              </ResizablePanelGroup>
+            )
+          }
+
+          return (
+            <>
+              <Sheet open={mobileLeftOpen} onOpenChange={setMobileLeftOpen}>
+                <SheetContent
+                  side="left"
+                  data-workspace-theme={store.theme}
+                  className="flex w-[min(22rem,92dvw)] max-w-[92dvw] flex-col gap-0 border-border bg-sidebar p-0 text-sidebar-foreground"
+                >
+                  <SheetTitle className="sr-only">
+                    {leftPaneMode === 'summary'
+                      ? 'Project Brief'
+                      : 'Project Conversations'}
+                  </SheetTitle>
+                  <div className="pb-safe flex min-h-0 flex-1 flex-col pt-10">
+                    {leftPaneContent}
+                  </div>
+                </SheetContent>
+              </Sheet>
+
+              {centerMainContent}
+
+              <Sheet open={mobileRightOpen} onOpenChange={setMobileRightOpen}>
+                <SheetContent
+                  side="right"
+                  data-workspace-theme={store.theme}
+                  className="flex w-[min(22rem,92dvw)] max-w-[92dvw] flex-col gap-0 border-border bg-sidebar p-0 text-sidebar-foreground"
+                >
+                  <SheetTitle className="sr-only">
+                    Project Sources and Artifacts
+                  </SheetTitle>
+                  <div className="pb-safe flex min-h-0 flex-1 flex-col pt-10">
+                    {rightPaneContent}
+                  </div>
+                </SheetContent>
+              </Sheet>
             </>
-          )}
-        </ResponsiveSidePanel>
+          )
+        })()}
       </div>
 
       {/* DIALOG 1: Streamlined Generate Artifact (Prompt + Output Format only) */}
