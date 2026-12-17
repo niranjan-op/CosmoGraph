@@ -2,6 +2,7 @@ import * as React from 'react'
 import { useMemo } from 'react'
 import {
   ArrowDownLeftIcon,
+  ArrowLeftIcon,
   ArrowUpRightIcon,
   BookOpenIcon,
   CrosshairIcon,
@@ -24,6 +25,8 @@ export interface NodeInspectorDrawerProps {
   onToggleLocalGraph: () => void
   onCenterNode: (node: GraphNode) => void
   onInspectDocument?: (docUuid: string) => void
+  variant?: 'overlay' | 'inline'
+  backLabel?: string
 }
 
 interface RelationshipRow {
@@ -51,6 +54,8 @@ export function NodeInspectorDrawer({
   onToggleLocalGraph,
   onCenterNode,
   onInspectDocument,
+  variant = 'overlay',
+  backLabel = 'All entities',
 }: NodeInspectorDrawerProps): React.ReactElement | null {
   const { outgoing, incoming } = useMemo(() => {
     if (!node) {
@@ -87,27 +92,65 @@ export function NodeInspectorDrawer({
   const showFullText = trimmedText.length > 0 && trimmedText !== trimmedSummary
   const tierLabel = TIER_NAMES[node.tier]
 
+  const isInline = variant === 'inline'
+
   return (
     <aside
       aria-label={`Entity inspector: ${node.name}`}
-      className="absolute inset-y-0 right-0 z-20 flex w-80 max-w-full flex-col border-l border-border bg-card/95 text-card-foreground shadow-xl backdrop-blur-md animate-in duration-200 slide-in-from-right-4 motion-reduce:animate-none sm:w-96"
+      className={cn(
+        'flex flex-col text-card-foreground',
+        isInline
+          ? 'min-h-0 flex-1 bg-card/60'
+          : 'absolute inset-y-0 right-0 z-20 w-80 max-w-full border-l border-border bg-card/95 shadow-xl backdrop-blur-md animate-in duration-200 slide-in-from-right-4 motion-reduce:animate-none sm:w-96',
+      )}
     >
       {/* Header */}
-      <div className="shrink-0 border-b border-border/80 px-4 py-3">
+      <div
+        className={cn(
+          'shrink-0 border-b border-border/80',
+          isInline ? 'px-3 py-2.5' : 'px-4 py-3',
+        )}
+      >
+        {isInline && (
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onClose}
+              className="h-6 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+            >
+              <ArrowLeftIcon data-icon="inline-start" aria-hidden="true" />
+              <span>{backLabel}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={onClose}
+              aria-label="Close entity inspector"
+              title="Close inspector (Esc)"
+            >
+              <XIcon aria-hidden="true" />
+            </Button>
+          </div>
+        )}
         <div className="flex items-start justify-between gap-2">
           <h3 className="text-sm font-semibold leading-snug break-words text-foreground">
             {node.name}
           </h3>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={onClose}
-            aria-label="Close entity inspector"
-            title="Close inspector (Esc)"
-          >
-            <XIcon className="size-3.5" aria-hidden="true" />
-          </Button>
+          {!isInline && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={onClose}
+              aria-label="Close entity inspector"
+              title="Close inspector (Esc)"
+            >
+              <XIcon className="size-3.5" aria-hidden="true" />
+            </Button>
+          )}
         </div>
 
         {/* Metadata Badges */}

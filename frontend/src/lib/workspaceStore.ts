@@ -24,6 +24,7 @@ import {
   type EphemeralAttachmentPayload,
   type ProjectDocumentRecord,
   type ProjectRecord,
+  type ProjectSummaryStatus,
   type ResearchClarification,
   type ResearchEvent,
   type ResearchModelSet,
@@ -69,6 +70,11 @@ export interface WorkspaceProject {
   project_uuid: string
   name: string
   description: string
+  summary_md?: string | null
+  summary_updated_at?: string | null
+  summary_status?: ProjectSummaryStatus
+  summary_error?: string | null
+  summary_source_count?: number
   created_by: string
   role: MemberRole
   max_members: number
@@ -691,6 +697,17 @@ function mapApiProjectToWorkspace(
     project_uuid: row.project_uuid,
     name: row.name,
     description: resolvedDescription,
+    summary_md: row.summary_md !== undefined ? row.summary_md : existing?.summary_md ?? null,
+    summary_updated_at:
+      row.summary_updated_at !== undefined
+        ? row.summary_updated_at
+        : existing?.summary_updated_at ?? null,
+    summary_status: row.summary_status ?? existing?.summary_status ?? 'idle',
+    summary_error: row.summary_error !== undefined ? row.summary_error : existing?.summary_error ?? null,
+    summary_source_count:
+      row.summary_source_count !== undefined
+        ? row.summary_source_count
+        : existing?.summary_source_count ?? 0,
     created_by: row.created_by || existing?.created_by || 'current_user',
     role: row.role,
     max_members: row.max_members ?? existing?.max_members ?? 4,

@@ -114,6 +114,7 @@ export interface ChatComposerProps {
   canCompactConvo: boolean
   onCompactConversation: () => void
   onStartFreshChatWithMemory: () => void
+  variant?: 'docked' | 'embedded'
 }
 
 const NVIDIA_MODELS = MODELS.filter((m) => m.family === 'nvidia')
@@ -160,6 +161,7 @@ export function ChatComposer({
   canCompactConvo,
   onCompactConversation,
   onStartFreshChatWithMemory,
+  variant = 'docked',
 }: ChatComposerProps) {
   const isDeepResearch = researchMode === 'deep_research'
   const isWebMode = researchMode === 'web'
@@ -221,8 +223,16 @@ export function ChatComposer({
     needsSuiteChoice ||
     extractingAttachment
 
+  const isEmbedded = variant === 'embedded'
+
   return (
-    <div className="shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-6 sm:pb-4">
+    <div
+      className={cn(
+        isEmbedded
+          ? 'w-full'
+          : 'shrink-0 bg-background px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 sm:px-6 sm:pb-4',
+      )}
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -230,7 +240,10 @@ export function ChatComposer({
             onSendMessage()
           }
         }}
-        className="mx-auto flex w-full max-w-3xl flex-col gap-2"
+        className={cn(
+          'flex w-full flex-col gap-2',
+          !isEmbedded && 'mx-auto max-w-3xl',
+        )}
       >
         <input
           ref={composerFileInputRef}

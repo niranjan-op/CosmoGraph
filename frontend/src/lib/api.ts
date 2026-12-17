@@ -14,10 +14,28 @@ export interface ProjectInviteApiRecord {
   created_at: string | null
 }
 
+export type ProjectSummaryStatus = 'idle' | 'queued' | 'generating' | 'ready' | 'failed'
+
+export interface ProjectSummaryRecord {
+  project_uuid: string
+  summary_md: string | null
+  summary_updated_at: string | null
+  summary_status: ProjectSummaryStatus
+  summary_error: string | null
+  summary_source_count: number
+  job_id?: string | null
+  already_queued?: boolean
+}
+
 export interface ProjectRecord {
   project_uuid: string
   name: string
   description?: string | null
+  summary_md?: string | null
+  summary_updated_at?: string | null
+  summary_status?: ProjectSummaryStatus
+  summary_error?: string | null
+  summary_source_count?: number
   role: 'owner' | 'edit' | 'view'
   created_by?: string
   max_members?: number
@@ -956,6 +974,27 @@ export async function updateProjectDescriptionApi(
     res,
     'Failed to update project description',
   )
+}
+
+export async function fetchProjectSummaryApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ProjectSummaryRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/summary`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ProjectSummaryRecord>(res, 'Failed to load project summary')
+}
+
+export async function refreshProjectSummaryApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ProjectSummaryRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/summary/refresh`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<ProjectSummaryRecord>(res, 'Failed to queue project summary refresh')
 }
 
 export async function deleteProjectApi(

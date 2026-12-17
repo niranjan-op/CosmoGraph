@@ -1,11 +1,13 @@
 import asyncio
 import json
+import logging
 
 from sqlalchemy import text
 
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal
 from src.kc.core.storage import download_file
+from src.kc.modules.chat.project_summary import enqueue_project_summary_refresh
 from src.kc.modules.graph.extractor import extract_and_sync_document_graph
 from src.kc.modules.ingestion.describe import describe_document
 from src.kc.modules.ingestion.embedder import (
@@ -163,3 +165,16 @@ async def chunker(row):
             filename=doc["filename"],
             chunks=chunks,
         )
+
+    # Queue an asynchronous project summary refresh so the persisted briefing stays current.
+    try:
+        async with SessionLocal() as summary_session:
+            await enqueue_project_summary_refresh(
+                summary_session,
+                project_uuid=str(row["project_uuid"]),
+                user_uuid=str(row["user_uuid"]) if row.get("user_uuid") else None,
+                trigger="ingest",
+                use_queue_worker=True,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Project summary enqueue skipped after ingest: %s", exc)

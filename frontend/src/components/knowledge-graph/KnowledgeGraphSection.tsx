@@ -1,6 +1,16 @@
 import * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangleIcon, NetworkIcon, RefreshCwIcon } from 'lucide-react'
+import {
+  AlertTriangleIcon,
+  BoxIcon,
+  Maximize2Icon,
+  NetworkIcon,
+  RefreshCwIcon,
+  ScanIcon,
+  SearchIcon,
+  XIcon,
+} from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Empty,
@@ -10,8 +20,19 @@ import {
   EmptyMedia,
   EmptyTitle,
 } from '@/components/ui/empty'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupInput,
+} from '@/components/ui/input-group'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
+import {
+  filterAndSortGraphEntities,
+  summarizeEntityTypes,
+} from '@/components/workspace/workspaceHelpers'
 import {
   fetchProjectGraphApi,
   getEffectiveIdToken,
@@ -42,6 +63,7 @@ import {
   SpriteCache,
   buildColorMaps,
   getGraphThemePalette,
+  resolveNodeColor,
 } from './spriteCache.ts'
 import type { ColorMaps } from './spriteCache.ts'
 import { DEFAULT_CAMERA_2D, DEFAULT_FORCE_CONFIG } from './types.ts'
@@ -63,6 +85,8 @@ export interface KnowledgeGraphSectionProps {
   expanded: boolean
   onExpandedChange: (expanded: boolean) => void
   onInspectDocument?: (docUuid: string) => void
+  variant?: 'standalone' | 'sidebar'
+  onStatsChange?: (stats: { totalNodes: number; totalEdges: number }) => void
 }
 
 const COLOR_MODE_CYCLE: readonly ColorMode[] = [
@@ -158,6 +182,8 @@ export function KnowledgeGraphSection({
   expanded,
   onExpandedChange,
   onInspectDocument,
+  variant = 'standalone',
+  onStatsChange,
 }: KnowledgeGraphSectionProps): React.ReactElement {
   // Hydrate immediately from client cache when switching back to a project so we never blank out or rebuild from scratch.
   const initialCached = useMemo(
@@ -180,6 +206,7 @@ export function KnowledgeGraphSection({
     ...DEFAULT_FORCE_CONFIG,
   }))
   const [searchQuery, setSearchQuery] = useState('')
+  const [entityTypeFilter, setEntityTypeFilter] = useState('all')
   const [localGraph, setLocalGraph] = useState(false)
   const [hideOrphans, setHideOrphans] = useState(false)
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null)
@@ -1067,6 +1094,61 @@ export function KnowledgeGraphSection({
     dirtyRef.current = true
   }, [])
 
+  useEffect(() => {
+    if (!onStatsChange) return
+    onStatsChange({
+      totalNodes: graph?.totalNodes ?? 0,
+      totalEdges: graph?.directedEdges.length ?? 0,
+    })
+  }, [graph, onStatsChange])
+
+  const handleHoverSidebarEntity = useCallback((nodeId: string | null): void => {
+    if (hoveredIdRef.current !== nodeId) {
+      hoveredIdRef.current = nodeId
+      dirtyRef.current = true
+    }
+  }, [])
+
+  const isSidebarMode = variant === 'sidebar'
+
+  const sidebarEntityTypes = useMemo(() => {
+    if (!graph) return []
+    return summarizeEntityTypes(graph.nodes, 4)
+  }, [graph])
+
+  const effectiveEntityTypeFilter = sidebarEntityTypes.some(
+    (item) => item.type === entityTypeFilter,
+  )
+    ? entityTypeFilter
+    : 'all'
+
+  const sidebarEntities = useMemo(() => {
+    if (!graph) return []
+    const baseNodes = visibleSubgraph?.nodes ?? graph.nodes
+    return filterAndSortGraphEntities(
+      baseNodes,
+      searchQuery,
+      effectiveEntityTypeFilter,
+    )
+  }, [graph, visibleSubgraph, searchQuery, effectiveEntityTypeFilter])
+
+  useEffect(() => {
+    if (!isSidebarMode) return undefined
+    const rafId = window.requestAnimationFrame(() => {
+      const nodes = subgraphRef.current?.nodes ?? []
+      if (nodes.length > 0 && viewportRef.current.width > 0) {
+        fitCameraToNodes(
+          nodes,
+          mode3dRef.current,
+          false,
+          mode3dRef.current ? DEFAULT_YAW_3D : 0,
+          mode3dRef.current ? DEFAULT_PITCH_3D : DEFAULT_CAMERA_2D.pitch,
+        )
+      }
+    })
+    return () => window.cancelAnimationFrame(rafId)
+  }, [effectiveFullscreen, isSidebarMode, fitCameraToNodes])
+
   const toolbarStats = useMemo(
     () => ({
       visibleNodes: visibleSubgraph?.nodes.length ?? 0,
@@ -1083,6 +1165,33 @@ export function KnowledgeGraphSection({
 
   // Loading state (initial fetch)
   if (showLoadingSkeleton) {
+    if (isSidebarMode) {
+      return (
+        <section
+          aria-label="Knowledge Graph"
+          role="status"
+          className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground"
+        >
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border px-3">
+            <div className="flex items-center gap-2">
+              <Spinner className="size-3.5 text-primary" />
+              <Skeleton className="h-4 w-28" />
+            </div>
+            <Skeleton className="h-6 w-20 rounded-md" />
+          </div>
+          <div className="flex min-h-[210px] flex-[52_1_0%] items-center justify-center p-4">
+            <Skeleton className="size-full rounded-lg" />
+          </div>
+          <div className="flex flex-[48_1_0%] flex-col gap-2 border-t border-border p-3">
+            <Skeleton className="h-8 w-full rounded-md" />
+            <Skeleton className="h-8 w-full rounded-md" />
+            <Skeleton className="h-8 w-full rounded-md" />
+            <Skeleton className="h-8 w-3/4 rounded-md" />
+          </div>
+          <span className="sr-only">Loading Knowledge Graph…</span>
+        </section>
+      )
+    }
     return (
       <section
         aria-label="Knowledge Graph"
@@ -1113,6 +1222,45 @@ export function KnowledgeGraphSection({
 
   // Error state
   if (error) {
+    if (isSidebarMode) {
+      return (
+        <section
+          aria-label="Knowledge Graph"
+          className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground"
+        >
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/75 px-3">
+            <div className="flex items-center gap-2">
+              <NetworkIcon className="size-4 text-primary" aria-hidden="true" />
+              <h2 className="text-[13px] font-semibold tracking-tight text-foreground">
+                Knowledge Graph
+              </h2>
+            </div>
+          </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-5 text-center">
+            <span className="flex size-9 items-center justify-center rounded-lg bg-destructive/15 text-destructive">
+              <AlertTriangleIcon className="size-4" aria-hidden="true" />
+            </span>
+            <div className="flex flex-col gap-1">
+              <h3 className="text-sm font-semibold text-foreground">
+                Unable to load graph
+              </h3>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {error}
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleRefresh}
+            >
+              <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
+              <span>Retry</span>
+            </Button>
+          </div>
+        </section>
+      )
+    }
     return (
       <section
         aria-label="Knowledge Graph"
@@ -1148,6 +1296,66 @@ export function KnowledgeGraphSection({
 
   // Empty state (0 nodes)
   if (!graph || graph.nodes.length === 0) {
+    if (isSidebarMode) {
+      return (
+        <section
+          aria-label="Knowledge Graph"
+          className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground"
+        >
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/75 px-3">
+            <div className="flex items-center gap-2">
+              <NetworkIcon className="size-4 text-primary" aria-hidden="true" />
+              <h2 className="text-[13px] font-semibold tracking-tight text-foreground">
+                Knowledge Graph
+              </h2>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={refreshing}
+              aria-label="Refresh knowledge graph"
+              title="Refresh graph"
+              onClick={handleRefresh}
+            >
+              <RefreshCwIcon
+                className={cn(refreshing && 'animate-spin')}
+                aria-hidden="true"
+              />
+            </Button>
+          </div>
+          <div className="flex flex-1 items-center justify-center p-4">
+            <Empty className="border border-dashed border-border/80 bg-card/40 p-6">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <NetworkIcon className="size-4 text-primary" aria-hidden="true" />
+                </EmptyMedia>
+                <EmptyTitle className="text-sm">No graph entities yet</EmptyTitle>
+                <EmptyDescription className="text-xs">
+                  Upload sources in the right panel to automatically map decisions, concepts, and relationships here.
+                </EmptyDescription>
+              </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={refreshing}
+                  onClick={handleRefresh}
+                >
+                  <RefreshCwIcon
+                    data-icon="inline-start"
+                    className={cn(refreshing && 'animate-spin')}
+                    aria-hidden="true"
+                  />
+                  <span>Refresh</span>
+                </Button>
+              </EmptyContent>
+            </Empty>
+          </div>
+        </section>
+      )
+    }
     return (
       <section
         aria-label="Knowledge Graph"
@@ -1211,6 +1419,252 @@ export function KnowledgeGraphSection({
   }
 
   const visibleNodes = visibleSubgraph?.nodes ?? []
+
+  if (isSidebarMode && !effectiveFullscreen) {
+    return (
+      <section
+        aria-label="Knowledge Graph"
+        data-workspace-theme={theme}
+        className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground [container-type:inline-size]"
+      >
+        {/* Compact 1-row sidebar graph header */}
+        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card/80 px-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <NetworkIcon className="size-4 shrink-0 text-primary" aria-hidden="true" />
+            <h2 className="truncate text-[13px] font-semibold tracking-tight text-foreground">
+              Knowledge Graph
+            </h2>
+            <Badge
+              variant="secondary"
+              className="shrink-0 px-1.5 py-0 font-mono text-[10px] tabular-nums"
+              title={`${toolbarStats.visibleNodes} entities · ${toolbarStats.visibleEdges} links`}
+            >
+              {toolbarStats.visibleNodes} · {toolbarStats.visibleEdges}
+            </Badge>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              type="button"
+              variant={mode3d ? 'secondary' : 'ghost'}
+              size="icon-xs"
+              aria-pressed={mode3d}
+              aria-label={mode3d ? 'Switch to 2D view' : 'Switch to 3D view'}
+              title={mode3d ? 'Switch to 2D view' : 'Switch to 3D view'}
+              onClick={handleToggle3D}
+            >
+              <BoxIcon aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Reset graph view"
+              title="Reset view"
+              onClick={handleResetView}
+            >
+              <ScanIcon aria-hidden="true" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={refreshing}
+              aria-label="Refresh knowledge graph"
+              title="Refresh graph"
+              onClick={handleRefresh}
+            >
+              <RefreshCwIcon
+                className={cn(refreshing && 'animate-spin')}
+                aria-hidden="true"
+              />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Expand knowledge graph fullscreen"
+              title="Expand fullscreen (F11)"
+              onClick={() => setFullscreen(true)}
+            >
+              <Maximize2Icon aria-hidden="true" />
+            </Button>
+          </div>
+        </div>
+
+        {/* Top ~52%: ~1:1 square interactive canvas */}
+        <div
+          ref={canvasContainerRef}
+          className="relative min-h-[210px] w-full flex-[52_1_0%] overflow-hidden bg-background/40 select-none"
+        >
+          <canvas
+            ref={canvasRef}
+            tabIndex={0}
+            role="img"
+            aria-label="Interactive project knowledge graph"
+            className="block h-full w-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+
+          {visibleNodes.length === 0 && searchQuery.trim().length > 0 && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-4">
+              <div className="pointer-events-auto flex flex-col items-center gap-2 rounded-xl border border-border bg-card/95 px-4 py-3 text-center shadow-md">
+                <p className="text-xs font-medium text-foreground">
+                  No entities match &ldquo;{searchQuery.trim()}&rdquo;
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setSearchQuery('')}
+                >
+                  Clear filter
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom ~48%: Searchable Entity Explorer OR Inline Node Inspector */}
+        <div className="flex min-h-0 flex-[48_1_0%] flex-col border-t border-border bg-card/45">
+          {selectedNode ? (
+            <NodeInspectorDrawer
+              variant="inline"
+              backLabel="All entities"
+              node={selectedNode}
+              graph={graph}
+              localGraphActive={localGraph}
+              onClose={handleCloseInspector}
+              onSelectNode={handleInspectorSelectNode}
+              onToggleLocalGraph={handleToggleLocalGraph}
+              onCenterNode={centerOnNode}
+              onInspectDocument={onInspectDocument}
+            />
+          ) : (
+            <>
+              <div className="flex shrink-0 flex-col gap-2 border-b border-border/80 px-3 py-2.5">
+                <InputGroup className="h-8 bg-card/80">
+                  <InputGroupAddon>
+                    <SearchIcon aria-hidden="true" />
+                  </InputGroupAddon>
+                  <InputGroupInput
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && searchQuery.length > 0) {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setSearchQuery('')
+                      }
+                    }}
+                    placeholder="Search entities..."
+                    aria-label="Search knowledge graph entities"
+                    className="text-xs"
+                  />
+                  {searchQuery && (
+                    <InputGroupAddon align="inline-end">
+                      <InputGroupButton
+                        size="icon-xs"
+                        onClick={() => setSearchQuery('')}
+                        aria-label="Clear entity search"
+                      >
+                        <XIcon aria-hidden="true" />
+                      </InputGroupButton>
+                    </InputGroupAddon>
+                  )}
+                </InputGroup>
+
+                {sidebarEntityTypes.length > 1 && (
+                  <ToggleGroup
+                    type="single"
+                    size="sm"
+                    spacing={1}
+                    value={effectiveEntityTypeFilter}
+                    onValueChange={(val) => {
+                      if (val) setEntityTypeFilter(val)
+                    }}
+                    aria-label="Filter entities by type"
+                    className="w-full justify-start overflow-x-auto pb-0.5"
+                  >
+                    <ToggleGroupItem
+                      value="all"
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      All
+                    </ToggleGroupItem>
+                    {sidebarEntityTypes.map((item) => (
+                      <ToggleGroupItem
+                        key={item.type}
+                        value={item.type}
+                        className="h-6 gap-1 px-2 text-[11px]"
+                      >
+                        <span>{item.type}</span>
+                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {item.count}
+                        </span>
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
+                )}
+              </div>
+
+              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-1.5">
+                {sidebarEntities.length === 0 ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-1.5 px-3 py-6 text-center">
+                    <p className="text-xs font-medium text-foreground">
+                      No matching entities
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Try clearing the search or type filter.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-0.5">
+                    {sidebarEntities.map((node) => {
+                      const dotColor = resolveNodeColor(
+                        node,
+                        colorMode,
+                        palette,
+                        colorMaps,
+                      )
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          onMouseEnter={() => handleHoverSidebarEntity(node.id)}
+                          onMouseLeave={() => handleHoverSidebarEntity(null)}
+                          onClick={() => handleInspectorSelectNode(node.id)}
+                          className="group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <span
+                            className="size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: dotColor }}
+                            aria-hidden="true"
+                          />
+                          <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground group-hover:text-primary">
+                            {node.name}
+                          </span>
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            {node.type}
+                          </span>
+                          <span
+                            className="shrink-0 font-mono text-[10px] text-muted-foreground/80 tabular-nums"
+                            title={`${node.degree} connections`}
+                          >
+                            {node.degree}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+    )
+  }
 
   return (
     <section

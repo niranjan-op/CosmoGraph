@@ -398,6 +398,24 @@
   }
 }
 
+/*
+ * Project Hub title mark: crisp 3x3 dot-matrix anchor echoing the knowledge graph.
+ */
+.project-hub-mark {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  background-image: radial-gradient(circle, var(--primary) 1px, transparent 1.3px);
+  background-size: 3px 3px;
+  opacity: 0.85;
+}
+
+@media (forced-colors: active) {
+  .project-hub-mark {
+    display: none;
+  }
+}
+
 .agent-md ::selection {
   background-color: color-mix(in oklab, var(--primary) 28%, transparent);
 }

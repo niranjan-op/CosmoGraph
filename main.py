@@ -72,6 +72,10 @@ from src.kc.modules.chat.conversations import (
     update_conversation,
     verify_project_membership,
 )
+from src.kc.modules.chat.project_summary import (
+    enqueue_project_summary_refresh,
+    get_project_summary,
+)
 from src.kc.modules.chat.turns import chat_turn_manager
 from src.kc.modules.exports import (
     MEDIA_TYPES,
@@ -618,10 +622,18 @@ async def session_start(user: CurrentUser, session: DBSession, x_device_id: str 
 
 
 def _serialize_project_row(row: Any, *, invites: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    summary_updated = row.get("summary_updated_at")
     return {
         "project_uuid": str(row["project_uuid"]),
         "name": row["name"],
         "description": row.get("description"),
+        "summary_md": row.get("summary_md"),
+        "summary_updated_at": (
+            summary_updated.isoformat() if hasattr(summary_updated, "isoformat") else summary_updated
+        ),
+        "summary_status": str(row.get("summary_status") or "idle"),
+        "summary_error": row.get("summary_error"),
+        "summary_source_count": int(row.get("summary_source_count") or 0),
         "role": row.get("role", "owner"),
         "created_by": str(row["created_by"]),
         "max_members": int(row["max_members"] if row.get("max_members") is not None else 4),
@@ -679,7 +691,9 @@ async def list_projects(user: CurrentUser, session: DBSession):
         await session.execute(
             text(
                 """
-                SELECT p.project_uuid, p.name, p.description, m.role, p.created_by, p.max_members, p.max_docs,
+                SELECT p.project_uuid, p.name, p.description, p.summary_md, p.summary_updated_at,
+                       p.summary_status, p.summary_error, p.summary_source_count,
+                       m.role, p.created_by, p.max_members, p.max_docs,
                        p.max_chunks, p.max_graph_nodes, p.daily_llm_calls, p.daily_uploads,
                        p.created_at,
                        (
@@ -786,6 +800,29 @@ async def update_project(
         "name": updated["name"],
         "description": updated.get("description"),
     }
+
+
+@app.get("/projects/{project_uuid}/summary")
+async def read_project_summary(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    """Return the persisted LLM project summary immediately without triggering on-the-spot generation."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    summary = await get_project_summary(session, str(project_uuid))
+    if summary is None:
+        raise HTTPException(404, "Project not found")
+    return summary
+
+
+@app.post("/projects/{project_uuid}/summary/refresh", status_code=202)
+async def refresh_project_summary(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+    """Enqueue an asynchronous refresh of the persisted LLM project summary."""
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    return await enqueue_project_summary_refresh(
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        trigger="manual",
+        use_queue_worker=_has_background_worker(),
+    )
 
 
 @app.delete("/projects/{project_uuid}")
@@ -1094,6 +1131,16 @@ async def soft_delete_document(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, use
             await sync_project_to_aura(str(project_uuid))
         except Exception:  # noqa: BLE001
             pass
+    try:
+        await enqueue_project_summary_refresh(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            trigger="delete",
+            use_queue_worker=_has_background_worker(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Project summary enqueue skipped after delete: %s", exc)
     return cascade
 
 

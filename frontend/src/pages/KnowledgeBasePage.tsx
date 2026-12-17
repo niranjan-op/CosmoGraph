@@ -11,12 +11,9 @@ import {
   FileSpreadsheetIcon,
   FileTextIcon,
   FolderUpIcon,
-  GitBranchIcon,
   ImageIcon,
   LayersIcon,
-  MessageSquareIcon,
   MoonIcon,
-  NetworkIcon,
   PlusIcon,
   SearchIcon,
   SunIcon,
@@ -30,6 +27,7 @@ import {
   ScrollProgressIndicator,
 } from '../components/patterns/GraphPatterns'
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
+import { WorkspaceModeNav } from '../components/workspace/WorkspaceModeNav'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
 import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
@@ -89,10 +87,6 @@ import {
 } from '../lib/workspaceStore'
 import { cn } from '../lib/utils'
 
-const LazyKnowledgeGraphSection = React.lazy(
-  () => import('../components/knowledge-graph/KnowledgeGraphSection'),
-)
-
 type DocCategoryFilter = 'all' | 'document' | 'table' | 'visual'
 
 export function KnowledgeBasePage(): React.ReactElement {
@@ -148,23 +142,8 @@ export function KnowledgeBasePage(): React.ReactElement {
   const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([])
   const [promotingArtifactId, setPromotingArtifactId] = useState<string | null>(null)
 
-  // Real Knowledge Graph & corpus stats
+  // Corpus stats
   const [kbStats, setKbStats] = useState<KnowledgeBaseStatsRecord | null>(null)
-
-  // Interactive Knowledge Graph section state
-  const [graphExpanded, setGraphExpanded] = useState(true)
-  const [graphRefreshNonce, setGraphRefreshNonce] = useState(0)
-  const graphSectionRef = useRef<HTMLDivElement | null>(null)
-
-  const scrollToKnowledgeGraph = (): void => {
-    setGraphExpanded(true)
-    window.requestAnimationFrame(() => {
-      graphSectionRef.current?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'start',
-      })
-    })
-  }
 
   const updateStore = (updater: (prev: typeof store) => typeof store): void => {
     setStore((prev) => {
@@ -336,66 +315,6 @@ export function KnowledgeBasePage(): React.ReactElement {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, hasInFlightDocs, activeJobs.length, user?.idToken])
-
-  // Keep Knowledge Graph synchronized when indexing finishes or graph telemetry changes during polling
-  const isPollingCorpus = hasInFlightDocs || activeJobs.length > 0
-  const prevGraphSyncRef = useRef<{
-    projectId: string | undefined
-    hasInFlightDocs: boolean
-    isPolling: boolean
-    totalNodes: number | null
-    totalRelationships: number | null
-  }>({
-    projectId,
-    hasInFlightDocs,
-    isPolling: isPollingCorpus,
-    totalNodes: kbStats?.total_nodes ?? null,
-    totalRelationships: kbStats?.total_relationships ?? null,
-  })
-
-  useEffect(() => {
-    const prev = prevGraphSyncRef.current
-    const currentNodes = kbStats?.total_nodes ?? null
-    const currentRels = kbStats?.total_relationships ?? null
-
-    if (prev.projectId !== projectId) {
-      prevGraphSyncRef.current = {
-        projectId,
-        hasInFlightDocs,
-        isPolling: isPollingCorpus,
-        totalNodes: currentNodes,
-        totalRelationships: currentRels,
-      }
-      return
-    }
-
-    const finishedInFlight = prev.hasInFlightDocs && !hasInFlightDocs
-    const statsChangedDuringPolling =
-      (isPollingCorpus || prev.isPolling) &&
-      prev.totalNodes !== null &&
-      prev.totalRelationships !== null &&
-      currentNodes !== null &&
-      currentRels !== null &&
-      (prev.totalNodes !== currentNodes || prev.totalRelationships !== currentRels)
-
-    prevGraphSyncRef.current = {
-      projectId,
-      hasInFlightDocs,
-      isPolling: isPollingCorpus,
-      totalNodes: currentNodes,
-      totalRelationships: currentRels,
-    }
-
-    if (finishedInFlight || statsChangedDuringPolling) {
-      setGraphRefreshNonce((n) => n + 1)
-    }
-  }, [
-    projectId,
-    hasInFlightDocs,
-    isPollingCorpus,
-    kbStats?.total_nodes,
-    kbStats?.total_relationships,
-  ])
 
   const filteredDocuments = useMemo(() => {
     return allProjectDocuments.filter((doc) => {
@@ -631,13 +550,12 @@ export function KnowledgeBasePage(): React.ReactElement {
         })),
       }))
       setDeleteTargetDoc(null)
-      setGraphRefreshNonce((n) => n + 1)
       void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
         .then((statsData) => setKbStats(statsData))
-        .catch(() => {})
+        .catch(() => { })
       setStatusBanner({
         kind: 'ok',
-        text: `Deleted "${target.filename}" and purged its passages and orphaned entities from Semantic Search and the Knowledge Graph.`,
+        text: `Deleted "${target.filename}" and purged its passages and orphaned entities from Semantic Search.`,
       })
     } catch (err) {
       setStatusBanner({
@@ -669,10 +587,9 @@ export function KnowledgeBasePage(): React.ReactElement {
           ...prev.documents.filter((d) => d.doc_uuid !== mapped.doc_uuid),
         ],
       }))
-      setGraphRefreshNonce((n) => n + 1)
       void fetchKnowledgeBaseStatsApi(token, project.project_uuid)
         .then((statsData) => setKbStats(statsData))
-        .catch(() => {})
+        .catch(() => { })
       setStatusBanner({
         kind: 'ok',
         text: `Added artifact "${art.title}" (${mapped.filename}) to the Knowledge Base.`,
@@ -724,28 +641,6 @@ export function KnowledgeBasePage(): React.ReactElement {
     }
   }
 
-  const topNodeTypesLabel = useMemo(() => {
-    const entries = Object.entries(kbStats?.node_types ?? {})
-      .filter(([, count]) => count > 0)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 3)
-    if (entries.length === 0) return 'Entities extracted from project sources'
-    return entries.map(([label, count]) => `${label} (${count})`).join(' · ')
-  }, [kbStats])
-
-  const topRelTypesLabel = useMemo(() => {
-    const entries = Object.entries(kbStats?.relationship_types ?? {})
-      .filter(([, count]) => count > 0)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 2)
-    if (entries.length === 0) {
-      return 'Deleting a source purges its passages & graph links'
-    }
-    return entries
-      .map(([label, count]) => `${label.replace(/_/g, ' ').toLowerCase()} (${count})`)
-      .join(' · ')
-  }, [kbStats])
-
   const filteredChunks = useMemo(() => {
     if (!chunkSearchQuery.trim()) return inspectedChunks
     const q = chunkSearchQuery.trim().toLowerCase()
@@ -778,7 +673,7 @@ export function KnowledgeBasePage(): React.ReactElement {
             className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 outline-none sm:px-6 sm:py-8"
           >
             <Skeleton className="h-10 w-72" />
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
@@ -823,35 +718,36 @@ export function KnowledgeBasePage(): React.ReactElement {
     >
       <PatternDotGrid className="pointer-events-none fixed inset-0 opacity-25" />
 
-      {/* Top Navigation Header */}
-      <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-card/90 px-4 backdrop-blur-md sm:px-6">
+      {/* Unified Workspace Top Navigation Header */}
+      <header className="sticky top-0 z-20 flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-2.5 backdrop-blur-md sm:gap-3 sm:px-4">
         <ScrollProgressIndicator />
-        <nav
-          aria-label="Breadcrumb"
-          className="flex min-w-0 items-center gap-2 text-sm"
-        >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
           <Link
             to="/projects"
-            className="flex shrink-0 items-center gap-1.5 text-foreground/75 transition-colors hover:text-foreground"
+            className="flex shrink-0 items-center gap-1.5 text-muted-foreground transition-colors hover:text-foreground"
+            title="Back to all workspaces"
+            aria-label="Back to all workspaces"
           >
             <BrandGlyph size={20} />
-            <span className="font-medium">Workspaces</span>
+            <span className="hidden font-medium xl:inline">Workspaces</span>
           </Link>
-          <span className="hidden text-muted-foreground/60 select-none sm:inline">/</span>
+          <span className="hidden text-muted-foreground/60 select-none xl:inline">/</span>
           <Link
             to={`/projects/${project.project_uuid}`}
-            className="hidden max-w-44 truncate font-medium text-foreground/75 transition-colors hover:text-foreground md:inline"
+            className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-foreground transition-colors hover:text-primary"
           >
             {project.name}
           </Link>
-          <span className="hidden text-muted-foreground/60 select-none md:inline">/</span>
-          <span className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
-            <DatabaseIcon className="size-4 shrink-0 text-primary" />
-            <span className="truncate">Knowledge Base</span>
-          </span>
-        </nav>
+        </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <WorkspaceModeNav
+          projectId={project.project_uuid}
+          activeView="knowledge-base"
+          sourcesCount={allProjectDocuments.length}
+          graphNodesCount={kbStats?.total_nodes ?? null}
+        />
+
+        <div className="flex shrink-0 items-center justify-end gap-1.5 sm:gap-2 lg:flex-1">
           <Button
             type="button"
             variant="outline"
@@ -863,18 +759,7 @@ export function KnowledgeBasePage(): React.ReactElement {
             data-testid="kc-kb-vault-btn"
           >
             <ArchiveIcon data-icon="inline-start" />
-            <span className="hidden sm:inline">Project Vault</span>
-          </Button>
-
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => navigate(`/projects/${project.project_uuid}`)}
-            data-testid="kc-kb-back-to-chat-btn"
-          >
-            <MessageSquareIcon data-icon="inline-start" />
-            <span>Back to Agent Chat</span>
+            <span className="hidden lg:inline">Vault</span>
           </Button>
 
           <Button
@@ -920,7 +805,7 @@ export function KnowledgeBasePage(): React.ReactElement {
               <span className="rounded bg-muted px-1.5 py-0.5 text-[13px] font-medium text-foreground">
                 p. X, ¶ Y
               </span>
-              ), and keep Semantic Search and the Knowledge Graph synchronized.
+              ), and keep Semantic Search synchronized.
             </p>
             <LastUpdatedBadge date={latestDocUpdatedAt} label="Corpus updated" />
           </div>
@@ -1000,10 +885,10 @@ export function KnowledgeBasePage(): React.ReactElement {
           </div>
         )}
 
-        {/* Corpus & Knowledge Graph Telemetry Strip */}
+        {/* Corpus Telemetry Strip */}
         <section
           aria-label="Knowledge Base Telemetry"
-          className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
+          className="grid grid-cols-1 gap-4 sm:grid-cols-2"
         >
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 shadow-2xs">
             <div className="flex items-center justify-between text-[13px] font-medium text-foreground/80">
@@ -1021,7 +906,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                 {Math.round(
                   ((kbStats ? kbStats.ready_documents : readyDocuments.length) /
                     Math.max(1, project.max_docs)) *
-                    100,
+                  100,
                 )}
                 % capacity
               </span>
@@ -1032,7 +917,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                 Math.round(
                   ((kbStats ? kbStats.ready_documents : readyDocuments.length) /
                     Math.max(1, project.max_docs)) *
-                    100,
+                  100,
                 ),
               )}
             />
@@ -1062,95 +947,7 @@ export function KnowledgeBasePage(): React.ReactElement {
             </span>
           </div>
 
-          <button
-            type="button"
-            onClick={scrollToKnowledgeGraph}
-            title="Jump to Knowledge Graph"
-            className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 text-left shadow-2xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <span className="flex w-full items-center justify-between text-[13px] font-medium text-foreground/80">
-              <span>Knowledge Graph Nodes</span>
-              <NetworkIcon className="size-4 text-primary" />
-            </span>
-            <span className="flex w-full items-baseline justify-between gap-2">
-              <span
-                className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
-                data-testid="kc-kb-total-nodes"
-              >
-                {(kbStats?.total_nodes ?? 0).toLocaleString()}{' '}
-                <span className="text-sm font-normal text-foreground/70">
-                  nodes
-                </span>
-              </span>
-              <Badge
-                variant="secondary"
-                className="border border-border/80 px-2 py-0.5 text-xs font-medium text-foreground/90 tabular-nums"
-              >
-                {kbStats?.node_types_count ?? 0}{' '}
-                {(kbStats?.node_types_count ?? 0) === 1 ? 'type' : 'types'}
-              </Badge>
-            </span>
-            <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
-              {topNodeTypesLabel}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={scrollToKnowledgeGraph}
-            title="Jump to Knowledge Graph"
-            className="flex w-full cursor-pointer flex-col justify-between gap-3 rounded-xl border border-border bg-card p-5 text-left shadow-2xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <span className="flex w-full items-center justify-between text-[13px] font-medium text-foreground/80">
-              <span>Graph Relationships</span>
-              <GitBranchIcon className="size-4 text-primary" />
-            </span>
-            <span className="flex w-full items-baseline justify-between gap-2">
-              <span
-                className="text-2xl font-semibold tracking-tight text-foreground tabular-nums"
-                data-testid="kc-kb-total-relationships"
-              >
-                {(kbStats?.total_relationships ?? 0).toLocaleString()}{' '}
-                <span className="text-sm font-normal text-foreground/70">
-                  links
-                </span>
-              </span>
-              <Badge
-                variant="secondary"
-                className="border border-border/80 px-2 py-0.5 text-xs font-medium capitalize text-foreground/90"
-              >
-                {kbStats?.graph_status === 'synced' ? 'Synced' : 'Indexed Memory'}
-              </Badge>
-            </span>
-            <span className="line-clamp-1 text-[13px] leading-snug text-foreground/75">
-              {topRelTypesLabel}
-            </span>
-          </button>
         </section>
-
-        {/* Interactive Knowledge Graph */}
-        <div ref={graphSectionRef} className="scroll-mt-20">
-          <React.Suspense
-            fallback={<Skeleton className="h-[560px] w-full rounded-xl" />}
-          >
-            <LazyKnowledgeGraphSection
-              projectId={project.project_uuid}
-              idToken={user?.idToken}
-              theme={store.theme}
-              refreshNonce={graphRefreshNonce}
-              expanded={graphExpanded}
-              onExpandedChange={setGraphExpanded}
-              onInspectDocument={(docUuid) => {
-                const target = allProjectDocuments.find(
-                  (d) => d.doc_uuid === docUuid,
-                )
-                if (target && target.status === 'ready') {
-                  void handleOpenInspector(target)
-                }
-              }}
-            />
-          </React.Suspense>
-        </div>
 
         {/* Filter & Search Toolbar */}
         <section
@@ -1425,7 +1222,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                               size="icon-sm"
                               onClick={() => setDeleteTargetDoc(doc)}
                               aria-label={`Delete ${doc.filename}`}
-                              title="Delete from Knowledge Base, Semantic Search, and Knowledge Graph"
+                              title="Delete from Knowledge Base and Semantic Search"
                               className="text-foreground/70 hover:text-destructive"
                             >
                               <Trash2Icon />
@@ -1744,10 +1541,9 @@ export function KnowledgeBasePage(): React.ReactElement {
               return next
             })
           }
-          setGraphRefreshNonce((n) => n + 1)
           setStatusBanner({
             kind: 'ok',
-            text: 'Vault imported into the Knowledge Base and Knowledge Graph.',
+            text: 'Vault imported into the Knowledge Base.',
           })
         }}
       />
@@ -1761,7 +1557,7 @@ export function KnowledgeBasePage(): React.ReactElement {
         title="Delete Document from Knowledge Base"
         description={
           <>
-            Deleting <strong>{deleteTargetDoc?.filename}</strong> permanently removes its indexed passages from Semantic Search and prunes its orphaned entities and relationships from the Knowledge Graph.
+            Deleting <strong>{deleteTargetDoc?.filename}</strong> permanently removes its indexed passages from Semantic Search and prunes its orphaned entities and relationships.
           </>
         }
         confirmLabel="Delete from Knowledge Base"
