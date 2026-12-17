@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import {
   AlertTriangleIcon,
+  ArchiveIcon,
   ArrowLeftIcon,
   BookOpenIcon,
   CheckCircle2Icon,
@@ -9,6 +10,7 @@ import {
   DownloadIcon,
   FileSpreadsheetIcon,
   FileTextIcon,
+  FolderUpIcon,
   GitBranchIcon,
   ImageIcon,
   LayersIcon,
@@ -30,6 +32,7 @@ import {
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
+import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import {
@@ -113,6 +116,8 @@ export function KnowledgeBasePage(): React.ReactElement {
   const [uploading, setUploading] = useState(false)
   const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
+  const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
+  const [vaultInitialTab, setVaultInitialTab] = useState<'export' | 'import'>('export')
 
   // Passage Inspector modal state
   const [inspectorOpen, setInspectorOpen] = useState(false)
@@ -851,6 +856,20 @@ export function KnowledgeBasePage(): React.ReactElement {
             type="button"
             variant="outline"
             size="sm"
+            onClick={() => {
+              setVaultInitialTab('export')
+              setVaultDialogOpen(true)
+            }}
+            data-testid="kc-kb-vault-btn"
+          >
+            <ArchiveIcon data-icon="inline-start" />
+            <span className="hidden sm:inline">Project Vault</span>
+          </Button>
+
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
             onClick={() => navigate(`/projects/${project.project_uuid}`)}
             data-testid="kc-kb-back-to-chat-btn"
           >
@@ -906,7 +925,20 @@ export function KnowledgeBasePage(): React.ReactElement {
             <LastUpdatedBadge date={latestDocUpdatedAt} label="Corpus updated" />
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex flex-wrap shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setVaultInitialTab('import')
+                setVaultDialogOpen(true)
+              }}
+              data-testid="kc-kb-import-vault-btn"
+            >
+              <FolderUpIcon data-icon="inline-start" />
+              <span>Import Vault (.zip)</span>
+            </Button>
+
             <input
               ref={fileInputRef}
               type="file"
@@ -1679,6 +1711,46 @@ export function KnowledgeBasePage(): React.ReactElement {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ProjectVaultDialog
+        open={vaultDialogOpen}
+        onOpenChange={setVaultDialogOpen}
+        projectUuid={project.project_uuid}
+        projectName={project.name}
+        initialTab={vaultInitialTab}
+        canImport={project.role !== 'view'}
+        theme={store.theme}
+        onImported={async () => {
+          const token = getEffectiveIdToken(user?.idToken)
+          if (!token) return
+          const [apiDocs, statsData, artsData] = await Promise.all([
+            fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
+            fetchKnowledgeBaseStatsApi(token, project.project_uuid).catch(() => null),
+            fetchProjectArtifactsApi(token, project.project_uuid).catch(() => null),
+          ])
+          if (statsData) setKbStats(statsData)
+          if (artsData) setArtifacts(artsData)
+          if (apiDocs) {
+            const mapped = apiDocs.map(mapApiDocumentToWorkspace)
+            setStore((prev) => {
+              const next = {
+                ...prev,
+                documents: [
+                  ...mapped,
+                  ...prev.documents.filter((d) => d.project_uuid !== project.project_uuid),
+                ],
+              }
+              saveWorkspaceState(next)
+              return next
+            })
+          }
+          setGraphRefreshNonce((n) => n + 1)
+          setStatusBanner({
+            kind: 'ok',
+            text: 'Vault imported into the Knowledge Base and Knowledge Graph.',
+          })
+        }}
+      />
 
       {/* DIALOG 3: Confirm Cascade Document Deletion */}
       <ConfirmDialog

@@ -244,6 +244,7 @@ export interface ProjectVaultDialogProps {
   executionMode?: 'managed' | 'byok'
   selectedModel?: string
   byokApiKey?: string | null
+  theme?: 'dark' | 'light'
   onImported?: () => void | Promise<void>
 }
 
@@ -257,6 +258,7 @@ export function ProjectVaultDialog({
   executionMode = 'managed',
   selectedModel,
   byokApiKey,
+  theme,
   onImported,
 }: ProjectVaultDialogProps): React.ReactElement {
   const { user } = useAuth()
@@ -584,7 +586,10 @@ export function ProjectVaultDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[88vh] overflow-y-auto overscroll-contain sm:max-w-xl">
+      <DialogContent
+        data-workspace-theme={theme}
+        className="max-h-[88vh] overflow-y-auto overscroll-contain border-border bg-card text-foreground sm:max-w-xl"
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold">
             <ArchiveIcon className="size-4 shrink-0 text-aurora-cyan" aria-hidden="true" />
