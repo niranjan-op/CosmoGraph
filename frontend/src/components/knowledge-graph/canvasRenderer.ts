@@ -511,12 +511,25 @@ function drawDotMatrixBackdrop(
   const offsetX = ((camera.panX * 0.45) % spacing + spacing) % spacing;
   const offsetY = ((camera.panY * 0.45) % spacing + spacing) % spacing;
 
+  // Dots fade toward the viewport edges so the graph reads as a lit field
+  // instead of a uniform sheet of texture.
+  const midX = width * 0.5;
+  const midY = height * 0.5;
+  const maxDist = Math.hypot(midX, midY) || 1;
+  const bandAlphas = [1, 0.55, 0.22];
+  const prevAlpha = ctx.globalAlpha;
   ctx.fillStyle = palette.dotGridColor;
-  for (let x = offsetX; x < width; x += spacing) {
-    for (let y = offsetY; y < height; y += spacing) {
-      ctx.fillRect(x, y, 1.35, 1.35);
+  for (let band = 0; band < bandAlphas.length; band++) {
+    ctx.globalAlpha = prevAlpha * bandAlphas[band];
+    for (let x = offsetX; x < width; x += spacing) {
+      for (let y = offsetY; y < height; y += spacing) {
+        const d = Math.hypot(x - midX, y - midY) / maxDist;
+        const dotBand = d < 0.42 ? 0 : d < 0.72 ? 1 : 2;
+        if (dotBand === band) ctx.fillRect(x, y, 1.35, 1.35);
+      }
     }
   }
+  ctx.globalAlpha = prevAlpha;
 }
 
 function drawEdgeArrowhead(
@@ -721,7 +734,13 @@ export function renderGraphFrame(
     const bucket = mode3d ? depthBucketForPersp(item.avgPersp) : 5;
     const depthOpacity = DEPTH_BUCKET_OPACITIES[bucket] ?? 1.0;
 
-    let alpha = (palette.isDark ? 0.28 : 0.24) * depthOpacity;
+    // Edges touching hubs carry more weight; leaf-to-leaf links recede.
+    const edgeWeight = clamp(
+      (item.src.node.degree + item.dst.node.degree) / 24,
+      0,
+      1,
+    );
+    let alpha = (palette.isDark ? 0.17 : 0.15) * (1 + 1.1 * edgeWeight) * depthOpacity;
     if (focusId !== null) {
       alpha *= 0.32;
     } else if (
@@ -742,7 +761,11 @@ export function renderGraphFrame(
     ctx.beginPath();
     ctx.moveTo(item.src.sx, item.src.sy);
     ctx.lineTo(item.dst.sx, item.dst.sy);
-    ctx.lineWidth = clamp(0.75 + 0.55 * Math.min(1.2, item.avgPersp), 0.75, 1.35);
+    ctx.lineWidth = clamp(
+      (0.7 + 0.5 * Math.min(1.2, item.avgPersp)) * (0.9 + 0.5 * edgeWeight),
+      0.7,
+      1.6,
+    );
     ctx.strokeStyle = strokeColor;
     ctx.stroke();
   }
@@ -890,6 +913,18 @@ export function renderGraphFrame(
     }
 
     const fillHex = resolveNodeColor(p.node, colorMode, palette, colorMaps);
+
+    // Hubs get a fine orbit ring to anchor the visual hierarchy.
+    if (p.node.tier === 0 && p.node.degree > 0 && drawRadius > 4) {
+      ctx.save();
+      ctx.globalAlpha = nodeAlpha * 0.55;
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, drawRadius + 5, 0, Math.PI * 2);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = hexToRgba(fillHex, 0.65);
+      ctx.stroke();
+      ctx.restore();
+    }
     const sprite = spriteCache.getNodeSprite(
       drawRadius,
       fillHex,
@@ -944,9 +979,12 @@ export function renderGraphFrame(
       focusNeighborIds.has(id);
 
     ctx.save();
+    const isHubLabel = label.node.tier === 0;
     ctx.font = label.priority
       ? `600 11.5px ${CANVAS_FONT_FAMILY}`
-      : `500 10.5px ${CANVAS_FONT_FAMILY}`;
+      : isHubLabel
+        ? `600 11px ${CANVAS_FONT_FAMILY}`
+        : `500 10.5px ${CANVAS_FONT_FAMILY}`;
 
     const depthAlpha = mode3d
       ? 0.5 + 0.48 * (DEPTH_BUCKET_OPACITIES[label.depthBucket] ?? 1.0)
@@ -980,7 +1018,7 @@ export function renderGraphFrame(
       ctx.strokeStyle = hexToRgba(palette.canvasBg, palette.isDark ? 0.85 : 0.9);
       ctx.strokeText(label.text, label.x, label.y);
 
-      ctx.fillStyle = label.priority ? palette.text : palette.textMuted;
+      ctx.fillStyle = label.priority || isHubLabel ? palette.text : palette.textMuted;
       ctx.fillText(label.text, label.x, label.y);
     }
     ctx.restore();
