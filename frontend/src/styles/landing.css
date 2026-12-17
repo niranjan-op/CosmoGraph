@@ -44,43 +44,6 @@
   z-index: 0;
 }
 
-.section-conduit {
-  position: relative;
-  padding-block: 0;
-  overflow: hidden;
-}
-
-.section-conduit-inner {
-  position: relative;
-}
-
-.conduit-svg {
-  display: block;
-  width: 100%;
-  height: 76px;
-}
-
-@keyframes conduitPulseFlow {
-  0% {
-    stroke-dashoffset: 112;
-  }
-  100% {
-    stroke-dashoffset: -16;
-  }
-}
-
-.conduit-signal-pulse {
-  stroke-dasharray: 14 86;
-  animation: conduitPulseFlow 2.6s linear infinite;
-  animation-delay: var(--pulse-delay, 0s);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .conduit-signal-pulse {
-    animation: none !important;
-  }
-}
-
 .pattern-radial-halftone {
   width: 100%;
   height: 100%;

@@ -1,4 +1,5 @@
 import { getDeviceId } from './device'
+import { getFirebaseAuth } from './firebase'
 import type {
   CanvasBoardRecord,
   CanvasCard,
@@ -10,6 +11,7 @@ import type {
   DiscoveryQuestion,
   FeatureItem,
   FeatureStatus,
+  QuotedCanvasElement,
   SemanticBoardPatch,
 } from '../components/canvas/types'
 
@@ -422,6 +424,123 @@ export function getEffectiveIdToken(idToken?: string | null): string {
     import.meta.env.VITE_FIREBASE_API_KEY !== 'demo-local-api-key',
   )
   return hasProdFirebase ? '' : DEFAULT_LOCAL_DEV_TOKEN
+}
+
+export async function resolveFreshIdToken(
+  idToken?: string | null,
+  forceRefresh = false,
+): Promise<string> {
+  const candidate = getEffectiveIdToken(idToken)
+  if (!forceRefresh && candidate && !isJwtExpired(candidate, 120)) {
+    return candidate
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const currentUser = getFirebaseAuth().currentUser
+      if (currentUser) {
+        const fresh = await currentUser.getIdToken(forceRefresh || !candidate || isJwtExpired(candidate, 120))
+        if (fresh) {
+          try {
+            const raw = window.localStorage.getItem('kc_workspace_session')
+            if (raw) {
+              const parsed = JSON.parse(raw) as Record<string, unknown>
+              window.localStorage.setItem(
+                'kc_workspace_session',
+                JSON.stringify({ ...parsed, idToken: fresh }),
+              )
+            }
+          } catch {
+            // ignore storage errors
+          }
+          return fresh
+        }
+      }
+    } catch {
+      // fall through to candidate token if Firebase refresh is unavailable
+    }
+  }
+  return candidate
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  if (err.name === 'AbortError') return false
+  const msg = err.message.toLowerCase()
+  return (
+    err instanceof TypeError ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('network request failed')
+  )
+}
+
+export async function apiFetch(
+  url: string,
+  idToken: string,
+  options?: {
+    method?: string
+    body?: BodyInit | null
+    signal?: AbortSignal
+    byokKey?: string | null
+    serpKey?: string | null
+    json?: boolean
+    extraHeaders?: Record<string, string>
+    retryNetwork?: boolean
+  },
+): Promise<Response> {
+  const method = (options?.method || 'GET').toUpperCase()
+  const allowRetry = options?.retryNetwork ?? (method === 'GET' || method === 'PUT' || method === 'HEAD')
+  const maxAttempts = allowRetry ? 3 : 1
+  let token = await resolveFreshIdToken(idToken, false)
+  let refreshedOn401 = false
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await fetch(url, {
+        method,
+        signal: options?.signal,
+        headers: {
+          ...buildRuntimeHeaders(token, {
+            json: options?.json,
+            byokKey: options?.byokKey,
+            serpKey: options?.serpKey,
+          }),
+          ...(options?.extraHeaders || {}),
+        },
+        body: options?.body,
+      })
+
+      if (res.status === 401 && !refreshedOn401) {
+        refreshedOn401 = true
+        const fresh = await resolveFreshIdToken(token, true)
+        if (fresh && fresh !== token) {
+          token = fresh
+          attempt -= 1
+          continue
+        }
+      }
+
+      const isDailyShutdown = res.status === 503 && res.headers.get('X-KC-Shutdown') === 'daily-limit'
+      if (
+        allowRetry &&
+        !isDailyShutdown &&
+        (res.status === 502 || res.status === 503 || res.status === 504) &&
+        attempt + 1 < maxAttempts
+      ) {
+        await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)))
+        continue
+      }
+      return res
+    } catch (err) {
+      if (allowRetry && isTransientNetworkError(err) && attempt + 1 < maxAttempts) {
+        await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)))
+        continue
+      }
+      throw err
+    }
+  }
+  throw new ApiError('Network request failed after retries. Please try again.', 503)
 }
 
 export interface DailyShutdownInfo {
@@ -1973,16 +2092,12 @@ export async function streamResearchEvents(
 }
 
 export async function fetchModelCatalogApi(idToken: string): Promise<ModelCatalogResponse> {
-  const res = await fetch(`${API_BASE_URL}/models/catalog`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(`${API_BASE_URL}/models/catalog`, idToken)
   return readApiResponse<ModelCatalogResponse>(res, 'Failed to load model catalog')
 }
 
 export async function fetchModelSetsApi(idToken: string): Promise<ModelSetsResponse> {
-  const res = await fetch(`${API_BASE_URL}/me/model-sets`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(`${API_BASE_URL}/me/model-sets`, idToken)
   return readApiResponse<ModelSetsResponse>(res, 'Failed to load model tier settings')
 }
 
@@ -1991,9 +2106,9 @@ export async function updateModelSetApi(
   setName: ResearchModelSet,
   tiers: Partial<ModelTierMap>,
 ): Promise<ModelTierMap> {
-  const res = await fetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, {
+  const res = await apiFetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, idToken, {
     method: 'PUT',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(tiers),
   })
   return readApiResponse<ModelTierMap>(res, 'Failed to save model tier settings')
@@ -2003,17 +2118,14 @@ export async function resetModelSetApi(
   idToken: string,
   setName: ResearchModelSet,
 ): Promise<{ deleted: boolean }> {
-  const res = await fetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, {
+  const res = await apiFetch(`${API_BASE_URL}/me/model-sets/${encodeURIComponent(setName)}`, idToken, {
     method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<{ deleted: boolean }>(res, 'Failed to reset model tier settings')
 }
 
 export async function fetchProfileApi(idToken: string): Promise<UserProfile> {
-  const res = await fetch(`${API_BASE_URL}/me/profile`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(`${API_BASE_URL}/me/profile`, idToken)
   return readApiResponse<UserProfile>(res, 'Failed to load user profile')
 }
 
@@ -2026,9 +2138,9 @@ export async function updateProfileApi(
     expertise: UserProfileExpertise[]
   },
 ): Promise<UserProfile> {
-  const res = await fetch(`${API_BASE_URL}/me/profile`, {
+  const res = await apiFetch(`${API_BASE_URL}/me/profile`, idToken, {
     method: 'PUT',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(profile),
   })
   return readApiResponse<UserProfile>(res, 'Failed to save user profile')
@@ -2089,44 +2201,6 @@ export async function enqueueArtifactGenerationApi(
     }),
   })
   return readApiResponse<BackgroundArtifactJobResponse>(res, 'Failed to queue artifact generation')
-}
-
-export async function generateArtifactApi(
-  idToken: string,
-  projectUuid: string,
-  payload: {
-    prompt?: string
-    format?: ArtifactExportFormat
-    artifact_type?: string
-    title?: string | null
-    instructions?: string
-    convo_uuid?: string
-    artifact_uuid?: string
-    mode: 'managed' | 'byok'
-    model?: string
-    byokKey?: string | null
-  },
-): Promise<ArtifactRecord> {
-  const promptText = (payload.prompt ?? payload.instructions ?? '').trim()
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, {
-    method: 'POST',
-    headers: buildRuntimeHeaders(idToken, {
-      json: true,
-      byokKey: payload.byokKey,
-    }),
-    body: JSON.stringify({
-      prompt: promptText,
-      format: payload.format ?? 'md',
-      artifact_type: payload.artifact_type ?? 'document',
-      title: payload.title?.trim() || undefined,
-      instructions: payload.instructions ?? promptText,
-      convo_uuid: payload.convo_uuid,
-      artifact_uuid: payload.artifact_uuid,
-      mode: payload.mode,
-      model: payload.model,
-    }),
-  })
-  return readApiResponse<ArtifactRecord>(res, 'Failed to generate artifact')
 }
 
 export async function fetchProjectArtifactsApi(
@@ -2410,10 +2484,11 @@ export async function bootstrapDiscoveryCanvasApi(
   idToken: string,
   payload: { initial_prompt: string; title?: string },
 ): Promise<CanvasSessionPayload> {
-  const res = await fetch(`${API_BASE_URL}/canvas/bootstrap`, {
+  const res = await apiFetch(`${API_BASE_URL}/canvas/bootstrap`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(payload),
+    retryNetwork: true,
   })
   return readApiResponse<CanvasSessionPayload>(res, 'Failed to start discovery canvas')
 }
@@ -2422,9 +2497,7 @@ export async function getProjectCanvasApi(
   idToken: string,
   projectUuid: string,
 ): Promise<CanvasSessionPayload> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas`, idToken)
   return readApiResponse<CanvasSessionPayload>(res, 'Failed to load discovery canvas')
 }
 
@@ -2433,9 +2506,9 @@ export async function createCanvasBoardApi(
   projectUuid: string,
   payload: { phase: CanvasPhase; title: string; diagram_kind: DiagramKind },
 ): Promise<CanvasBoardRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(payload),
   })
   return readApiResponse<CanvasBoardRecord>(res, 'Failed to create canvas board')
@@ -2453,9 +2526,9 @@ export async function saveCanvasBoardApi(
     force?: boolean
   },
 ): Promise<CanvasBoardRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, idToken, {
     method: 'PUT',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(payload),
   })
   return readApiResponse<CanvasBoardRecord>(res, 'Failed to save canvas board')
@@ -2466,14 +2539,51 @@ export async function deleteCanvasBoardApi(
   projectUuid: string,
   boardUuid: string,
 ): Promise<{ deleted: boolean; board_uuid: string; active_board_uuid: string | null }> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, idToken, {
     method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<{ deleted: boolean; board_uuid: string; active_board_uuid: string | null }>(
     res,
     'Failed to delete canvas board',
   )
+}
+
+export interface CanvasVisualReviewResponse {
+  status: 'pass' | 'repaired'
+  issues: string[]
+  patch: SemanticBoardPatch | null
+}
+
+export async function visualReviewCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  boardUuid: string,
+  payload: {
+    snapshot_data_url: string
+    last_user_prompt?: string
+    mode?: 'managed' | 'byok'
+    model?: string | null
+    base_url?: string | null
+    byokKey?: string | null
+  },
+): Promise<CanvasVisualReviewResponse> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}/visual-review`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      byokKey: payload.byokKey ?? null,
+      body: JSON.stringify({
+        snapshot_data_url: payload.snapshot_data_url,
+        last_user_prompt: payload.last_user_prompt || '',
+        mode: payload.mode ?? 'managed',
+        model: payload.model ?? undefined,
+        base_url: payload.base_url ?? undefined,
+      }),
+    },
+  )
+  return readApiResponse<CanvasVisualReviewResponse>(res, 'Failed to visually inspect canvas board')
 }
 
 export async function performCanvasActionApi(
@@ -2499,10 +2609,11 @@ export async function performCanvasActionApi(
   created_board?: CanvasBoardRecord | null
   graph_sync?: { total_nodes?: number; synced_nodes?: unknown[] } | null
 }> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/actions`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/actions`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify(payload),
+    retryNetwork: true,
   })
   return readApiResponse(res, 'Failed to apply canvas action')
 }
@@ -2534,12 +2645,13 @@ export interface CanvasTurnDonePayload {
 export interface CanvasStreamHandlers {
   signal?: AbortSignal
   onInit?: (payload: {
-    session_uuid: string
-    project_name: string
-    human_message_uuid: string
-    ai_message_uuid: string
-    phase: CanvasPhase
-    active_board_uuid: string | null
+    turn_id?: string
+    session_uuid?: string
+    project_name?: string
+    human_message_uuid?: string
+    ai_message_uuid?: string
+    phase?: CanvasPhase
+    active_board_uuid?: string | null
   }) => void
   onTrace?: (step: CanvasTraceStep) => void
   onBoardCreated?: (board: CanvasBoardRecord) => void
@@ -2550,48 +2662,13 @@ export interface CanvasStreamHandlers {
   onQuestions?: (questions: DiscoveryQuestion[]) => void
   onGraphSynced?: (info: { total_nodes: number; synced_nodes: unknown[] }) => void
   onToken?: (delta: string) => void
+  onCancelled?: (message: string) => void
 }
 
-export async function streamCanvasTurnApi(
-  idToken: string,
-  projectUuid: string,
-  payload: {
-    query: string
-    board_uuid?: string | null
-    phase?: CanvasPhase
-    digest?: CanvasDigest | null
-    freehand_snapshot_data_url?: string | null
-    ephemeral_attachments?: Array<{
-      name: string
-      size_bytes?: number
-      content?: string
-      image_data_url?: string
-    }>
-    mode: 'managed' | 'byok'
-    model?: string
-    effort?: 'low' | 'medium' | 'high'
-    web_search?: boolean
-    base_url?: string
-    search_limits?: Record<string, number>
-    byokKey?: string | null
-    serpKey?: string | null
-  },
+async function readCanvasSseStream(
+  res: Response,
   handlers: CanvasStreamHandlers,
-): Promise<CanvasTurnDonePayload> {
-  const { byokKey, serpKey, ...bodyPayload } = payload
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/turns/stream`, {
-    method: 'POST',
-    signal: handlers.signal,
-    headers: {
-      ...buildRuntimeHeaders(idToken, { json: true, byokKey, serpKey }),
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify(bodyPayload),
-  })
-
-  if (!res.ok) {
-    await readApiResponse<never>(res, 'Failed to stream discovery canvas turn')
-  }
+): Promise<CanvasTurnDonePayload | null> {
   const reader = res.body?.getReader()
   if (!reader) {
     throw new ApiError('Browser did not return a readable stream for canvas turn', 502)
@@ -2600,13 +2677,15 @@ export async function streamCanvasTurnApi(
   const decoder = new TextDecoder()
   let buffer = ''
   let donePayload: CanvasTurnDonePayload | null = null
+  let cancelled = false
 
   const processFrame = (rawFrame: string): void => {
     const trimmed = rawFrame.trim()
-    if (!trimmed) return
+    if (!trimmed || trimmed.startsWith(':')) return
     let eventName = 'message'
     const dataLines: string[] = []
     for (const line of trimmed.split('\n')) {
+      if (line.startsWith(':')) continue
       if (line.startsWith('event:')) {
         eventName = line.slice(6).trim()
       } else if (line.startsWith('data:')) {
@@ -2644,6 +2723,11 @@ export async function streamCanvasTurnApi(
       handlers.onToken?.(parsed.delta)
     } else if (eventName === 'done') {
       donePayload = parsed as unknown as CanvasTurnDonePayload
+    } else if (eventName === 'cancelled') {
+      cancelled = true
+      handlers.onCancelled?.(
+        typeof parsed.message === 'string' ? parsed.message : 'Response stopped by user.',
+      )
     } else if (eventName === 'error') {
       const status = typeof parsed.status === 'number' ? parsed.status : 500
       const detail = parsed.detail
@@ -2674,10 +2758,96 @@ export async function streamCanvasTurnApi(
     processFrame(buffer)
   }
 
+  if (cancelled) {
+    return null
+  }
   if (!donePayload) {
     throw new ApiError('Discovery stream ended before completion', 502)
   }
   return donePayload
+}
+
+export async function streamCanvasTurnApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    query: string
+    board_uuid?: string | null
+    phase?: CanvasPhase
+    digest?: CanvasDigest | null
+    quoted_elements?: QuotedCanvasElement[]
+    freehand_snapshot_data_url?: string | null
+    ephemeral_attachments?: Array<{
+      name: string
+      size_bytes?: number
+      content?: string
+      image_data_url?: string
+    }>
+    mode: 'managed' | 'byok'
+    model?: string
+    effort?: 'low' | 'medium' | 'high'
+    web_search?: boolean
+    base_url?: string
+    search_limits?: Record<string, number>
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+  handlers: CanvasStreamHandlers,
+): Promise<CanvasTurnDonePayload | null> {
+  const { byokKey, serpKey, ...bodyPayload } = payload
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/turns/stream`, idToken, {
+    method: 'POST',
+    signal: handlers.signal,
+    json: true,
+    byokKey,
+    serpKey,
+    extraHeaders: { Accept: 'text/event-stream' },
+    body: JSON.stringify(bodyPayload),
+    retryNetwork: false,
+  })
+
+  if (!res.ok) {
+    await readApiResponse<never>(res, 'Failed to stream discovery canvas turn')
+  }
+  return readCanvasSseStream(res, handlers)
+}
+
+export async function resumeCanvasTurnStreamApi(
+  idToken: string,
+  projectUuid: string,
+  turnId: string,
+  handlers: CanvasStreamHandlers,
+): Promise<CanvasTurnDonePayload | null> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/turns/${turnId}/stream`,
+    idToken,
+    {
+      method: 'GET',
+      signal: handlers.signal,
+      extraHeaders: { Accept: 'text/event-stream' },
+      retryNetwork: true,
+    },
+  )
+  if (!res.ok) {
+    await readApiResponse<never>(res, 'Failed to reconnect to discovery canvas turn')
+  }
+  return readCanvasSseStream(res, handlers)
+}
+
+export async function cancelCanvasTurnApi(
+  idToken: string,
+  projectUuid: string,
+  turnId: string,
+): Promise<{ turn_id: string; status: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/turns/${turnId}/cancel`,
+    idToken,
+    { method: 'POST', retryNetwork: false },
+  )
+  return readApiResponse<{ turn_id: string; status: string }>(
+    res,
+    'Failed to stop discovery canvas turn',
+  )
 }
 
 export async function updateGraphNodeApi(

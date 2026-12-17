@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
 from src.kc.core.models import chat_model_for_request
 from src.kc.modules.canvas.dossier import (
@@ -24,7 +25,7 @@ from src.kc.modules.canvas.graph_sync import (
     load_project_graph_summary,
     sync_canvas_graph_updates,
 )
-from src.kc.modules.canvas.inspiration import search_inspiration_and_examples
+from src.kc.modules.canvas.mini_research import run_canvas_mini_research
 from src.kc.modules.canvas.schemas import CanvasCard, CanvasDigest, CanvasPhase
 from src.kc.modules.canvas.service import (
     derive_project_title_from_prompt,
@@ -47,11 +48,12 @@ from src.kc.modules.usage.budget import (
 from src.kc.modules.usage.service import check_and_consume_quota, refund_usage_event
 
 logger = logging.getLogger(__name__)
+_BG_GRAPH_SYNC_TASKS: set[asyncio.Task[None]] = set()
 
 _EFFORT_MAX_TOKENS: dict[str, int] = {
-    "low": 2048,
-    "medium": 8192,
-    "high": 16384,
+    "low": 4096,
+    "medium": 16384,
+    "high": 24576,
 }
 
 
@@ -86,9 +88,11 @@ async def run_canvas_turn(
     project_uuid: str,
     user_uuid: str,
     query: str,
+    turn_id: str | None = None,
     board_uuid: str | None = None,
     phase: CanvasPhase | None = None,
     digest: CanvasDigest | None = None,
+    quoted_elements: list[dict[str, Any]] | None = None,
     freehand_snapshot_data_url: str | None = None,
     ephemeral_attachments: list[dict[str, Any]] | None = None,
     mode: Literal["managed", "byok"] = "managed",
@@ -159,7 +163,7 @@ async def run_canvas_turn(
     text_items, image_items = _extract_ephemeral_payloads(raw_attachments)
 
     effective_tier: Literal["light", "medium", "reasoning"] = (
-        "medium" if image_items else ("light" if effort == "low" else "reasoning")
+        "medium" if image_items else ("light" if effort == "low" else ("reasoning" if effort == "high" else "medium"))
     )
     requested_model = model
     if image_items and mode == "managed" and requested_model and not _is_vision_model(requested_model):
@@ -180,7 +184,8 @@ async def run_canvas_turn(
             base_url=base_url,
             tier=effective_tier,
             max_output_tokens=max_tokens,
-            reasoning=(effort != "low"),
+            reasoning=(effort == "high"),
+            reasoning_effort=("medium" if effort == "high" else None),
         )
 
     if not sess["messages"] and sess["project_name"] in ("Untitled Discovery", "Untitled Project", "New Blueprint"):
@@ -192,7 +197,21 @@ async def run_canvas_turn(
         sess["project_name"] = new_title
 
     human_uuid = str(uuid.uuid4())
-    ai_uuid = str(uuid.uuid4())
+    ai_uuid = str(turn_id) if turn_id else str(uuid.uuid4())
+    # Clear pending_questions and auto-resolve stale open analogy/tradeoff cards in Postgres immediately
+    # before starting the LLM call so refreshing mid-turn or after answering never brings them back.
+    state["pending_questions"] = []
+    state.pop("pending_questions_message_uuid", None)
+    raw_existing_cards = state.get("cards")
+    if isinstance(raw_existing_cards, list):
+        resolved_cards: list[dict[str, Any]] = []
+        for card_item in raw_existing_cards:
+            if isinstance(card_item, dict):
+                c_copy = dict(card_item)
+                if c_copy.get("kind") in ("analogy", "tradeoff") and c_copy.get("status", "proposed") in ("proposed", "open"):
+                    c_copy["status"] = "skipped"
+                resolved_cards.append(c_copy)
+        state["cards"] = resolved_cards
     await session.execute(
         text(
             """
@@ -224,6 +243,17 @@ async def run_canvas_turn(
             "model": resolved_model,
         },
     )
+    await session.execute(
+        text(
+            """
+            UPDATE canvas_sessions
+            SET state_json = CAST(:st AS jsonb),
+                updated_at = now()
+            WHERE session_uuid = :s
+            """
+        ),
+        {"st": json.dumps(state), "s": session_uuid},
+    )
 
     quota_event_uuid: str | None = None
     if consume_quota and mode == "managed":
@@ -241,6 +271,7 @@ async def run_canvas_turn(
     await _emit(
         "init",
         {
+            "turn_id": ai_uuid,
             "session_uuid": session_uuid,
             "project_uuid": str(project_uuid),
             "project_name": sess["project_name"],
@@ -255,7 +286,6 @@ async def run_canvas_turn(
         usd_to_micros(settings.llm_min_cost_per_call_usd) if quota_event_uuid is not None else 0
     )
 
-    state["pending_questions"] = []
     recent_messages = list(sess.get("messages") or [])
     initial_dossier = load_dossier_from_state(state)
     if not initial_dossier.original_user_prompt:
@@ -291,46 +321,79 @@ async def run_canvas_turn(
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not preload existing graph nodes: %s", exc)
+            if hasattr(session, "rollback"):
+                try:
+                    await session.rollback()
+                except Exception:  # noqa: BLE001, S110
+                    pass
 
-        web_search_results: list[dict[str, Any]] = []
-        if web_search:
-            await _emit(
-                "trace",
-                {"id": "canvas-web-search", "kind": "tool", "status": "running", "title": "Searching the web"},
-            )
-            try:
-                search_query = f"{sess['project_name']} {clean_query}".strip()[:180]
-                web_res = await search_inspiration_and_examples(
-                    session=session,
-                    user_uuid=str(user_uuid),
-                    project_uuid=str(project_uuid),
-                    query=search_query,
-                    include_web=True,
-                    mode=mode,
-                    serp_api_key=serp_api_key,
-                    search_limits_override=search_limits_override,
-                    limit=5,
-                )
-                web_search_results = list(web_res.get("web_results") or [])
-                await _emit(
-                    "trace",
-                    {
-                        "id": "canvas-web-search",
-                        "kind": "tool",
-                        "status": "done",
-                        "title": (
-                            f"Found {len(web_search_results)} web reference(s)"
-                            if web_search_results
-                            else f"Web search ({web_res.get('web_status', 'no results')})"
-                        ),
-                    },
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Canvas web search failed (non-fatal): %s", exc)
-                await _emit(
-                    "trace",
-                    {"id": "canvas-web-search", "kind": "tool", "status": "error", "title": "Web search unavailable"},
-                )
+        research_brief: dict[str, Any] | None = None
+        if web_search and effort != "low":
+            async def _on_research_trace(step: dict[str, Any]) -> None:
+                await _emit("trace", step)
+
+            planner_llm: Any | None = None
+            subagent_factory: Any | None = None
+            if chat_model_override is not None:
+                planner_llm = chat_model_override
+                subagent_factory = lambda _step: chat_model_override
+            else:
+                try:
+                    planner_llm, _ = chat_model_for_request(
+                        mode=mode,
+                        model=requested_model if mode == "byok" else None,
+                        byok_api_key=byok_api_key,
+                        base_url=base_url,
+                        tier="light",
+                        max_output_tokens=360,
+                        reasoning=False,
+                    )
+
+                    def _build_subagent_model(step: Literal["subagent", "subagent_escalated"]) -> Any:
+                        tier_choice: Literal["light", "medium"] = (
+                            "medium" if step == "subagent_escalated" else "light"
+                        )
+                        mdl, _ = chat_model_for_request(
+                            mode=mode,
+                            model=requested_model if mode == "byok" else None,
+                            byok_api_key=byok_api_key,
+                            base_url=base_url,
+                            tier=tier_choice,
+                            max_output_tokens=1800,
+                            reasoning=(step == "subagent_escalated"),
+                        )
+                        return mdl
+
+                    subagent_factory = _build_subagent_model
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Canvas mini-research model setup failed (non-fatal): %s", exc)
+
+            if planner_llm is not None and subagent_factory is not None:
+                try:
+                    research_brief = await run_canvas_mini_research(
+                        session=session,
+                        user_uuid=str(user_uuid),
+                        project_uuid=str(project_uuid),
+                        convo_uuid=convo_uuid,
+                        project_name=sess["project_name"],
+                        phase=active_phase,
+                        query=clean_query,
+                        vision=initial_dossier.vision,
+                        effort=effort,
+                        mode=mode,
+                        model=resolved_model,
+                        byok_api_key=byok_api_key,
+                        base_url=base_url,
+                        serp_api_key=serp_api_key,
+                        search_limits_override=search_limits_override,
+                        recent_messages=recent_messages,
+                        quoted_elements=quoted_elements,
+                        planner_model=planner_llm,
+                        subagent_model_factory=subagent_factory,
+                        on_trace=_on_research_trace,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Canvas mini-research wave failed (non-fatal): %s", exc)
 
         turn_out, total_input_tokens, total_output_tokens, streamed_live = await run_single_pass_discovery_llm(
             session=session,
@@ -341,8 +404,9 @@ async def run_canvas_turn(
             active_board=active_board,
             dossier=initial_dossier,
             digest=digest,
+            quoted_elements=quoted_elements,
             existing_graph_nodes=existing_graph_nodes,
-            web_search_results=web_search_results,
+            research_brief=research_brief,
             phase_ready=bool(state.get("phase_ready")),
             vault_ready=bool(state.get("vault_ready")),
             recent_messages=recent_messages,
@@ -351,6 +415,20 @@ async def run_canvas_turn(
             effort=effort,
             on_reply_delta=_on_reply_delta,
         )
+
+        # Let the agent itself set a clean project title on early turns rather than relying on regex string chopping
+        if turn_out.project_title and (
+            not sess["messages"]
+            or sess["project_name"] in ("Untitled Discovery", "Untitled Project", "New Blueprint")
+            or sess["project_name"] == derive_project_title_from_prompt(clean_query)
+        ):
+            clean_proj_title = turn_out.project_title.strip()[:64]
+            if clean_proj_title and clean_proj_title != sess["project_name"]:
+                await session.execute(
+                    text("UPDATE projects SET name = :n WHERE project_uuid = :p"),
+                    {"n": clean_proj_title, "p": str(project_uuid)},
+                )
+                sess["project_name"] = clean_proj_title
 
         clean_answer = scrub_secrets(turn_out.reply.strip())
         if not streamed_live:
@@ -408,25 +486,6 @@ async def run_canvas_turn(
                 logger.warning("Canvas card skipped (non-fatal): %s", exc)
 
         if (
-            turn_out.readiness_nudge == "propose_system_design"
-            and active_phase == "inception"
-            and not state.get("phase_ready")
-            and updated_dossier.turn_count >= 2
-        ):
-            state["phase_ready"] = True
-            await _append_card(
-                CanvasCard(
-                    card_id=f"card-{uuid.uuid4().hex[:10]}",
-                    kind="phase_transition",
-                    title="Ready for System Design",
-                    summary=turn_out.readiness_summary or "Core user flow and MVP scope look solid.",
-                    phase=active_phase,
-                    message_uuid=ai_uuid,
-                    target_phase="system_design",
-                    highlights=turn_out.readiness_highlights,
-                )
-            )
-        elif (
             turn_out.readiness_nudge == "mark_vault_ready"
             and active_phase == "system_design"
             and not state.get("vault_ready")
@@ -448,34 +507,48 @@ async def run_canvas_turn(
         emitted_questions = [q.model_dump() for q in turn_out.questions]
         state["pending_questions"] = emitted_questions
         if emitted_questions:
+            state["pending_questions_message_uuid"] = ai_uuid
             await _emit("questions", {"questions": emitted_questions, "message_uuid": ai_uuid})
+        else:
+            state.pop("pending_questions_message_uuid", None)
 
-        # 5. Fast Knowledge Graph persistence (batch lookup + concurrent node writes + async AuraDB sync)
+        # 5. Knowledge Graph persistence:
+        # On live Postgres sessions, run in a detached background task (own SessionLocal) so Neo4j Aura
+        # + batch DB writes never add 10-15s of latency before DONE reaches the user.
+        # In unit tests with a fake session, run inline to keep tests deterministic.
         graph_updates_summary: dict[str, Any] = {
             "synced_nodes": [],
             "synced_edges": [],
             "total_nodes": sess["graph_node_count"],
         }
-        if turn_out.graph_updates.nodes or turn_out.graph_updates.edges:
-            try:
-                kg_res = await sync_canvas_graph_updates(
-                    session,
-                    project_uuid=str(project_uuid),
-                    session_uuid=session_uuid,
-                    message_uuid=ai_uuid,
-                    user_uuid=str(user_uuid),
-                    convo_uuid=convo_uuid,
-                    nodes=turn_out.graph_updates.nodes,
-                    edges=turn_out.graph_updates.edges,
+        has_graph_delta = bool(turn_out.graph_updates.nodes or turn_out.graph_updates.edges)
+        bg_graph_payload: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
+        if has_graph_delta:
+            if isinstance(session, AsyncSession):
+                bg_graph_payload = (
+                    list(turn_out.graph_updates.nodes),
+                    list(turn_out.graph_updates.edges),
                 )
-                graph_updates_summary = {
-                    "synced_nodes": kg_res.get("synced_nodes") or [],
-                    "synced_edges": kg_res.get("synced_edges") or [],
-                    "total_nodes": kg_res.get("total_nodes", sess["graph_node_count"]),
-                }
-                await _emit("graph_synced", kg_res)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Canvas graph sync failed (non-fatal): %s", exc)
+            else:
+                try:
+                    kg_res = await sync_canvas_graph_updates(
+                        session,
+                        project_uuid=str(project_uuid),
+                        session_uuid=session_uuid,
+                        message_uuid=ai_uuid,
+                        user_uuid=str(user_uuid),
+                        convo_uuid=convo_uuid,
+                        nodes=turn_out.graph_updates.nodes,
+                        edges=turn_out.graph_updates.edges,
+                    )
+                    graph_updates_summary = {
+                        "synced_nodes": kg_res.get("synced_nodes") or [],
+                        "synced_edges": kg_res.get("synced_edges") or [],
+                        "total_nodes": kg_res.get("total_nodes", sess["graph_node_count"]),
+                    }
+                    await _emit("graph_synced", kg_res)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Canvas graph sync failed (non-fatal): %s", exc)
 
         await _emit(
             "trace",
@@ -529,6 +602,30 @@ async def run_canvas_turn(
         if hasattr(session, "commit"):
             await session.commit()
 
+        if bg_graph_payload is not None:
+            bg_nodes, bg_edges = bg_graph_payload
+
+            async def _run_bg_graph_sync() -> None:
+                try:
+                    async with SessionLocal() as bg_sess:
+                        await sync_canvas_graph_updates(
+                            bg_sess,
+                            project_uuid=str(project_uuid),
+                            session_uuid=session_uuid,
+                            message_uuid=ai_uuid,
+                            user_uuid=str(user_uuid),
+                            convo_uuid=convo_uuid,
+                            nodes=bg_nodes,
+                            edges=bg_edges,
+                        )
+                        await bg_sess.commit()
+                except Exception as bg_exc:  # noqa: BLE001
+                    logger.warning("Background canvas graph sync failed (non-fatal): %s", bg_exc)
+
+            bg_task = asyncio.create_task(_run_bg_graph_sync())
+            _BG_GRAPH_SYNC_TASKS.add(bg_task)
+            bg_task.add_done_callback(_BG_GRAPH_SYNC_TASKS.discard)
+
         done_payload = {
             "session_uuid": session_uuid,
             "project_uuid": str(project_uuid),
@@ -557,6 +654,21 @@ async def run_canvas_turn(
                 await refund_usage_event(session, quota_event_uuid)
             except Exception as refund_exc:  # noqa: BLE001
                 logger.debug("Canvas cancel quota refund failed: %s", refund_exc)
+        try:
+            await session.execute(
+                text(
+                    """
+                    UPDATE messages
+                    SET status = 'cancelled', error = 'Response stopped by user.', updated_at = now()
+                    WHERE message_uuid = :m
+                    """
+                ),
+                {"m": ai_uuid},
+            )
+            if hasattr(session, "commit"):
+                await session.commit()
+        except Exception as cancel_exc:  # noqa: BLE001
+            logger.debug("Could not mark canvas message cancelled: %s", cancel_exc)
         raise
     except Exception as exc:
         if hasattr(session, "rollback"):

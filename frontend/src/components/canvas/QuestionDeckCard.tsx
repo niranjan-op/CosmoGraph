@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useId, useState } from 'react'
 import {
+  CheckCircle2Icon,
   CheckIcon,
   ChevronsRightIcon,
+  MessageSquareTextIcon,
   PencilLineIcon,
   XIcon,
 } from 'lucide-react'
@@ -16,8 +18,129 @@ import {
   CardTitle,
 } from '../ui/card'
 import { Input } from '../ui/input'
+import { Textarea } from '../ui/textarea'
 import { cn } from '@/lib/utils'
 import type { DiscoveryQuestion } from './types'
+
+export interface ParsedAnsweredQuestion {
+  question: string
+  answers: string[]
+}
+
+export interface ParsedHumanCanvasMessage {
+  quotedLabels: string[]
+  answeredQuestions: ParsedAnsweredQuestion[]
+  userNote: string
+  plainBody: string
+}
+
+const QA_LINE_RE = /^-\s*\*\*(.+?)\*\*\s*(?:→|->)\s*(.+)$/
+const NOTE_LINE_RE = /^(?:-\s*)?\*\*(?:My notes|Additional thoughts|My suggestions?):\*\*\s*(.+)$/i
+const QUOTED_LINE_RE = /^\[Quoted from diagram:\s*(.+?)\]$/i
+
+export function parseAnsweredQuestionsMessage(content: string): ParsedHumanCanvasMessage {
+  const lines = (content || '').split(/\r?\n/)
+  const quotedLabels: string[] = []
+  const answeredQuestions: ParsedAnsweredQuestion[] = []
+  const noteParts: string[] = []
+  const plainParts: string[] = []
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    const quoteMatch = QUOTED_LINE_RE.exec(trimmed)
+    if (quoteMatch) {
+      for (const lbl of quoteMatch[1].split('·').map((s) => s.trim()).filter(Boolean)) {
+        if (!quotedLabels.includes(lbl)) quotedLabels.push(lbl)
+      }
+      continue
+    }
+    const qaMatch = QA_LINE_RE.exec(trimmed)
+    if (qaMatch) {
+      const answers = qaMatch[2]
+        .split(';')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      answeredQuestions.push({
+        question: qaMatch[1].trim(),
+        answers: answers.length > 0 ? answers : [qaMatch[2].trim()],
+      })
+      continue
+    }
+    const noteMatch = NOTE_LINE_RE.exec(trimmed)
+    if (noteMatch) {
+      noteParts.push(noteMatch[1].trim())
+      continue
+    }
+    plainParts.push(rawLine)
+  }
+
+  return {
+    quotedLabels,
+    answeredQuestions,
+    userNote: noteParts.join('\n').trim(),
+    plainBody: plainParts.join('\n').trim(),
+  }
+}
+
+export function AnsweredQuestionsCard({
+  items,
+  note,
+  extraText,
+}: {
+  items: ParsedAnsweredQuestion[]
+  note?: string
+  extraText?: string
+}): React.ReactElement {
+  return (
+    <Card
+      size="sm"
+      data-testid="kc-answered-questions-card"
+      className="w-full max-w-[34rem] border-border/80 bg-muted/45 text-left shadow-none"
+    >
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-1.5 text-xs font-semibold text-foreground/90">
+          <CheckCircle2Icon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          <span>Your choices</span>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2.5 pt-0">
+        {items.map((item, idx) => (
+          <div
+            key={`${item.question}-${idx}`}
+            className="flex flex-col gap-1.5 border-t border-border/50 pt-2 first:border-t-0 first:pt-0"
+          >
+            <p className="text-xs font-medium leading-snug text-muted-foreground">
+              {item.question}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {item.answers.map((ans, aIdx) => (
+                <Badge
+                  key={`${ans}-${aIdx}`}
+                  variant="secondary"
+                  className="h-auto whitespace-normal rounded-md border border-border/70 bg-background/85 px-2 py-0.5 text-xs font-medium text-foreground"
+                >
+                  {ans}
+                </Badge>
+              ))}
+            </div>
+          </div>
+        ))}
+        {(note || extraText) && (
+          <div className="flex items-start gap-2 rounded-lg border border-border/70 bg-background/70 px-2.5 py-2 text-xs text-foreground">
+            <MessageSquareTextIcon
+              className="mt-0.5 size-3.5 shrink-0 text-primary"
+              aria-hidden="true"
+            />
+            <p className="whitespace-pre-wrap leading-relaxed">
+              {[note, extraText].filter(Boolean).join('\n')}
+            </p>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
 
 export interface QuestionAnswerDraft {
   selectedOptionIds: string[]
@@ -60,6 +183,7 @@ function expandOptionNumberReferences(
 function formatQuestionDeckAnswers(
   questions: DiscoveryQuestion[],
   drafts: Record<string, QuestionAnswerDraft>,
+  userSuggestion: string,
 ): string {
   const lines: string[] = []
   for (const q of questions) {
@@ -79,6 +203,14 @@ function formatQuestionDeckAnswers(
       lines.push(`- **${q.prompt}** → ${labels.join('; ')}`)
     }
   }
+  const cleanNote = userSuggestion.trim()
+  if (cleanNote) {
+    if (lines.length > 0) {
+      lines.push(`- **My suggestions:** ${cleanNote}`)
+    } else {
+      return cleanNote
+    }
+  }
   return lines.length > 0
     ? lines.join('\n')
     : 'Go ahead with your recommended defaults for these questions.'
@@ -93,8 +225,10 @@ export function QuestionDeckCard({
 }: QuestionDeckCardProps): React.ReactElement | null {
   const [stepIndex, setStepIndex] = useState(0)
   const [drafts, setDrafts] = useState<Record<string, QuestionAnswerDraft>>({})
+  const [userSuggestion, setUserSuggestion] = useState('')
   const formHeadingId = useId()
   const otherInputId = useId()
+  const suggestionInputId = useId()
 
   const safeIndex = Math.min(stepIndex, Math.max(0, questions.length - 1))
   const current = questions[safeIndex]
@@ -172,10 +306,12 @@ export function QuestionDeckCard({
   const isLastStep = safeIndex >= questions.length - 1
   const hasCurrentSelection =
     currentDraft.selectedOptionIds.length > 0 || currentDraft.otherText.trim().length > 0
-  const hasAnySelectionAcrossDeck = questions.some((q) => {
-    const d = drafts[q.id]
-    return Boolean(d && (d.selectedOptionIds.length > 0 || d.otherText.trim().length > 0))
-  })
+  const hasAnySelectionAcrossDeck =
+    userSuggestion.trim().length > 0 ||
+    questions.some((q) => {
+      const d = drafts[q.id]
+      return Boolean(d && (d.selectedOptionIds.length > 0 || d.otherText.trim().length > 0))
+    })
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -184,7 +320,7 @@ export function QuestionDeckCard({
       setStepIndex((i) => Math.min(questions.length - 1, i + 1))
       return
     }
-    onSubmitAnswers(formatQuestionDeckAnswers(questions, drafts))
+    onSubmitAnswers(formatQuestionDeckAnswers(questions, drafts, userSuggestion))
   }
 
   return (
@@ -322,6 +458,26 @@ export function QuestionDeckCard({
               />
             </div>
           </fieldset>
+
+          {/* Dedicated space for the user's own ideas, overrides, or alternative suggestions */}
+          <div className="flex flex-col gap-1 border-t border-border/50 pt-2">
+            <label
+              htmlFor={suggestionInputId}
+              className="text-[11px] font-medium text-muted-foreground"
+            >
+              Add your own ideas, constraints, or changes (optional)
+            </label>
+            <Textarea
+              id={suggestionInputId}
+              value={userSuggestion}
+              disabled={disabled}
+              rows={2}
+              onChange={(e) => setUserSuggestion(e.target.value)}
+              placeholder="e.g. Skip bank sync for v1, copy Linear's command bar, or add a custom workflow..."
+              data-testid="kc-question-user-suggestion-input"
+              className="min-h-12 resize-none bg-background/70 text-xs"
+            />
+          </div>
         </CardContent>
 
         <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 pt-2.5">

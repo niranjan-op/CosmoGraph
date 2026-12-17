@@ -14,6 +14,7 @@ from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
 from src.kc.core.storage import download_file, upload_bytes
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
+    TaskRegistry,
     is_cancel_requested,
     mark_failed_terminal,
     set_job_stage,
@@ -37,38 +38,7 @@ from src.kc.modules.vault.schema import slugify
 logger = logging.getLogger(__name__)
 
 
-class _VaultTaskRegistry:
-    def __init__(self) -> None:
-        self._tasks: dict[str, asyncio.Task[None]] = {}
-
-    def start(self, job_id: str, coro) -> asyncio.Task[None]:
-        key = str(job_id)
-        task = asyncio.create_task(coro)
-        self._tasks[key] = task
-
-        def _cleanup(_t: asyncio.Task[None]) -> None:
-            if self._tasks.get(key) is _t:
-                self._tasks.pop(key, None)
-
-        task.add_done_callback(_cleanup)
-        return task
-
-    def cancel(self, job_id: str) -> bool:
-        task = self._tasks.get(str(job_id))
-        if task is not None and not task.done():
-            task.cancel()
-            return True
-        return False
-
-    async def shutdown(self) -> None:
-        active = [t for t in self._tasks.values() if not t.done()]
-        for t in active:
-            t.cancel()
-        if active:
-            await asyncio.gather(*active, return_exceptions=True)
-
-
-vault_task_registry = _VaultTaskRegistry()
+vault_task_registry = TaskRegistry()
 
 
 async def _save_job_result(job_id: str, result_obj: dict[str, Any]) -> None:

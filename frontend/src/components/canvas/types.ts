@@ -189,6 +189,15 @@ export interface CanvasSessionState {
   vault_ready: boolean
 }
 
+export interface QuotedCanvasElement {
+  id: string
+  label: string
+  kind: string
+  description?: string
+  group_label?: string
+  neighbors?: string[]
+}
+
 export interface CanvasSessionPayload {
   session_uuid: string
   project_uuid: string
@@ -196,6 +205,7 @@ export interface CanvasSessionPayload {
   convo_uuid: string
   phase: CanvasPhase
   active_board_uuid: string | null
+  active_turn_id?: string | null
   state: CanvasSessionState
   boards: CanvasBoardRecord[]
   messages: CanvasMessageRecord[]

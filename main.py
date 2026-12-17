@@ -58,6 +58,7 @@ from src.kc.modules.canvas.schemas import (
     CanvasActionRequest,
     CanvasBootstrapRequest,
     CanvasTurnRequest,
+    CanvasVisualReviewRequest,
     CreateBoardRequest,
     SaveBoardRequest,
     UpdateGraphNodeRequest,
@@ -71,6 +72,7 @@ from src.kc.modules.canvas.service import (
     get_or_create_canvas_session,
     save_board_scene,
 )
+from src.kc.modules.canvas.visual_review import review_and_repair_canvas_board
 from src.kc.modules.chat.agent import (
     _finalize_ai_message,
     _insert_turn_messages,
@@ -98,7 +100,7 @@ from src.kc.modules.chat.project_summary import (
     enqueue_project_summary_refresh,
     get_project_summary,
 )
-from src.kc.modules.chat.turns import chat_turn_manager
+from src.kc.modules.chat.turns import canvas_turn_manager, chat_turn_manager
 from src.kc.modules.exports import (
     MEDIA_TYPES,
     ArtifactExportFormat,
@@ -197,6 +199,7 @@ async def lifespan(app: FastAPI):
         tasks = [asyncio.create_task(run_worker(f"w{i}")) for i in range(settings.worker_concurrency)]
     yield
     await chat_turn_manager.shutdown()
+    await canvas_turn_manager.shutdown()
     await detached_research_runner.shutdown()
     await artifact_task_registry.shutdown()
     await vault_task_registry.shutdown()
@@ -3601,6 +3604,37 @@ async def save_canvas_board_route(
         _raise_domain_http_error(exc)
 
 
+@app.post("/projects/{project_uuid}/canvas/boards/{board_uuid}/visual-review")
+async def visual_review_canvas_board_route(
+    project_uuid: uuid.UUID,
+    board_uuid: uuid.UUID,
+    body: CanvasVisualReviewRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: Annotated[str | None, Header(alias="X-LLM-Api-Key")] = None,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await review_and_repair_canvas_board(
+            session=session,
+            project_uuid=str(project_uuid),
+            board_uuid=str(board_uuid),
+            user_uuid=str(user["user_uuid"]),
+            snapshot_data_url=body.snapshot_data_url,
+            last_user_prompt=body.last_user_prompt,
+            mode=body.mode,
+            model=body.model,
+            byok_api_key=x_llm_api_key,
+            base_url=body.base_url,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.delete("/projects/{project_uuid}/canvas/boards/{board_uuid}")
 async def delete_canvas_board_route(
     project_uuid: uuid.UUID,
@@ -3665,10 +3699,15 @@ async def stream_canvas_turn_route(
     if use_detached_db and hasattr(session, "close"):
         await session.close()
 
-    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+    turn_id = str(uuid.uuid4())
+    handle = canvas_turn_manager.register(
+        turn_id=turn_id,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+    )
 
     async def _on_event(kind: str, payload: dict[str, Any]) -> None:
-        await queue.put((kind, payload))
+        canvas_turn_manager.publish_event(turn_id, kind, payload)
 
     async def _runner() -> None:
         async def _execute_with_session(active_session: AsyncSession) -> None:
@@ -3678,9 +3717,11 @@ async def stream_canvas_turn_route(
                     project_uuid=str(project_uuid),
                     user_uuid=str(user["user_uuid"]),
                     query=body.query,
+                    turn_id=turn_id,
                     board_uuid=body.board_uuid,
                     phase=body.phase,
                     digest=body.digest,
+                    quoted_elements=[q.model_dump() for q in body.quoted_elements],
                     freehand_snapshot_data_url=body.freehand_snapshot_data_url,
                     ephemeral_attachments=[a.model_dump() for a in body.ephemeral_attachments],
                     mode=body.mode,
@@ -3693,34 +3734,31 @@ async def stream_canvas_turn_route(
                     search_limits_override=body.search_limits,
                     on_event=_on_event,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except asyncio.CancelledError:
+                canvas_turn_manager.finish_cancelled(turn_id)
+                raise
+            except Exception as exc:
                 http_exc = _http_error_for_domain_exc(exc)
                 if http_exc is not None:
-                    await queue.put(
-                        (
-                            "error",
-                            {
-                                "status": http_exc.status_code,
-                                "detail": http_exc.detail,
-                            },
-                        )
+                    canvas_turn_manager.finish_error(
+                        turn_id,
+                        {
+                            "status": http_exc.status_code,
+                            "detail": http_exc.detail,
+                        },
                     )
                 else:
                     logging.getLogger(__name__).exception("Unhandled error in canvas turn stream")
-                    await queue.put(
-                        (
-                            "error",
-                            {
-                                "status": 500,
-                                "detail": {
-                                    "code": "INTERNAL_ERROR",
-                                    "message": "Unexpected error running discovery canvas turn.",
-                                },
+                    canvas_turn_manager.finish_error(
+                        turn_id,
+                        {
+                            "status": 500,
+                            "detail": {
+                                "code": "INTERNAL_ERROR",
+                                "message": "Unexpected error running discovery canvas turn.",
                             },
-                        )
+                        },
                     )
-            finally:
-                await queue.put(None)
 
         if use_detached_db:
             async with SessionLocal() as bg_session:
@@ -3728,15 +3766,14 @@ async def stream_canvas_turn_route(
         else:
             await _execute_with_session(session)
 
-    asyncio.create_task(_runner())
+    handle.task = asyncio.create_task(_runner(), name=f"canvas-turn-{turn_id[:8]}")
 
     async def _event_stream():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            kind, payload = item
-            yield _format_sse_frame(kind, payload)
+        async for kind, payload in canvas_turn_manager.stream_events(handle):
+            if kind == "keepalive":
+                yield ": keepalive\n\n"
+            else:
+                yield _format_sse_frame(kind, payload)
 
     return StreamingResponse(
         _event_stream(),
@@ -3747,6 +3784,119 @@ async def stream_canvas_turn_route(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.get("/projects/{project_uuid}/canvas/turns/{turn_id}/stream")
+async def resume_canvas_turn_stream_route(
+    project_uuid: uuid.UUID,
+    turn_id: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    handle = canvas_turn_manager.get(str(turn_id))
+    if handle is not None and handle.project_uuid == str(project_uuid):
+        if get_session not in app.dependency_overrides and hasattr(session, "close"):
+            await session.close()
+
+        async def _live_stream():
+            async for kind, payload in canvas_turn_manager.stream_events(handle):
+                if kind == "keepalive":
+                    yield ": keepalive\n\n"
+                else:
+                    yield _format_sse_frame(kind, payload)
+
+        return StreamingResponse(
+            _live_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # DB fallback if turn already finished or container restarted
+    sess_payload = await get_or_create_canvas_session(
+        session, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"])
+    )
+    msg = next(
+        (m for m in sess_payload.get("messages", []) if str(m.get("message_uuid")) == str(turn_id)),
+        None,
+    )
+    if msg is None:
+        raise HTTPException(404, "Canvas turn not found")
+
+    async def _db_fallback():
+        status = str(msg.get("status") or "")
+        if status == "cancelled":
+            yield _format_sse_frame(
+                "cancelled",
+                {"turn_id": str(turn_id), "message": msg.get("error") or "Response stopped by user."},
+            )
+            return
+        if status == "failed":
+            yield _format_sse_frame(
+                "error",
+                {"status": 500, "detail": {"message": msg.get("error") or "Canvas turn failed."}},
+            )
+            return
+        yield _format_sse_frame(
+            "done",
+            {
+                "session_uuid": sess_payload["session_uuid"],
+                "project_uuid": sess_payload["project_uuid"],
+                "project_name": sess_payload["project_name"],
+                "ai_message_uuid": str(turn_id),
+                "answer": str(msg.get("content") or ""),
+                "phase": sess_payload["phase"],
+                "active_board_uuid": sess_payload["active_board_uuid"],
+                "state": sess_payload["state"],
+                "cards": [],
+                "patches": [],
+                "questions": sess_payload["state"].get("pending_questions") or [],
+                "graph_sync": {"synced_nodes": [], "synced_edges": [], "total_nodes": sess_payload["graph_node_count"]},
+            },
+        )
+
+    return StreamingResponse(
+        _db_fallback(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/projects/{project_uuid}/canvas/turns/{turn_id}/cancel")
+async def cancel_canvas_turn_route(
+    project_uuid: uuid.UUID,
+    turn_id: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    handle = canvas_turn_manager.cancel(str(turn_id), project_uuid=str(project_uuid))
+    await session.execute(
+        text(
+            """
+            UPDATE messages
+            SET status = 'cancelled', error = 'Response stopped by user.', updated_at = now()
+            WHERE message_uuid = :m AND status IN ('pending', 'streaming')
+            """
+        ),
+        {"m": str(turn_id)},
+    )
+    if hasattr(session, "commit"):
+        await session.commit()
+    return {
+        "turn_id": str(turn_id),
+        "status": handle.status if handle is not None else "cancelled",
+    }
 
 
 @app.patch("/projects/{project_uuid}/graph/nodes/{node_uuid}")

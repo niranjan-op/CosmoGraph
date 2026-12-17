@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router'
-import { MessageSquareIcon, PenToolIcon } from 'lucide-react'
+import { KeyRoundIcon, MessageSquareIcon, PanelRightOpenIcon, PenToolIcon } from 'lucide-react'
+import { usePanelRef } from 'react-resizable-panels'
 import { BlankCanvasPrompt } from '../components/canvas/BlankCanvasPrompt'
 import { PatternDotGrid } from '../components/patterns/GraphPatterns'
 import { GraphLoader } from '../components/shared/GraphLoader'
+import { PasswordInput } from '../components/shared/PasswordInput'
 import { CanvasDiscoveryChat } from '../components/canvas/CanvasDiscoveryChat'
 import { CanvasBoardBar, CanvasHeader } from '../components/canvas/CanvasHeader'
 import { CanvasSettingsDialog } from '../components/canvas/CanvasSettingsDialog'
@@ -11,6 +13,7 @@ import { CapturedKnowledgeDrawer } from '../components/canvas/CapturedKnowledgeD
 import {
   ExcalidrawBoard,
   type ExcalidrawBoardHandle,
+  type VisualReviewStatus,
 } from '../components/canvas/ExcalidrawBoard'
 import type {
   CanvasBoardRecord,
@@ -22,10 +25,18 @@ import type {
   DiagramKind,
   DiscoveryQuestion,
   ExcalidrawLikeElement,
+  QuotedCanvasElement,
   SemanticBoardPatch,
 } from '../components/canvas/types'
 import type { StagedAttachment } from '../components/chat/ChatComposer'
 import { Button } from '../components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '../components/ui/dialog'
 import {
   ResizableHandle,
   ResizablePanel,
@@ -34,26 +45,35 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
 import {
+  ApiError,
   bootstrapDiscoveryCanvasApi,
+  cancelCanvasTurnApi,
   createCanvasBoardApi,
   deleteCanvasBoardApi,
   extractTemporaryFileApi,
   getEffectiveIdToken,
   getProjectCanvasApi,
   performCanvasActionApi,
+  resumeCanvasTurnStreamApi,
   saveCanvasBoardApi,
   streamCanvasTurnApi,
   updateProjectApi,
+  visualReviewCanvasBoardApi,
+  type CanvasStreamHandlers,
+  type CanvasTurnDonePayload,
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { MODELS } from '../lib/modelCatalog'
 import {
+  API_KEY_TTL_DAYS,
   getLlmByokKey,
   getSerpApiKey,
   loadWorkspaceState,
   runThemeViewTransition,
   saveWorkspaceState,
   setAppTheme,
+  setSerpApiKey,
+  subscribeApiKeys,
   subscribeAppTheme,
   type EffortLevel,
   type ExecutionMode,
@@ -94,6 +114,18 @@ async function readFileAsTextSnippet(file: File): Promise<string> {
   return txt.slice(0, 12_000)
 }
 
+interface AgentSceneSnapshot {
+  elements: ExcalidrawLikeElement[]
+  summary: string
+}
+
+interface BoardAgentHistory {
+  past: AgentSceneSnapshot[]
+  future: AgentSceneSnapshot[]
+}
+
+const MAX_AGENT_HISTORY = 20
+
 export function DiscoveryCanvasPage(): React.ReactElement {
   const { projectId } = useParams<{ projectId?: string }>()
   const navigate = useNavigate()
@@ -103,11 +135,16 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [theme, setTheme] = useState<'light' | 'dark'>(initialStore.theme)
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('managed')
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false)
+  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'profile' | 'models' | 'keys'>('general')
+  const [hasSerpApiKey, setHasSerpApiKey] = useState<boolean>(() => Boolean(getSerpApiKey()))
+  const [serpPromptOpen, setSerpPromptOpen] = useState(false)
+  const [serpPromptDraft, setSerpPromptDraft] = useState('')
+  const pendingAfterSerpRef = useRef<((useWebSearch: boolean) => Promise<void>) | null>(null)
   const [selectedModel, setSelectedModel] = useState<string>(
-    () => MODELS.find((m) => m.tier === 'reasoning')?.id || 'nvidia/nemotron-3-ultra-550b-a55b:free',
+    () => MODELS.find((m) => m.tier === 'medium')?.id || 'nvidia/nemotron-3.5-super-vl:free',
   )
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
-  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(false)
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true)
 
   const [sessionData, setSessionData] = useState<CanvasSessionPayload | null>(null)
   const [loadingSession, setLoadingSession] = useState<boolean>(Boolean(projectId))
@@ -116,6 +153,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
 
   const [promptInput, setPromptInput] = useState('')
   const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([])
+  const [quotedElements, setQuotedElements] = useState<QuotedCanvasElement[]>([])
   const [extractingAttachment, setExtractingAttachment] = useState(false)
   const [sending, setSending] = useState(false)
   const [bootstrapping, setBootstrapping] = useState(false)
@@ -128,19 +166,32 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [knowledgeDrawerOpen, setKnowledgeDrawerOpen] = useState(false)
   const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
   const [mobilePane, setMobilePane] = useState<'canvas' | 'chat'>('canvas')
+  const [chatCollapsed, setChatCollapsed] = useState(false)
+  const [agentHistoryByBoard, setAgentHistoryByBoard] = useState<Record<string, BoardAgentHistory>>({})
+  const [visualReviewStatus, setVisualReviewStatus] = useState<VisualReviewStatus | null>(null)
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 1024,
   )
 
   const boardRef = useRef<ExcalidrawBoardHandle | null>(null)
+  const chatPanelRef = usePanelRef()
   const abortRef = useRef<AbortController | null>(null)
+  const activeTurnIdRef = useRef<string | null>(null)
   const bootstrappedProjectIdRef = useRef<string | null>(null)
   const loadedProjectIdRef = useRef<string | null>(null)
   const userTokenRef = useRef<string | null>(user?.idToken ?? null)
+  const lastTurnPromptRef = useRef<string>('')
+  const visualReviewSeqRef = useRef<number>(0)
+  const visualStatusTimerRef = useRef<number | null>(null)
+  const boardRevisionsRef = useRef<Record<string, number>>({})
+  const boardHasSemanticNodesRef = useRef<Record<string, boolean>>({})
+  const saveQueueByBoardRef = useRef<Record<string, Promise<void>>>({})
+  const pendingResumeTurnRef = useRef<{ projectUuid: string; turnId: string } | null>(null)
   const pendingBootstrapTurnRef = useRef<{
     projectUuid: string
     query: string
     attachments: StagedAttachment[]
+    webSearchOverride?: boolean
   } | null>(null)
 
   userTokenRef.current = user?.idToken ?? null
@@ -149,6 +200,17 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   // Theme subscription
   useEffect(() => {
     return subscribeAppTheme((next) => setTheme(next))
+  }, [])
+
+  // API key subscription (persisted in localStorage for 30 days)
+  useEffect(() => {
+    setHasSerpApiKey(Boolean(getSerpApiKey()))
+    return subscribeApiKeys(() => setHasSerpApiKey(Boolean(getSerpApiKey())))
+  }, [])
+
+  const openSettingsTab = useCallback((tab: 'general' | 'profile' | 'models' | 'keys') => {
+    setSettingsInitialTab(tab)
+    setSettingsDialogOpen(true)
   }, [])
 
   // Responsive viewport listener
@@ -217,6 +279,9 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         if (!cancelled) {
           loadedProjectIdRef.current = projectId
           setSessionData(data)
+          if (data.active_turn_id) {
+            pendingResumeTurnRef.current = { projectUuid: projectId, turnId: data.active_turn_id }
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -244,14 +309,15 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   }, [sessionData, localBlankBoard])
 
   const handleUploadFiles = useCallback(
-    async (files: FileList | null) => {
-      if (!files || files.length === 0) return
+    async (files: FileList | File[] | null) => {
+      const fileArray = files ? Array.from(files) : []
+      if (fileArray.length === 0) return
       setExtractingAttachment(true)
       setActionError(null)
       try {
         const token = user ? getEffectiveIdToken(user.idToken) : ''
         const nextItems: StagedAttachment[] = []
-        for (const file of Array.from(files)) {
+        for (const file of fileArray) {
           const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
           if (file.type.startsWith('image/')) {
             const dataUrl = await readFileAsDataUrl(file)
@@ -296,6 +362,18 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     setStagedAttachments((prev) => prev.filter((a) => a.id !== id))
   }, [])
 
+  useEffect(() => {
+    if (!sessionData?.boards) return
+    for (const b of sessionData.boards) {
+      const prevRev = boardRevisionsRef.current[b.board_uuid]
+      if (prevRev === undefined || b.revision > prevRev) {
+        boardRevisionsRef.current[b.board_uuid] = b.revision
+      }
+      boardHasSemanticNodesRef.current[b.board_uuid] =
+        (b.semantic_index_json?.nodes?.length ?? 0) > 0
+    }
+  }, [sessionData?.boards])
+
   const handleSaveBoard = useCallback(
     async (
       boardUuid: string,
@@ -306,39 +384,404 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     ) => {
       const targetProj = projectOverride || projectId
       if (!targetProj || !user || boardUuid === 'local-blank-board') return
-      const target = sessionData?.boards.find((b) => b.board_uuid === boardUuid)
-      const targetHasSemanticNodes = (target?.semantic_index_json?.nodes?.length ?? 0) > 0
-      if (!force && targetHasSemanticNodes && sceneJson.elements.length === 0 && digest.nodes.length === 0) {
-        return
-      }
-      setSavingBoard(true)
+
+      const prevChain = saveQueueByBoardRef.current[boardUuid] ?? Promise.resolve()
+      const run = prevChain.then(async () => {
+        const targetHasSemanticNodes = Boolean(boardHasSemanticNodesRef.current[boardUuid])
+        if (
+          !force &&
+          targetHasSemanticNodes &&
+          sceneJson.elements.length === 0 &&
+          digest.nodes.length === 0
+        ) {
+          return
+        }
+        setSavingBoard(true)
+        try {
+          const token = getEffectiveIdToken(userTokenRef.current ?? user.idToken)
+          const basePayload = {
+            scene_json: sceneJson,
+            semantic_index_json: {
+              direction: digest.direction,
+              frames: digest.frames,
+              nodes: digest.nodes,
+              edges: digest.edges,
+            },
+          }
+          const expectedRevision = boardRevisionsRef.current[boardUuid]
+          let updated: CanvasBoardRecord
+          try {
+            updated = await saveCanvasBoardApi(token, targetProj, boardUuid, {
+              ...basePayload,
+              expected_revision: force ? undefined : expectedRevision,
+              force,
+            })
+          } catch (err) {
+            if (!force && err instanceof ApiError && err.status === 409) {
+              // Server bumped revision (e.g., agent turn or visual check); persist live scene and re-sync revision
+              updated = await saveCanvasBoardApi(token, targetProj, boardUuid, {
+                ...basePayload,
+                force: true,
+              })
+            } else {
+              throw err
+            }
+          }
+          boardRevisionsRef.current[updated.board_uuid] = updated.revision
+          boardHasSemanticNodesRef.current[updated.board_uuid] =
+            (updated.semantic_index_json?.nodes?.length ?? 0) > 0
+          setSessionData((prev) => {
+            if (!prev) return prev
+            return {
+              ...prev,
+              boards: prev.boards.map((b) => (b.board_uuid === updated.board_uuid ? updated : b)),
+            }
+          })
+        } catch (err) {
+          console.warn('Board autosave error:', err)
+        } finally {
+          setSavingBoard(false)
+        }
+      })
+      saveQueueByBoardRef.current[boardUuid] = run.catch(() => {})
+      return run
+    },
+    [projectId, user],
+  )
+
+  const applyDonePayload = useCallback(
+    (done: CanvasTurnDonePayload | null) => {
+      if (!done || !user) return
+      setSessionData((prev) => {
+        if (!prev) return prev
+        const alreadyHasAi = prev.messages.some((m) => m.message_uuid === done.ai_message_uuid)
+        const nextMessages = alreadyHasAi
+          ? prev.messages.map((m) =>
+              m.message_uuid === done.ai_message_uuid
+                ? {
+                    ...m,
+                    content: done.answer,
+                    status: 'answered' as const,
+                    input_tokens: done.metrics?.input_tokens || m.input_tokens,
+                    output_tokens: done.metrics?.output_tokens || m.output_tokens,
+                  }
+                : m,
+            )
+          : [
+              ...prev.messages,
+              {
+                message_uuid: done.ai_message_uuid,
+                convo_uuid: prev.convo_uuid,
+                user_uuid: user.uid,
+                content: done.answer,
+                type: 'ai' as const,
+                status: 'answered' as const,
+                mode: executionMode,
+                model: selectedModel,
+                input_tokens: done.metrics?.input_tokens || 0,
+                output_tokens: done.metrics?.output_tokens || 0,
+                created_at: new Date().toISOString(),
+              },
+            ]
+        return {
+          ...prev,
+          active_turn_id: null,
+          project_name: done.project_name || prev.project_name,
+          phase: done.phase,
+          active_board_uuid: done.active_board_uuid,
+          state: done.state,
+          graph_node_count: done.graph_sync?.total_nodes ?? prev.graph_node_count,
+          messages: nextMessages,
+        }
+      })
+    },
+    [executionMode, selectedModel, user],
+  )
+
+  const setTimedVisualStatus = useCallback((next: VisualReviewStatus | null, clearAfterMs?: number) => {
+    if (visualStatusTimerRef.current) {
+      window.clearTimeout(visualStatusTimerRef.current)
+      visualStatusTimerRef.current = null
+    }
+    setVisualReviewStatus(next)
+    if (next && clearAfterMs && clearAfterMs > 0) {
+      visualStatusTimerRef.current = window.setTimeout(() => {
+        setVisualReviewStatus(null)
+        visualStatusTimerRef.current = null
+      }, clearAfterMs)
+    }
+  }, [])
+
+  const runVisualSelfCorrection = useCallback(
+    async (targetProjectId: string, targetBoardUuid: string, lastPrompt: string) => {
+      if (!boardRef.current || !userTokenRef.current) return
+      const seq = ++visualReviewSeqRef.current
+      // Give Excalidraw a beat to paint fonts & ELK layout before exporting PNG
+      await new Promise((resolve) => window.setTimeout(resolve, 160))
+      if (seq !== visualReviewSeqRef.current || !boardRef.current) return
+
+      const snapshot = await boardRef.current.exportFreehandSnapshot()
+      if (!snapshot || seq !== visualReviewSeqRef.current) return
+
+      setTimedVisualStatus({ state: 'checking', message: 'Visual check…' })
       try {
-        const token = getEffectiveIdToken(user.idToken)
-        const updated = await saveCanvasBoardApi(token, targetProj, boardUuid, {
-          scene_json: sceneJson,
-          semantic_index_json: {
-            direction: digest.direction,
-            frames: digest.frames,
-            nodes: digest.nodes,
-            edges: digest.edges,
-          },
-          expected_revision: force ? undefined : target?.revision,
-          force,
+        const token = getEffectiveIdToken(userTokenRef.current)
+        const byokKey = executionMode === 'byok' ? getLlmByokKey() : null
+        const review = await visualReviewCanvasBoardApi(token, targetProjectId, targetBoardUuid, {
+          snapshot_data_url: snapshot,
+          last_user_prompt: lastPrompt,
+          mode: executionMode,
+          model: executionMode === 'byok' ? selectedModel : null,
+          byokKey,
         })
+        if (seq !== visualReviewSeqRef.current || !boardRef.current) return
+
+        if (review.status === 'repaired' && review.patch) {
+          const preRepairElements = (boardRef.current.getCurrentScene().elements || []).map((el) => ({
+            ...el,
+          }))
+          const repairedEls = await boardRef.current.applyPatch(review.patch)
+          if (seq !== visualReviewSeqRef.current || !boardRef.current) return
+          if (repairedEls && repairedEls.length > 0) {
+            const repairLabel =
+              review.issues.length > 0
+                ? `Visual self-correction (${review.issues[0].slice(0, 60)})`
+                : 'Visual self-correction'
+            setAgentHistoryByBoard((prev) => {
+              const current = prev[targetBoardUuid] || { past: [], future: [] }
+              const nextPast = [
+                ...current.past,
+                { elements: preRepairElements, summary: repairLabel },
+              ].slice(-MAX_AGENT_HISTORY)
+              return {
+                ...prev,
+                [targetBoardUuid]: { past: nextPast, future: [] },
+              }
+            })
+            const nextDigest = boardRef.current.getDigest()
+            const repairedScene = {
+              elements: repairedEls,
+              appState: boardRef.current.getCurrentScene().appState,
+            }
+            if (review.patch?.revision !== undefined) {
+              boardRevisionsRef.current[targetBoardUuid] = review.patch.revision
+            }
+            setSessionData((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    boards: prev.boards.map((b) =>
+                      b.board_uuid === targetBoardUuid
+                        ? {
+                            ...b,
+                            revision: review.patch?.revision ?? b.revision,
+                            scene_json: repairedScene,
+                            semantic_index_json: review.patch?.semantic_index ?? b.semantic_index_json,
+                          }
+                        : b,
+                    ),
+                  }
+                : prev,
+            )
+            void handleSaveBoard(targetBoardUuid, repairedScene, nextDigest, true, targetProjectId)
+            const issueCount = Math.max(1, review.issues.length)
+            setTimedVisualStatus(
+              {
+                state: 'repaired',
+                message: `Visual check fixed ${issueCount} ${issueCount === 1 ? 'issue' : 'issues'}`,
+              },
+              4500,
+            )
+            return
+          }
+        }
+        setTimedVisualStatus({ state: 'passed', message: 'Visual check passed' }, 2200)
+      } catch (err) {
+        console.warn('Visual self-correction skipped:', err)
+        if (seq === visualReviewSeqRef.current) {
+          setTimedVisualStatus(null)
+        }
+      }
+    },
+    [executionMode, handleSaveBoard, selectedModel, setTimedVisualStatus],
+  )
+
+  const buildStreamHandlers = useCallback(
+    (targetProjectId: string, signal: AbortSignal): CanvasStreamHandlers => ({
+      signal,
+      onInit(init) {
+        if (init.turn_id || init.ai_message_uuid) {
+          activeTurnIdRef.current = init.turn_id || init.ai_message_uuid || null
+        }
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                project_name: init.project_name || prev.project_name,
+                phase: init.phase ?? prev.phase,
+                active_board_uuid:
+                  init.active_board_uuid !== undefined
+                    ? init.active_board_uuid
+                    : prev.active_board_uuid,
+              }
+            : prev,
+        )
+      },
+      onTrace(step) {
+        setStreamingTraces((prev) => {
+          const idx = prev.findIndex((t) => t.id === step.id)
+          if (idx >= 0) {
+            const copy = [...prev]
+            copy[idx] = step
+            return copy
+          }
+          return [...prev, step]
+        })
+      },
+      onBoardCreated(board) {
+        boardRevisionsRef.current[board.board_uuid] = board.revision
+        boardHasSemanticNodesRef.current[board.board_uuid] =
+          (board.semantic_index_json?.nodes?.length ?? 0) > 0
+        setSessionData((prev) => {
+          if (!prev) return prev
+          const exists = prev.boards.some((b) => b.board_uuid === board.board_uuid)
+          return {
+            ...prev,
+            active_board_uuid: board.board_uuid,
+            phase: board.phase,
+            boards: exists
+              ? prev.boards.map((b) => (b.board_uuid === board.board_uuid ? board : b))
+              : [...prev.boards, board],
+          }
+        })
+      },
+      onBoardSwitched(boardUuid) {
+        setSessionData((prev) =>
+          prev ? { ...prev, active_board_uuid: boardUuid } : prev,
+        )
+      },
+      onPatch(patch: SemanticBoardPatch) {
+        if (patch.revision !== undefined) {
+          boardRevisionsRef.current[patch.board_uuid] = patch.revision
+        }
         setSessionData((prev) => {
           if (!prev) return prev
           return {
             ...prev,
-            boards: prev.boards.map((b) => (b.board_uuid === updated.board_uuid ? updated : b)),
+            active_board_uuid: patch.board_uuid,
+            boards: prev.boards.map((b) =>
+              b.board_uuid === patch.board_uuid
+                ? {
+                    ...b,
+                    revision: patch.revision ?? b.revision,
+                    semantic_index_json: patch.semantic_index ?? b.semantic_index_json,
+                  }
+                : b,
+            ),
           }
         })
-      } catch (err) {
-        console.warn('Board autosave error:', err)
-      } finally {
-        setSavingBoard(false)
-      }
-    },
-    [projectId, sessionData?.boards, user],
+        window.requestAnimationFrame(() => {
+          void (async () => {
+            const prePatchElements = (boardRef.current?.getCurrentScene().elements || []).map((el) => ({
+              ...el,
+            }))
+            const mergedEls = await boardRef.current?.applyPatch(patch)
+            if (mergedEls && mergedEls.length > 0 && boardRef.current) {
+              const editSummary = (patch.summary || 'Agent diagram update').trim()
+              setAgentHistoryByBoard((prev) => {
+                const current = prev[patch.board_uuid] || { past: [], future: [] }
+                const nextPast = [
+                  ...current.past,
+                  { elements: prePatchElements, summary: editSummary },
+                ].slice(-MAX_AGENT_HISTORY)
+                return {
+                  ...prev,
+                  [patch.board_uuid]: { past: nextPast, future: [] },
+                }
+              })
+              setSessionData((prev) => {
+                if (!prev) return prev
+                return {
+                  ...prev,
+                  boards: prev.boards.map((b) =>
+                    b.board_uuid === patch.board_uuid
+                      ? {
+                          ...b,
+                          scene_json: {
+                            ...(b.scene_json || {}),
+                            elements: mergedEls,
+                          },
+                        }
+                      : b,
+                  ),
+                }
+              })
+              const nextDigest = boardRef.current.getDigest()
+              const scene = {
+                elements: mergedEls,
+                appState: boardRef.current.getCurrentScene().appState,
+              }
+              await handleSaveBoard(patch.board_uuid, scene, nextDigest, true, targetProjectId)
+              void runVisualSelfCorrection(targetProjectId, patch.board_uuid, lastTurnPromptRef.current)
+            }
+          })()
+        })
+      },
+      onCard(card: CanvasCard) {
+        if (card.kind === 'phase_transition') return
+        setSessionData((prev) => {
+          if (!prev) return prev
+          if (prev.state.cards.some((c) => c.card_id === card.card_id)) return prev
+          return {
+            ...prev,
+            state: {
+              ...prev.state,
+              cards: [...prev.state.cards, card],
+            },
+          }
+        })
+      },
+      onChecklistUpdated(features) {
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                state: {
+                  ...prev.state,
+                  features,
+                },
+              }
+            : prev,
+        )
+      },
+      onQuestions(questions: DiscoveryQuestion[]) {
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                state: {
+                  ...prev.state,
+                  pending_questions: questions,
+                },
+              }
+            : prev,
+        )
+      },
+      onGraphSynced(info) {
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                graph_node_count: info.total_nodes,
+              }
+            : prev,
+        )
+      },
+      onToken(delta) {
+        setStreamingText((prev) => prev + delta)
+      },
+    }),
+    [handleSaveBoard, runVisualSelfCorrection],
   )
 
   const executeDiscoveryTurn = useCallback(
@@ -347,6 +790,8 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       queryText: string,
       attachments: StagedAttachment[],
       currentSession?: CanvasSessionPayload | null,
+      quotes: QuotedCanvasElement[] = [],
+      webSearchOverride?: boolean,
     ) => {
       if (!user || !queryText.trim()) return
       const effSession = currentSession ?? sessionData
@@ -355,22 +800,35 @@ export function DiscoveryCanvasPage(): React.ReactElement {
 
       const digest = boardRef.current ? boardRef.current.getDigest(true) : null
       let freehandSnapshot: string | null = null
-      if (digest?.has_unlabeled_freehand && boardRef.current) {
+      const liveBoardHasElements = Boolean(
+        boardRef.current &&
+          (boardRef.current.getCurrentScene().elements || []).some((el) => !el.isDeleted),
+      )
+      if ((digest?.has_unlabeled_freehand || liveBoardHasElements) && boardRef.current) {
         freehandSnapshot = await boardRef.current.exportFreehandSnapshot()
       }
+      lastTurnPromptRef.current = queryText.trim()
+      visualReviewSeqRef.current += 1
+      setTimedVisualStatus(null)
+
+      const persistedQuery =
+        quotes.length > 0
+          ? `[Quoted from diagram: ${quotes.map((q) => q.label).join(' · ')}]\n${queryText}`
+          : queryText
 
       const optimisticHumanId = `temp-human-${Date.now()}`
       setSessionData((prev) => {
         if (!prev) return prev
         return {
           ...prev,
+          state: { ...prev.state, pending_questions: [] },
           messages: [
             ...prev.messages,
             {
               message_uuid: optimisticHumanId,
               convo_uuid: prev.convo_uuid,
               user_uuid: user.uid,
-              content: queryText,
+              content: persistedQuery,
               type: 'human',
               status: 'answered',
               mode: executionMode,
@@ -389,6 +847,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       setActionError(null)
       const controller = new AbortController()
       abortRef.current = controller
+      activeTurnIdRef.current = null
 
       try {
         const token = getEffectiveIdToken(user.idToken)
@@ -398,10 +857,11 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           token,
           targetProjectId,
           {
-            query: queryText,
+            query: persistedQuery,
             board_uuid: effBoardUuid,
             phase: effPhase,
             digest,
+            quoted_elements: quotes,
             freehand_snapshot_data_url: freehandSnapshot,
             ephemeral_attachments: attachments.map((a) => ({
               name: a.name,
@@ -412,184 +872,13 @@ export function DiscoveryCanvasPage(): React.ReactElement {
             mode: executionMode,
             model: selectedModel || undefined,
             effort: selectedEffort,
-            web_search: webSearchEnabled,
+            web_search: webSearchOverride ?? webSearchEnabled,
             byokKey,
             serpKey,
           },
-          {
-            signal: controller.signal,
-            onInit(init) {
-              setSessionData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      project_name: init.project_name || prev.project_name,
-                      phase: init.phase,
-                      active_board_uuid: init.active_board_uuid,
-                    }
-                  : prev,
-              )
-            },
-            onTrace(step) {
-              setStreamingTraces((prev) => {
-                const idx = prev.findIndex((t) => t.id === step.id)
-                if (idx >= 0) {
-                  const copy = [...prev]
-                  copy[idx] = step
-                  return copy
-                }
-                return [...prev, step]
-              })
-            },
-            onBoardCreated(board) {
-              setSessionData((prev) => {
-                if (!prev) return prev
-                const exists = prev.boards.some((b) => b.board_uuid === board.board_uuid)
-                return {
-                  ...prev,
-                  active_board_uuid: board.board_uuid,
-                  phase: board.phase,
-                  boards: exists
-                    ? prev.boards.map((b) => (b.board_uuid === board.board_uuid ? board : b))
-                    : [...prev.boards, board],
-                }
-              })
-            },
-            onBoardSwitched(boardUuid) {
-              setSessionData((prev) =>
-                prev ? { ...prev, active_board_uuid: boardUuid } : prev,
-              )
-            },
-            onPatch(patch: SemanticBoardPatch) {
-              // Update React board state immediately so remounted boards always have latest semantic_index
-              setSessionData((prev) => {
-                if (!prev) return prev
-                return {
-                  ...prev,
-                  active_board_uuid: patch.board_uuid,
-                  boards: prev.boards.map((b) =>
-                    b.board_uuid === patch.board_uuid
-                      ? {
-                          ...b,
-                          revision: patch.revision ?? b.revision,
-                          semantic_index_json: patch.semantic_index ?? b.semantic_index_json,
-                        }
-                      : b,
-                  ),
-                }
-              })
-              window.requestAnimationFrame(() => {
-                void (async () => {
-                  const mergedEls = await boardRef.current?.applyPatch(patch)
-                  if (mergedEls && mergedEls.length > 0 && boardRef.current) {
-                    setSessionData((prev) => {
-                      if (!prev) return prev
-                      return {
-                        ...prev,
-                        boards: prev.boards.map((b) =>
-                          b.board_uuid === patch.board_uuid
-                            ? {
-                                ...b,
-                                scene_json: {
-                                  ...(b.scene_json || {}),
-                                  elements: mergedEls,
-                                },
-                              }
-                            : b,
-                        ),
-                      }
-                    })
-                    const nextDigest = boardRef.current.getDigest()
-                    const scene = {
-                      elements: mergedEls,
-                      appState: boardRef.current.getCurrentScene().appState,
-                    }
-                    void handleSaveBoard(patch.board_uuid, scene, nextDigest, true, targetProjectId)
-                  }
-                })()
-              })
-            },
-            onCard(card: CanvasCard) {
-              setSessionData((prev) => {
-                if (!prev) return prev
-                return {
-                  ...prev,
-                  state: {
-                    ...prev.state,
-                    cards: [...prev.state.cards, card],
-                  },
-                }
-              })
-            },
-            onChecklistUpdated(features) {
-              setSessionData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      state: {
-                        ...prev.state,
-                        features,
-                      },
-                    }
-                  : prev,
-              )
-            },
-            onQuestions(questions: DiscoveryQuestion[]) {
-              setSessionData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      state: {
-                        ...prev.state,
-                        pending_questions: questions,
-                      },
-                    }
-                  : prev,
-              )
-            },
-            onGraphSynced(info) {
-              setSessionData((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      graph_node_count: info.total_nodes,
-                    }
-                  : prev,
-              )
-            },
-            onToken(delta) {
-              setStreamingText((prev) => prev + delta)
-            },
-          },
+          buildStreamHandlers(targetProjectId, controller.signal),
         )
-
-        setSessionData((prev) => {
-          if (!prev) return prev
-          return {
-            ...prev,
-            project_name: done.project_name || prev.project_name,
-            phase: done.phase,
-            active_board_uuid: done.active_board_uuid,
-            state: done.state,
-            graph_node_count: done.graph_sync?.total_nodes ?? prev.graph_node_count,
-            messages: [
-              ...prev.messages,
-              {
-                message_uuid: done.ai_message_uuid,
-                convo_uuid: prev.convo_uuid,
-                user_uuid: user.uid,
-                content: done.answer,
-                type: 'ai',
-                status: 'answered',
-                mode: executionMode,
-                model: selectedModel,
-                input_tokens: done.metrics?.input_tokens || 0,
-                output_tokens: done.metrics?.output_tokens || 0,
-                created_at: new Date().toISOString(),
-              },
-            ],
-          }
-        })
+        applyDonePayload(done)
       } catch (err) {
         if ((err as { name?: string })?.name !== 'AbortError') {
           setActionError(err instanceof Error ? err.message : 'Discovery turn failed')
@@ -599,81 +888,232 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         setStreamingText('')
         setStreamingTraces([])
         abortRef.current = null
+        activeTurnIdRef.current = null
       }
     },
-    [executionMode, handleSaveBoard, selectedEffort, selectedModel, sessionData, user, webSearchEnabled],
+    [
+      applyDonePayload,
+      buildStreamHandlers,
+      executionMode,
+      selectedEffort,
+      selectedModel,
+      sessionData,
+      user,
+      webSearchEnabled,
+    ],
   )
+
+  // Resume an in-flight canvas turn automatically after a page refresh
+  useEffect(() => {
+    const pending = pendingResumeTurnRef.current
+    if (!pending || !projectId || pending.projectUuid !== projectId || !user || sending) return
+    pendingResumeTurnRef.current = null
+    const controller = new AbortController()
+    abortRef.current = controller
+    activeTurnIdRef.current = pending.turnId
+    setSending(true)
+    setStreamingText('')
+    setStreamingTraces([])
+    setActionError(null)
+    void (async () => {
+      try {
+        const token = getEffectiveIdToken(user.idToken)
+        const done = await resumeCanvasTurnStreamApi(
+          token,
+          pending.projectUuid,
+          pending.turnId,
+          buildStreamHandlers(pending.projectUuid, controller.signal),
+        )
+        applyDonePayload(done)
+      } catch (err) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          setActionError(err instanceof Error ? err.message : 'Could not resume active canvas turn')
+        }
+      } finally {
+        setSending(false)
+        setStreamingText('')
+        setStreamingTraces([])
+        abortRef.current = null
+        activeTurnIdRef.current = null
+      }
+    })()
+  }, [applyDonePayload, buildStreamHandlers, projectId, sending, sessionData, user])
 
   // Fire pending initial turn immediately after `/canvas/new` -> `/projects/:id/canvas` redirect
   useEffect(() => {
     const pending = pendingBootstrapTurnRef.current
     if (!pending || !projectId || pending.projectUuid !== projectId || !sessionData) return
     pendingBootstrapTurnRef.current = null
-    void executeDiscoveryTurn(projectId, pending.query, pending.attachments, sessionData)
+    void executeDiscoveryTurn(
+      projectId,
+      pending.query,
+      pending.attachments,
+      sessionData,
+      [],
+      pending.webSearchOverride,
+    )
   }, [executeDiscoveryTurn, projectId, sessionData])
 
-  const handleBlankPromptSubmit = useCallback(async () => {
-    const clean = promptInput.trim()
-    if ((!clean && stagedAttachments.length === 0) || !user) return
-    const effectiveQuery = clean || 'Please review the attached brief/sketch and help me design it.'
-    const currentAttachments = [...stagedAttachments]
+  const gateWithSerpKeyIfNeeded = useCallback(
+    (action: (useWebSearch: boolean) => Promise<void>) => {
+      if (webSearchEnabled && selectedEffort !== 'low' && !getSerpApiKey()) {
+        pendingAfterSerpRef.current = action
+        setSerpPromptDraft('')
+        setSerpPromptOpen(true)
+        return
+      }
+      void action(webSearchEnabled)
+    },
+    [selectedEffort, webSearchEnabled],
+  )
 
-    if (!projectId) {
-      setBootstrapping(true)
-      setActionError(null)
-      try {
-        const token = getEffectiveIdToken(user.idToken)
-        const bootstrapped = await bootstrapDiscoveryCanvasApi(token, {
-          initial_prompt: effectiveQuery,
-        })
-        bootstrappedProjectIdRef.current = bootstrapped.project_uuid
-        pendingBootstrapTurnRef.current = {
-          projectUuid: bootstrapped.project_uuid,
-          query: effectiveQuery,
-          attachments: currentAttachments,
+  const handleConfirmSerpPrompt = useCallback(
+    (saveKey: boolean) => {
+      const action = pendingAfterSerpRef.current
+      pendingAfterSerpRef.current = null
+      if (saveKey) {
+        const clean = serpPromptDraft.trim()
+        if (!clean) return
+        setSerpApiKey(clean)
+        setSerpPromptOpen(false)
+        setSerpPromptDraft('')
+        if (action) void action(true)
+      } else {
+        setWebSearchEnabled(false)
+        setSerpPromptOpen(false)
+        setSerpPromptDraft('')
+        if (action) void action(false)
+      }
+    },
+    [serpPromptDraft],
+  )
+
+  const runBlankPromptSubmit = useCallback(
+    async (useWebSearch: boolean) => {
+      const clean = promptInput.trim()
+      if ((!clean && stagedAttachments.length === 0) || !user) return
+      const effectiveQuery = clean || 'Please review the attached brief/sketch and help me design it.'
+      const currentAttachments = [...stagedAttachments]
+
+      if (!projectId) {
+        setBootstrapping(true)
+        setActionError(null)
+        try {
+          const token = getEffectiveIdToken(user.idToken)
+          const bootstrapped = await bootstrapDiscoveryCanvasApi(token, {
+            initial_prompt: effectiveQuery,
+          })
+          bootstrappedProjectIdRef.current = bootstrapped.project_uuid
+          pendingBootstrapTurnRef.current = {
+            projectUuid: bootstrapped.project_uuid,
+            query: effectiveQuery,
+            attachments: currentAttachments,
+            webSearchOverride: useWebSearch,
+          }
+          setSessionData(bootstrapped)
+          setPromptDismissed(true)
+          setPromptInput('')
+          setStagedAttachments([])
+          navigate(`/projects/${bootstrapped.project_uuid}/canvas`, { replace: true })
+        } catch (err) {
+          setActionError(err instanceof Error ? err.message : 'Could not create discovery canvas')
+        } finally {
+          setBootstrapping(false)
         }
-        setSessionData(bootstrapped)
-        setPromptDismissed(true)
+      } else {
         setPromptInput('')
         setStagedAttachments([])
-        navigate(`/projects/${bootstrapped.project_uuid}/canvas`, { replace: true })
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Could not create discovery canvas')
-      } finally {
-        setBootstrapping(false)
+        setPromptDismissed(true)
+        await executeDiscoveryTurn(projectId, effectiveQuery, currentAttachments, undefined, [], useWebSearch)
       }
-    } else {
+    },
+    [executeDiscoveryTurn, navigate, projectId, promptInput, stagedAttachments, user],
+  )
+
+  const handleBlankPromptSubmit = useCallback(() => {
+    const clean = promptInput.trim()
+    if ((!clean && stagedAttachments.length === 0) || !user) return
+    gateWithSerpKeyIfNeeded(runBlankPromptSubmit)
+  }, [gateWithSerpKeyIfNeeded, promptInput, runBlankPromptSubmit, stagedAttachments.length, user])
+
+  const handleSendChat = useCallback(() => {
+    const clean = promptInput.trim()
+    if ((!clean && stagedAttachments.length === 0 && quotedElements.length === 0) || !projectId || sending) return
+    const effectiveQuery =
+      clean ||
+      (quotedElements.length > 0
+        ? 'Please review these quoted diagram elements and suggest improvements or clarify how they fit together.'
+        : 'Please inspect the attached file/image and update our design.')
+    const attachmentsCopy = [...stagedAttachments]
+    const quotesCopy = [...quotedElements]
+    gateWithSerpKeyIfNeeded(async (useWebSearch) => {
       setPromptInput('')
       setStagedAttachments([])
-      setPromptDismissed(true)
-      await executeDiscoveryTurn(projectId, effectiveQuery, currentAttachments)
-    }
-  }, [executeDiscoveryTurn, navigate, projectId, promptInput, stagedAttachments, user])
+      setQuotedElements([])
+      await executeDiscoveryTurn(projectId, effectiveQuery, attachmentsCopy, undefined, quotesCopy, useWebSearch)
+    })
+  }, [executeDiscoveryTurn, gateWithSerpKeyIfNeeded, projectId, promptInput, quotedElements, sending, stagedAttachments])
 
-  const handleSendChat = useCallback(async () => {
-    const clean = promptInput.trim()
-    if ((!clean && stagedAttachments.length === 0) || !projectId || sending) return
-    const effectiveQuery = clean || 'Please inspect the attached file/image and update our design.'
-    const attachmentsCopy = [...stagedAttachments]
-    setPromptInput('')
-    setStagedAttachments([])
-    await executeDiscoveryTurn(projectId, effectiveQuery, attachmentsCopy)
-  }, [executeDiscoveryTurn, projectId, promptInput, sending, stagedAttachments])
+  const handleStopTurn = useCallback(() => {
+    const turnId = activeTurnIdRef.current
+    abortRef.current?.abort()
+    if (turnId && projectId && user) {
+      const token = getEffectiveIdToken(user.idToken)
+      void cancelCanvasTurnApi(token, projectId, turnId).catch(() => {})
+    }
+  }, [projectId, user])
+
+  const handleCollapseChat = useCallback(() => {
+    const panel = chatPanelRef.current
+    if (panel) {
+      panel.collapse()
+    }
+    setChatCollapsed(true)
+  }, [chatPanelRef])
+
+  const handleExpandChat = useCallback(() => {
+    const panel = chatPanelRef.current
+    if (panel) {
+      panel.expand()
+    }
+    setChatCollapsed(false)
+  }, [chatPanelRef])
+
+  const handleQuoteElements = useCallback(
+    (selected: QuotedCanvasElement[]) => {
+      if (selected.length === 0) return
+      setQuotedElements((prev) => {
+        const byId = new Map(prev.map((item) => [item.id, item]))
+        for (const item of selected) {
+          byId.set(item.id, item)
+        }
+        return Array.from(byId.values()).slice(0, 10)
+      })
+      if (isDesktop && chatCollapsed) {
+        handleExpandChat()
+      } else if (!isDesktop) {
+        setMobilePane('chat')
+      }
+    },
+    [chatCollapsed, handleExpandChat, isDesktop],
+  )
 
   const handleSubmitQuestionAnswers = useCallback(
-    async (formattedAnswer: string) => {
+    (formattedAnswer: string) => {
       if (!projectId || sending) return
-      setSessionData((prev) =>
-        prev
-          ? {
-              ...prev,
-              state: { ...prev.state, pending_questions: [] },
-            }
-          : prev,
-      )
-      await executeDiscoveryTurn(projectId, formattedAnswer, [])
+      gateWithSerpKeyIfNeeded(async (useWebSearch) => {
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                state: { ...prev.state, pending_questions: [] },
+              }
+            : prev,
+        )
+        await executeDiscoveryTurn(projectId, formattedAnswer, [], undefined, [], useWebSearch)
+      })
     },
-    [executeDiscoveryTurn, projectId, sending],
+    [executeDiscoveryTurn, gateWithSerpKeyIfNeeded, projectId, sending],
   )
 
   const handleSkipQuestions = useCallback(async () => {
@@ -792,6 +1232,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       try {
         const token = getEffectiveIdToken(user.idToken)
         const res = await deleteCanvasBoardApi(token, projectId, boardUuid)
+        setAgentHistoryByBoard((prev) => {
+          if (!(boardUuid in prev)) return prev
+          const next = { ...prev }
+          delete next[boardUuid]
+          return next
+        })
         setSessionData((prev) =>
           prev
             ? {
@@ -807,6 +1253,93 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     },
     [projectId, user],
   )
+
+  const activeBoardHistory: BoardAgentHistory =
+    agentHistoryByBoard[activeBoard.board_uuid] || { past: [], future: [] }
+
+  const applyRestoredBoardSnapshot = useCallback(
+    (boardUuid: string, targetElements: ExcalidrawLikeElement[]) => {
+      if (!boardRef.current) return
+      const restored = boardRef.current.restoreScene(targetElements)
+      const nextDigest = boardRef.current.getDigest()
+      const nextScene = {
+        elements: restored,
+        appState: boardRef.current.getCurrentScene().appState,
+      }
+      setSessionData((prev) =>
+        prev
+          ? {
+              ...prev,
+              boards: prev.boards.map((b) =>
+                b.board_uuid === boardUuid
+                  ? {
+                      ...b,
+                      scene_json: nextScene,
+                      semantic_index_json: {
+                        ...(b.semantic_index_json || {}),
+                        direction: nextDigest.direction,
+                        frames: nextDigest.frames,
+                        nodes: nextDigest.nodes,
+                        edges: nextDigest.edges,
+                      },
+                    }
+                  : b,
+              ),
+            }
+          : prev,
+      )
+      void handleSaveBoard(boardUuid, nextScene, nextDigest, true)
+    },
+    [handleSaveBoard],
+  )
+
+  const handleUndoAgentEdit = useCallback(() => {
+    const boardUuid = activeBoard.board_uuid
+    const current = agentHistoryByBoard[boardUuid]
+    if (!current || current.past.length === 0 || !boardRef.current || sending) return
+    visualReviewSeqRef.current += 1
+    setTimedVisualStatus(null)
+    const targetSnapshot = current.past[current.past.length - 1]
+    const liveBeforeUndo = (boardRef.current.getCurrentScene().elements || []).map((el) => ({ ...el }))
+    setAgentHistoryByBoard((prev) => {
+      const hist = prev[boardUuid]
+      if (!hist || hist.past.length === 0) return prev
+      const nextPast = hist.past.slice(0, -1)
+      const nextFuture = [
+        { elements: liveBeforeUndo, summary: targetSnapshot.summary },
+        ...hist.future,
+      ].slice(0, MAX_AGENT_HISTORY)
+      return {
+        ...prev,
+        [boardUuid]: { past: nextPast, future: nextFuture },
+      }
+    })
+    applyRestoredBoardSnapshot(boardUuid, targetSnapshot.elements)
+  }, [activeBoard.board_uuid, agentHistoryByBoard, applyRestoredBoardSnapshot, sending])
+
+  const handleRedoAgentEdit = useCallback(() => {
+    const boardUuid = activeBoard.board_uuid
+    const current = agentHistoryByBoard[boardUuid]
+    if (!current || current.future.length === 0 || !boardRef.current || sending) return
+    visualReviewSeqRef.current += 1
+    setTimedVisualStatus(null)
+    const targetSnapshot = current.future[0]
+    const liveBeforeRedo = (boardRef.current.getCurrentScene().elements || []).map((el) => ({ ...el }))
+    setAgentHistoryByBoard((prev) => {
+      const hist = prev[boardUuid]
+      if (!hist || hist.future.length === 0) return prev
+      const nextFuture = hist.future.slice(1)
+      const nextPast = [
+        ...hist.past,
+        { elements: liveBeforeRedo, summary: targetSnapshot.summary },
+      ].slice(-MAX_AGENT_HISTORY)
+      return {
+        ...prev,
+        [boardUuid]: { past: nextPast, future: nextFuture },
+      }
+    })
+    applyRestoredBoardSnapshot(boardUuid, targetSnapshot.elements)
+  }, [activeBoard.board_uuid, agentHistoryByBoard, applyRestoredBoardSnapshot, sending])
 
   if (authLoading || loadingSession) {
     return (
@@ -862,6 +1395,32 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           }
           onCreateBoard={handleCreateBoard}
           onDeleteBoard={handleDeleteBoard}
+          canUndoAgent={activeBoardHistory.past.length > 0}
+          canRedoAgent={activeBoardHistory.future.length > 0}
+          undoCount={activeBoardHistory.past.length}
+          redoCount={activeBoardHistory.future.length}
+          undoLabel={
+            activeBoardHistory.past.length > 0
+              ? activeBoardHistory.past[activeBoardHistory.past.length - 1].summary
+              : null
+          }
+          redoLabel={
+            activeBoardHistory.future.length > 0 ? activeBoardHistory.future[0].summary : null
+          }
+          agentBusy={sending}
+          visualChecking={visualReviewStatus?.state === 'checking'}
+          onUndoAgent={handleUndoAgentEdit}
+          onRedoAgent={handleRedoAgentEdit}
+          onVisualCheck={
+            projectId && activeBoard.board_uuid !== 'local-blank-board'
+              ? () =>
+                  void runVisualSelfCorrection(
+                    projectId,
+                    activeBoard.board_uuid,
+                    lastTurnPromptRef.current || sessionData?.project_name || '',
+                  )
+              : undefined
+          }
         />
       )}
       <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -876,8 +1435,25 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           theme={theme}
           agentUpdating={sending}
           savingBoard={savingBoard}
+          visualReviewStatus={visualReviewStatus}
           onSaveBoard={handleSaveBoard}
+          onQuoteElements={projectId ? handleQuoteElements : undefined}
         />
+        {isDesktop && projectId && !showBlankPrompt && chatCollapsed && (
+          <div className="pointer-events-none absolute top-3 right-3 z-20">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleExpandChat}
+              data-testid="kc-canvas-expand-chat-btn"
+              className="pointer-events-auto bg-popover/95 shadow-elevated backdrop-blur-md"
+            >
+              <PanelRightOpenIcon data-icon="inline-start" />
+              <span>{sending ? 'Agent working…' : 'Show Chat'}</span>
+            </Button>
+          </div>
+        )}
         {showBlankPrompt && (
           <BlankCanvasPrompt
             promptInput={promptInput}
@@ -887,7 +1463,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
             onRemoveAttachment={handleRemoveAttachment}
             extractingAttachment={extractingAttachment}
             submitting={bootstrapping}
-            onSubmit={() => void handleBlankPromptSubmit()}
+            webSearchEnabled={webSearchEnabled}
+            onToggleWebSearch={() => setWebSearchEnabled((v) => !v)}
+            hasSerpApiKey={hasSerpApiKey}
+            onSaveSerpApiKey={(key) => setSerpApiKey(key)}
+            onOpenKeysSettings={() => openSettingsTab('keys')}
+            onSubmit={handleBlankPromptSubmit}
             onDismissToCanvas={projectId ? () => setPromptDismissed(true) : undefined}
           />
         )}
@@ -912,14 +1493,20 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       onUploadFiles={(files) => void handleUploadFiles(files)}
       onRemoveAttachment={handleRemoveAttachment}
       extractingAttachment={extractingAttachment}
+      quotedElements={quotedElements}
+      onRemoveQuotedElement={(id) => setQuotedElements((prev) => prev.filter((q) => q.id !== id))}
+      onClearQuotedElements={() => setQuotedElements([])}
+      onCollapseChat={isDesktop ? handleCollapseChat : undefined}
       selectedModel={selectedModel}
       onSelectModel={setSelectedModel}
       selectedEffort={selectedEffort}
       onSelectEffort={setSelectedEffort}
       webSearchEnabled={webSearchEnabled}
       onToggleWebSearch={() => setWebSearchEnabled((v) => !v)}
-      onSend={() => void handleSendChat()}
-      onStop={() => abortRef.current?.abort()}
+      hasSerpApiKey={hasSerpApiKey}
+      onOpenKeysSettings={() => openSettingsTab('keys')}
+      onSend={handleSendChat}
+      onStop={handleStopTurn}
       onSubmitQuestionAnswers={(ans) => void handleSubmitQuestionAnswers(ans)}
       onSkipQuestions={() => void handleSkipQuestions()}
       onDismissQuestions={() => void handleDismissQuestions()}
@@ -969,7 +1556,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         onRenameProject={handleRenameProject}
         onOpenKnowledgeDrawer={() => setKnowledgeDrawerOpen(true)}
         onOpenVaultDialog={() => setVaultDialogOpen(true)}
-        onOpenSettings={() => setSettingsDialogOpen(true)}
+        onOpenSettings={() => openSettingsTab('general')}
       />
 
       {actionError && (
@@ -1020,15 +1607,22 @@ export function DiscoveryCanvasPage(): React.ReactElement {
               {canvasPane}
             </ResizablePanel>
             <ResizableHandle
-              withHandle
+              withHandle={!chatCollapsed}
               aria-label="Resize canvas and chat panels"
-              className="bg-transparent"
+              className={chatCollapsed ? 'w-0 overflow-hidden border-0 bg-transparent' : 'bg-transparent'}
             />
             <ResizablePanel
               id="chat"
+              panelRef={chatPanelRef}
+              collapsible
+              collapsedSize="0%"
               minSize="24%"
               maxSize="48%"
-              className="min-h-0 overflow-hidden p-3 pl-1.5"
+              onResize={(panelSize) => {
+                const collapsed = panelSize.asPercentage < 1
+                setChatCollapsed((prev) => (prev === collapsed ? prev : collapsed))
+              }}
+              className={chatCollapsed ? 'min-h-0 overflow-hidden p-0' : 'min-h-0 overflow-hidden p-3 pl-1.5'}
             >
               <div className="size-full overflow-hidden rounded-2xl border border-border/80 bg-card/95 shadow-elevated backdrop-blur-md">
                 {chatPane}
@@ -1073,6 +1667,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       <CanvasSettingsDialog
         open={settingsDialogOpen}
         onOpenChange={setSettingsDialogOpen}
+        initialTab={settingsInitialTab}
         theme={theme}
         onSetTheme={handleSetTheme}
         projectId={projectId || null}
@@ -1083,6 +1678,69 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         onRenameProject={handleRenameProject}
         onDeletedProject={() => navigate('/projects', { replace: true })}
       />
+
+      <Dialog
+        open={serpPromptOpen}
+        onOpenChange={(nextOpen) => {
+          setSerpPromptOpen(nextOpen)
+          if (!nextOpen) {
+            pendingAfterSerpRef.current = null
+          }
+        }}
+      >
+        <DialogContent
+          data-workspace-theme={theme}
+          data-testid="kc-canvas-serp-preflight-dialog"
+          className="sm:max-w-md"
+        >
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base">
+              <KeyRoundIcon className="size-4 text-primary" aria-hidden="true" />
+              <span>Set SerpApi Key for Web Research</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-relaxed">
+              Live web research is enabled so the Discovery agent can inspect real-world apps and best practices before designing. Your key is stored locally in this browser for {API_KEY_TTL_DAYS} days and never saved to our server database.
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleConfirmSerpPrompt(true)
+            }}
+            className="flex flex-col gap-3"
+          >
+            <PasswordInput
+              id="kc-preflight-serp-key"
+              value={serpPromptDraft}
+              onChange={(e) => setSerpPromptDraft(e.target.value)}
+              placeholder="Paste your SerpApi key..."
+              autoComplete="off"
+              autoFocus
+              showLabel="Show SerpApi key"
+              hideLabel="Hide SerpApi key"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => handleConfirmSerpPrompt(false)}
+                data-testid="kc-preflight-skip-web-btn"
+              >
+                Continue Without Web Search
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={!serpPromptDraft.trim()}
+                data-testid="kc-preflight-save-key-btn"
+              >
+                Save Key &amp; Continue
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

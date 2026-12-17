@@ -638,7 +638,10 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             StructuredTool.from_function(
                 coroutine=_run_web_search,
                 name="web_search",
-                description="Search the public web for external facts or documentation not covered in project files.",
+                description=(
+                    "Search the public web for external facts, reference apps, or documentation not covered in project files. "
+                    "Pass concise 3-8 word keyword search queries (never copy-paste the user's raw conversational prompt)."
+                ),
                 args_schema=_WebSearchArgs,
             )
         )

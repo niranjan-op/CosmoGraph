@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react'
 import { AuroraBackground } from '@/components/ui/aurora-background'
-import { TooltipProvider } from '@/components/ui/tooltip'
 import { Navbar } from '../components/landing/Navbar'
 import { HeroSection } from '../components/landing/HeroSection'
 import { WorkflowSection } from '../components/landing/WorkflowSection'
@@ -35,19 +34,17 @@ export function LandingPage(): React.ReactElement {
   }
 
   return (
-    <TooltipProvider delayDuration={150}>
-      <AuroraBackground themeMode={themeMode} className="landing-root">
-        <Navbar themeMode={themeMode} onToggleTheme={toggleLandingTheme} />
+    <AuroraBackground themeMode={themeMode} className="landing-root">
+      <Navbar themeMode={themeMode} onToggleTheme={toggleLandingTheme} />
 
-        <main id="main-content" tabIndex={-1} className="outline-none">
-          <HeroSection />
-          <WorkflowSection />
-          <RustinIntelligenceSection />
-          <ProductWalkthroughSection />
-          <FaqSection />
-          <FooterSection />
-        </main>
-      </AuroraBackground>
-    </TooltipProvider>
+      <main id="main-content" tabIndex={-1} className="outline-none">
+        <HeroSection />
+        <WorkflowSection />
+        <RustinIntelligenceSection />
+        <ProductWalkthroughSection />
+        <FaqSection />
+        <FooterSection />
+      </main>
+    </AuroraBackground>
   )
 }

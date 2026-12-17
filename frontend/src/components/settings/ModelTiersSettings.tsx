@@ -6,12 +6,11 @@ import { Field, FieldLabel } from '../ui/field'
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from '../ui/select'
-import { GraphLoader } from '../shared/GraphLoader'
-import { Skeleton } from '../ui/skeleton'
 import {
   fetchModelCatalogApi,
   fetchModelSetsApi,
@@ -25,6 +24,27 @@ import {
 } from '../../lib/api'
 import { MODELS } from '../../lib/modelCatalog'
 import { cn } from '../../lib/utils'
+
+const DEFAULT_NVIDIA_IDS = MODELS.filter((m) => m.family === 'nvidia').map((m) => m.id)
+const DEFAULT_LOCAL_CATALOG: ModelCatalogResponse = {
+  nvidia: {
+    light: DEFAULT_NVIDIA_IDS,
+    medium: DEFAULT_NVIDIA_IDS,
+    reasoning: DEFAULT_NVIDIA_IDS,
+  },
+  gemini: { light: [], medium: [], reasoning: [] },
+}
+const DEFAULT_LOCAL_SETS: ModelSetsResponse = {
+  nvidia: {
+    light: MODELS.find((m) => m.tier === 'light')?.id || DEFAULT_NVIDIA_IDS[0] || '',
+    medium: MODELS.find((m) => m.tier === 'medium')?.id || DEFAULT_NVIDIA_IDS[0] || '',
+    reasoning: MODELS.find((m) => m.tier === 'reasoning')?.id || DEFAULT_NVIDIA_IDS[0] || '',
+  },
+  gemini: { light: '', medium: '', reasoning: '' },
+}
+
+let cachedModelCatalog: ModelCatalogResponse | null = null
+let cachedModelSets: ModelSetsResponse | null = null
 
 const TIER_META: Array<{ key: ModelTierName; label: string; hint: string }> = [
   {
@@ -70,16 +90,17 @@ export function ModelTiersSettings({
   active,
   onModelSetsUpdated,
 }: ModelTiersSettingsProps): React.ReactElement {
-  const [loadedToken, setLoadedToken] = useState<string | null>(null)
-  const [catalog, setCatalog] = useState<ModelCatalogResponse | null>(null)
-  const [drafts, setDrafts] = useState<ModelSetsResponse | null>(null)
+  const [catalog, setCatalog] = useState<ModelCatalogResponse>(
+    () => cachedModelCatalog ?? DEFAULT_LOCAL_CATALOG,
+  )
+  const [drafts, setDrafts] = useState<ModelSetsResponse>(
+    () => cachedModelSets ?? DEFAULT_LOCAL_SETS,
+  )
   const [busySet, setBusySet] = useState<ResearchModelSet | null>(null)
   const [messages, setMessages] = useState<
     Partial<Record<ResearchModelSet, { kind: 'ok' | 'err'; text: string }>>
   >({})
   const [loadError, setLoadError] = useState<string | null>(null)
-
-  const loading = active && Boolean(idToken) && loadedToken !== idToken
 
   useEffect(() => {
     if (!active || !idToken) return
@@ -87,21 +108,19 @@ export function ModelTiersSettings({
     void Promise.all([fetchModelCatalogApi(idToken), fetchModelSetsApi(idToken)])
       .then(([cat, sets]) => {
         if (cancelled) return
+        cachedModelCatalog = cat
+        cachedModelSets = sets
         setCatalog(cat)
         setDrafts(sets)
         setLoadError(null)
-        setMessages({})
         onModelSetsUpdated?.(sets)
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !cachedModelSets) {
           setLoadError(
-            err instanceof Error ? err.message : 'Failed to load model tier settings.',
+            err instanceof Error ? err.message : 'Failed to sync saved model tier settings.',
           )
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadedToken(idToken)
       })
     return () => {
       cancelled = true
@@ -138,6 +157,7 @@ export function ModelTiersSettings({
         drafts[setName],
       )
       const nextAll: ModelSetsResponse = { ...drafts, [setName]: updated }
+      cachedModelSets = nextAll
       setDrafts(nextAll)
       onModelSetsUpdated?.(nextAll)
       setMessages((prev) => ({
@@ -164,6 +184,7 @@ export function ModelTiersSettings({
     try {
       await resetModelSetApi(idToken, setName)
       const fresh = await fetchModelSetsApi(idToken)
+      cachedModelSets = fresh
       setDrafts(fresh)
       onModelSetsUpdated?.(fresh)
       setMessages((prev) => ({
@@ -183,25 +204,7 @@ export function ModelTiersSettings({
     }
   }
 
-  if (loading) {
-    return (
-      <div className="flex flex-col gap-3 py-4">
-        <GraphLoader variant="inline" label="Loading model catalog and tier preferences…" />
-        <Skeleton className="h-20 w-full rounded-xl" />
-        <Skeleton className="h-20 w-full rounded-xl" />
-      </div>
-    )
-  }
-
-  if (loadError) {
-    return (
-      <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-        {loadError}
-      </div>
-    )
-  }
-
-  if (!catalog || !drafts) {
+  if (!idToken) {
     return (
       <p className="py-4 text-sm text-muted-foreground">
         Sign in to view and customize Deep Research model tiers.
@@ -211,6 +214,11 @@ export function ModelTiersSettings({
 
   return (
     <div data-testid="kc-model-tiers-settings" className="flex flex-col gap-5">
+      {loadError && (
+        <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+          {loadError}
+        </div>
+      )}
       <div className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/25 px-3.5 py-3 text-xs leading-relaxed text-foreground/85">
         <LayersIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
         <span>
@@ -278,11 +286,13 @@ export function ModelTiersSettings({
                         <SelectValue placeholder="Choose a model..." />
                       </SelectTrigger>
                       <SelectContent data-workspace-theme={theme}>
-                        {options.map((modelId) => (
-                          <SelectItem key={modelId} value={modelId} className="text-xs">
-                            {formatModelOptionLabel(modelId)}
-                          </SelectItem>
-                        ))}
+                        <SelectGroup>
+                          {options.map((modelId) => (
+                            <SelectItem key={modelId} value={modelId} className="text-xs">
+                              {formatModelOptionLabel(modelId)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
                       </SelectContent>
                     </Select>
                   </Field>

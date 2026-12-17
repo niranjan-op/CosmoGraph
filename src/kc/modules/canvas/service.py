@@ -18,6 +18,7 @@ from src.kc.modules.canvas.schemas import (
     DiagramKind,
     SaveBoardRequest,
 )
+from src.kc.modules.chat.turns import canvas_turn_manager
 
 _SAFE_EXCALIDRAW_APP_STATE_KEYS = frozenset(
     {
@@ -91,22 +92,11 @@ def _iso_or_none(val: Any) -> str | None:
 
 
 def derive_project_title_from_prompt(prompt: str) -> str:
-    """Create a clean short project title from the user's opening idea prompt."""
+    """Fallback initial project title before the agent names the project via `project_title`."""
     clean = " ".join(re.sub(r"[\r\n\t]+", " ", prompt).split()).strip(" .,:;!?")
     if not clean:
         return "Untitled Discovery"
-    for prefix in (
-        "i want to build ",
-        "i'd like to build ",
-        "let's build ",
-        "build ",
-        "create ",
-        "make ",
-    ):
-        if clean.lower().startswith(prefix):
-            clean = clean[len(prefix) :].strip()
-            break
-    words = clean.split()[:7]
+    words = clean.split()[:6]
     title = " ".join(words)
     if len(title) > 64:
         title = title[:61].rstrip() + "..."
@@ -142,16 +132,60 @@ def _serialize_session(
 ) -> dict[str, Any]:
     state = _parse_json_obj(row.get("state_json"), _default_session_state())
     state.setdefault("features", [])
-    state.setdefault("cards", [])
+    # Never re-surface deprecated phase_transition ("Ready for System Design") cards.
+    raw_cards_val = state.get("cards")
+    raw_cards = raw_cards_val if isinstance(raw_cards_val, list) else []
+    state["cards"] = [
+        c for c in raw_cards if not (isinstance(c, dict) and c.get("kind") == "phase_transition")
+    ]
     state.setdefault("phase_ready", False)
     state.setdefault("vault_ready", False)
+
+    project_uuid = str(row["project_uuid"])
+    active_handle = canvas_turn_manager.get_active_for_project(project_uuid)
+    active_turn_id: str | None = active_handle.turn_id if active_handle else None
+
+    # Prevent answered questions and stale open decision cards from reappearing on refresh:
+    last_msg = messages[-1] if messages else None
+    last_answered_ai = next(
+        (m for m in reversed(messages) if m.get("type") == "ai" and m.get("status") == "answered"),
+        None,
+    )
+    last_answered_ai_id = str(last_answered_ai.get("message_uuid") or "") if last_answered_ai else ""
+    turn_in_flight_or_answered = (
+        active_turn_id is not None
+        or (last_msg is not None and last_msg.get("type") == "human")
+        or (last_msg is not None and last_msg.get("status") == "streaming")
+    )
+
+    pending_qs = state.get("pending_questions")
+    if isinstance(pending_qs, list) and pending_qs:
+        pending_msg_id = state.get("pending_questions_message_uuid")
+        if turn_in_flight_or_answered or (
+            pending_msg_id and last_answered_ai_id and last_answered_ai_id != str(pending_msg_id)
+        ):
+            state["pending_questions"] = []
+    else:
+        state["pending_questions"] = []
+
+    # Auto-resolve stale open analogy/tradeoff cards once the user has replied or moved to a newer turn
+    cleaned_cards: list[Any] = []
+    for c in state["cards"]:
+        if isinstance(c, dict) and c.get("kind") in ("analogy", "tradeoff") and c.get("status", "proposed") in ("proposed", "open"):
+            c_msg_id = str(c.get("message_uuid") or "")
+            if turn_in_flight_or_answered or (c_msg_id and last_answered_ai_id and c_msg_id != last_answered_ai_id):
+                c = {**c, "status": "skipped"}
+        cleaned_cards.append(c)
+    state["cards"] = cleaned_cards
+
     return {
         "session_uuid": str(row["session_uuid"]),
-        "project_uuid": str(row["project_uuid"]),
+        "project_uuid": project_uuid,
         "project_name": project_name,
         "convo_uuid": str(row["convo_uuid"]),
         "phase": str(row["phase"]),
         "active_board_uuid": str(row["active_board_uuid"]) if row.get("active_board_uuid") else None,
+        "active_turn_id": active_turn_id,
         "state": state,
         "boards": boards,
         "messages": messages,

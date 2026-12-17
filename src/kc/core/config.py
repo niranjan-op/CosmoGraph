@@ -60,8 +60,6 @@ class Settings(DbSettings):
     cost_per_api_request_usd: float = 0.0001
     cost_per_export_usd: float = 0.002
 
-    research_max_searches_per_run: int = 8
-    research_max_steps_per_run: int = 6
     # Deep-research v2 caps (Plan 2)
     research_max_tasks: int = 8
     research_max_waves: int = 3
@@ -75,8 +73,6 @@ class Settings(DbSettings):
     research_plan_drafts_per_day: int = 3
     research_monthly_runs: int = 1
     research_checkpoint_pool_size: int = 4
-    research_heartbeat_timeout_seconds: int = 60
-    research_lease_seconds: int = 90
     # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
     # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
     llm_max_concurrency: int = 8
@@ -130,7 +126,6 @@ class Settings(DbSettings):
     # Optional directory holding DejaVuSans*.ttf + DejaVuSansMono.ttf for Unicode PDF exports.
     export_pdf_font_dir: str | None = None
     openrouter_api_key: str | None = None
-    openrouter_model: str = "nvidia/nemotron-3.5-lightning:free"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     # Neo4j AuraDB (Graph projection from Postgres source-of-truth)

@@ -1,6 +1,7 @@
 """Unit tests for the Interactive Discovery Canvas backend module, routes, and Vault export."""
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
@@ -1374,7 +1375,15 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
         async def ainvoke(self, messages):
             sys_chunks = [str(getattr(m, "content", "")) for m in messages if getattr(m, "type", "") == "system"]
             captured_system.append("\n".join(sys_chunks))
-            return AIMessage(content=json.dumps({"reply": "- Checked Cloudflare KV free tier limits.", "questions": []}))
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "- Checked Cloudflare KV free tier limits.",
+                        "project_title": "Notes App",
+                        "questions": [],
+                    }
+                )
+            )
 
     class TurnSess:
         async def execute(self, stmt, params=None):
@@ -1386,20 +1395,38 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
         async def rollback(self):
             pass
 
-    mock_search = AsyncMock(
-        return_value={
-            "curated": [],
-            "web_results": [
+    async def fake_mini_research(**kwargs):
+        on_trace = kwargs.get("on_trace")
+        if on_trace is not None:
+            await on_trace({"id": "canvas-subagent-T1", "kind": "tool", "status": "running", "title": "Researching: Storage Limits"})
+            await on_trace({"id": "canvas-subagent-T1", "kind": "tool", "status": "done", "title": "Researched: Storage Limits · 1 finding(s)"})
+        return {
+            "tasks": [
                 {
-                    "title": "Cloudflare Workers KV Pricing",
-                    "url": "https://developers.cloudflare.com/kv/platform/pricing/",
-                    "snippet": "Free tier includes 100,000 reads/day and 1,000 writes/day.",
-                    "source": "web",
+                    "specialty": "Storage Limits",
+                    "status": "complete",
+                    "findings": [
+                        {
+                            "claim": "Cloudflare Workers KV free tier provides 100,000 reads/day.",
+                            "confidence": "high",
+                            "evidence_ids": ["https://developers.cloudflare.com/kv/platform/pricing/"],
+                        }
+                    ],
                 }
             ],
-            "web_status": "ok",
+            "sources": [
+                {
+                    "id": "https://developers.cloudflare.com/kv/platform/pricing/",
+                    "type": "url",
+                    "title": "Cloudflare Workers KV Pricing",
+                    "url": "https://developers.cloudflare.com/kv/platform/pricing/",
+                    "excerpt": "Free tier includes 100,000 reads/day and 1,000 writes/day.",
+                }
+            ],
+            "llm_calls": 2,
         }
-    )
+
+    mock_mini = AsyncMock(side_effect=fake_mini_research)
     events: list[tuple[str, dict]] = []
 
     async def on_event(ev_type: str, data: dict):
@@ -1410,9 +1437,9 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
         patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
         patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
         patch("src.kc.core.models.consume_global_resource", AsyncMock()),
-        patch("src.kc.modules.canvas.agent.search_inspiration_and_examples", mock_search),
+        patch("src.kc.modules.canvas.agent.run_canvas_mini_research", mock_mini),
     ):
-        # 1. Opt-out (default): must NOT call web search
+        # 1. Opt-out: must NOT run mini-research wave
         await canvas_agent.run_canvas_turn(
             session=TurnSess(),  # type: ignore[arg-type]
             project_uuid=proj_id,
@@ -1423,29 +1450,41 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
             web_search=False,
             chat_model_override=CapturingModel(),
         )
-        assert mock_search.await_count == 0
-        assert '"live_web_results":' not in captured_system[-1]
+        assert mock_mini.await_count == 0
+        assert '"verified_findings":' not in captured_system[-1]
 
-        # 2. Opt-in: calls web search, emits trace events, and injects results into prompt context
+        # 2. Low effort: skips wave for speed even when web_search=True
+        await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Quick tweak",
+            effort="low",
+            mode="managed",
+            consume_quota=False,
+            web_search=True,
+            chat_model_override=CapturingModel(),
+        )
+        assert mock_mini.await_count == 0
+
+        # 3. Opt-in (medium effort): runs 1-wave mini-research, emits traces, injects verified_research
         await canvas_agent.run_canvas_turn(
             session=TurnSess(),  # type: ignore[arg-type]
             project_uuid=proj_id,
             user_uuid=user_id,
             query="Compare Cloudflare KV vs Supabase free tier",
+            effort="medium",
             mode="managed",
             consume_quota=False,
             web_search=True,
             on_event=on_event,
             chat_model_override=CapturingModel(),
         )
-        mock_search.assert_awaited_once()
-        assert mock_search.call_args.kwargs.get("include_web") is True
-        assert '"live_web_results":' in captured_system[-1]
+        mock_mini.assert_awaited_once()
+        assert '"verified_findings":' in captured_system[-1]
         assert "Cloudflare Workers KV Pricing" in captured_system[-1]
-        web_traces = [d for ev, d in events if ev == "trace" and d.get("id") == "canvas-web-search"]
-        assert len(web_traces) == 2
-        assert web_traces[0]["status"] == "running"
-        assert web_traces[1]["status"] == "done"
+        sub_traces = [d for ev, d in events if ev == "trace" and d.get("id") == "canvas-subagent-T1"]
+        assert [t["status"] for t in sub_traces] == ["running", "done"]
 
 
 @pytest.mark.asyncio
@@ -1630,3 +1669,592 @@ async def test_get_or_create_canvas_session_loads_existing_session_in_single_que
     assert payload["graph_node_count"] == 7
     assert len(payload["boards"]) == 1
     assert len(payload["messages"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_serialize_session_strips_phase_transition_cards_and_stale_questions():
+    from src.kc.modules.canvas.service import _serialize_session
+
+    base_row = {
+        "session_uuid": "sess-1",
+        "project_uuid": "proj-1",
+        "convo_uuid": "convo-1",
+        "phase": "inception",
+        "active_board_uuid": "board-1",
+        "state_json": {
+            "cards": [
+                {"id": "pt-1", "kind": "phase_transition", "title": "Ready for System Design"},
+                {"id": "info-1", "kind": "analogy_cards", "title": "Examples"},
+            ],
+            "pending_questions": [
+                {"id": "q1", "prompt": "Old question?", "options": [{"id": "a", "label": "A"}]}
+            ],
+            "pending_questions_message_uuid": "ai-1",
+        },
+        "created_at": "2026-12-17T13:00:00Z",
+        "updated_at": "2026-12-17T13:00:00Z",
+    }
+
+    # Case 1: Latest message is a human reply answering q1 -> pending_questions MUST be cleared
+    res_after_answer = _serialize_session(
+        base_row,
+        boards=[],
+        messages=[
+            {"message_uuid": "ai-1", "type": "ai", "status": "answered", "content": "Pick one"},
+            {"message_uuid": "h-2", "type": "human", "status": "answered", "content": "- **Old question?** -> A"},
+        ],
+        graph_node_count=0,
+        project_name="Finance App",
+    )
+    assert [c["kind"] for c in res_after_answer["state"]["cards"]] == ["analogy_cards"]
+    assert res_after_answer["state"]["pending_questions"] == []
+
+    # Case 2: Latest message is matching ai-1 -> pending_questions remains visible
+    res_still_pending = _serialize_session(
+        base_row,
+        boards=[],
+        messages=[
+            {"message_uuid": "ai-1", "type": "ai", "status": "answered", "content": "Pick one"},
+        ],
+        graph_node_count=0,
+        project_name="Finance App",
+    )
+    assert len(res_still_pending["state"]["pending_questions"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_engine_strips_mermaid_blocks_and_includes_quoted_elements():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import run_single_pass_discovery_llm
+
+    captured_system: list[str] = []
+
+    class MermaidLeakingModel:
+        async def ainvoke(self, messages):
+            captured_system.append("\n".join(str(getattr(m, "content", "")) for m in messages if getattr(m, "type", "") == "system"))
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "Updated the login flow.\n```mermaid\nflowchart LR\nA[Login] --> B[Dashboard]\n```\nReady for your review.",
+                        "readiness_nudge": "propose_system_design",
+                    }
+                )
+            )
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+    with patch("src.kc.core.models.consume_global_resource", AsyncMock()):
+        out, _, _, _ = await run_single_pass_discovery_llm(
+            session=DummySess(),  # type: ignore[arg-type]
+            chat_model=MermaidLeakingModel(),
+            phase="inception",
+            project_name="Budget App",
+            boards=[],
+            active_board=None,
+            dossier=AgileDiscoveryDossier(original_user_prompt="Budget app"),
+            digest=None,
+            recent_messages=[],
+            user_content="Update this node",
+            clean_query="Update this node",
+            effort="medium",
+            quoted_elements=[{"id": "n-auth", "kind": "node", "label": "Auth Service", "frame": "Backend"}],
+        )
+
+    assert "```mermaid" not in out.reply
+    assert "Auth Service" in captured_system[0]
+    assert '"quoted_elements":' in captured_system[0]
+
+
+@pytest.mark.asyncio
+async def test_canvas_mini_research_runs_parallel_wave_with_real_subagent():
+    from src.kc.modules.canvas.mini_research import run_canvas_mini_research
+
+    traces: list[dict[str, Any]] = []
+
+    async def on_trace(step: dict[str, Any]):
+        traces.append(step)
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult(rows=[])
+
+    class PlannerLLM:
+        def __init__(self, should_research: bool):
+            self._should_research = should_research
+
+        async def ainvoke(self, messages):
+            if not self._should_research:
+                return AIMessage(content=json.dumps({"should_research": False, "tasks": []}))
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "should_research": True,
+                        "tasks": [
+                            {
+                                "specialty": "Reference Apps & UX",
+                                "objective": "Compare Obsidian, Notion, and Bear note capture and organization patterns",
+                                "acceptance_criteria": ["Cite concrete UX patterns with URLs"],
+                            },
+                            {
+                                "specialty": "Local-First Sync",
+                                "objective": "Compare IndexedDB and CRDT sync approaches for web note apps",
+                                "acceptance_criteria": ["Identify sync trade-offs with URLs"],
+                            },
+                        ],
+                    }
+                )
+            )
+
+    class ScriptedSubagentModel:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        async def ainvoke(self, messages):
+            self._step += 1
+            if self._step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "web_search",
+                            "args": {"query": "Obsidian Notion Bear notes UX patterns"},
+                            "id": "ws_1",
+                        }
+                    ],
+                )
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "submit_findings",
+                        "args": {
+                            "task_id": "T1",
+                            "status": "complete",
+                            "findings": [
+                                {
+                                    "claim": "Obsidian emphasizes local Markdown files and fast command-palette capture.",
+                                    "requirement": "R1",
+                                    "evidence": [
+                                        {
+                                            "id": "https://example.com/notes-ux",
+                                            "quote": "Obsidian stores local Markdown files with instant command-palette capture.",
+                                        }
+                                    ],
+                                    "confidence": "high",
+                                }
+                            ],
+                            "criteria": [{"criterion": "Cite concrete UX patterns with URLs", "met": True, "note": "ok"}],
+                        },
+                        "id": "sub_1",
+                    }
+                ],
+            )
+
+    fake_search = AsyncMock(
+        return_value={
+            "results": [
+                {
+                    "title": "Notes App UX Comparison",
+                    "url": "https://example.com/notes-ux",
+                    "snippet": "Obsidian stores local Markdown files with instant command-palette capture.",
+                }
+            ],
+            "status": "ok",
+            "source": "tavily",
+        }
+    )
+
+    with (
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+        patch("src.kc.modules.chat.tools.route_and_execute_web_search", fake_search),
+    ):
+        # 1. Planner skips wave on simple diagram edits
+        skipped = await run_canvas_mini_research(
+            session=DummySess(),  # type: ignore[arg-type]
+            user_uuid="u1",
+            project_uuid="p1",
+            convo_uuid="c1",
+            project_name="Notes App",
+            phase="inception",
+            query="Rename Login node to Sign In",
+            effort="medium",
+            planner_model=PlannerLLM(should_research=False),
+            subagent_model_factory=lambda _step: ScriptedSubagentModel(),  # type: ignore[arg-type,return-value]
+            on_trace=on_trace,
+        )
+        assert skipped["tasks"] == []
+        assert fake_search.await_count == 0
+
+        # 2. Planner dispatches 1 parallel wave of 2 real Deep Research sub-agents on high effort
+        brief = await run_canvas_mini_research(
+            session=DummySess(),  # type: ignore[arg-type]
+            user_uuid="u1",
+            project_uuid="p1",
+            convo_uuid="c1",
+            project_name="Untitled Discovery",
+            phase="inception",
+            query="I want to create a notes app",
+            effort="high",
+            planner_model=PlannerLLM(should_research=True),
+            subagent_model_factory=lambda _step: ScriptedSubagentModel(),  # type: ignore[arg-type,return-value]
+            on_trace=on_trace,
+        )
+
+    assert len(brief["tasks"]) == 2
+    assert fake_search.await_count == 2
+    assert any(s["url"] == "https://example.com/notes-ux" for s in brief["sources"])
+    assert any("Researching: Reference Apps & UX" in str(t.get("title", "")) for t in traces)
+    assert any("Researched: Reference Apps & UX" in str(t.get("title", "")) for t in traces)
+
+
+@pytest.mark.asyncio
+async def test_load_project_doc_scope_uses_valid_schema_and_rolls_back_on_error():
+    from src.kc.modules.canvas.mini_research import _load_project_doc_scope
+
+    seen_sql: list[str] = []
+    rolled_back = False
+
+    class OkSess:
+        async def execute(self, stmt, params=None):
+            seen_sql.append(str(stmt))
+            return _FakeResult(rows=[{"doc_uuid": "d1", "filename": "spec.pdf", "mime_type": "application/pdf"}])
+
+    scope, meta = await _load_project_doc_scope(OkSess(), "p1")  # type: ignore[arg-type]
+    assert scope == ["d1"]
+    assert meta["d1"]["mime_type"] == "application/pdf"
+    assert "doc_type" not in seen_sql[0]
+    assert "status = 'ready'" in seen_sql[0]
+    assert "deleted_at IS NULL" in seen_sql[0]
+
+    class FailingSess:
+        async def execute(self, stmt, params=None):
+            raise RuntimeError("simulated sql failure")
+
+        async def rollback(self):
+            nonlocal rolled_back
+            rolled_back = True
+
+    scope2, meta2 = await _load_project_doc_scope(FailingSess(), "p1")  # type: ignore[arg-type]
+    assert scope2 == []
+    assert meta2 == {}
+    assert rolled_back is True
+
+
+@pytest.mark.asyncio
+async def test_turn_engine_recovers_from_length_finish_reason_error_and_truncated_json():
+    from types import SimpleNamespace
+
+    import openai
+
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import (
+        extract_json_object,
+        run_single_pass_discovery_llm,
+    )
+
+    truncated = (
+        '{"reply": "Sketched the notes workflow.", "project_title": "Notes App", '
+        '"questions": [{"id": "q1", "prompt": "Which format?", "options": [{"id": "md", "label": "Markdown", "description": "Clean text", "recommended": true}]}], '
+        '"graph_updates": {"nodes": [{"name": "Notes App", "type": "Mod'
+    )
+    recovered = extract_json_object(truncated)
+    assert recovered["reply"] == "Sketched the notes workflow."
+    assert recovered["project_title"] == "Notes App"
+    assert len(recovered["questions"]) == 1
+
+    class TruncatingStreamModel:
+        async def astream(self, messages):
+            yield AIMessage(content=truncated[:80])
+            yield AIMessage(content=truncated[80:])
+            fake_completion = SimpleNamespace(
+                usage=SimpleNamespace(prompt_tokens=6948, completion_tokens=8192),
+                choices=[SimpleNamespace(message=SimpleNamespace(content=truncated))],
+            )
+            raise openai.LengthFinishReasonError(completion=fake_completion)  # type: ignore[arg-type]
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+    streamed_chunks: list[str] = []
+
+    async def on_delta(d: str):
+        streamed_chunks.append(d)
+
+    with patch("src.kc.modules.canvas.turn_engine.consume_global_resource", AsyncMock()):
+        out, in_tok, out_tok, streamed = await run_single_pass_discovery_llm(
+            session=DummySess(),  # type: ignore[arg-type]
+            chat_model=TruncatingStreamModel(),
+            phase="inception",
+            project_name="Untitled Discovery",
+            boards=[],
+            active_board=None,
+            dossier=AgileDiscoveryDossier(original_user_prompt="Notes app"),
+            digest=None,
+            recent_messages=[],
+            user_content="Build a notes app",
+            clean_query="Build a notes app",
+            effort="medium",
+            on_reply_delta=on_delta,
+        )
+
+    assert out.reply == "Sketched the notes workflow."
+    assert out.project_title == "Notes App"
+    assert len(out.questions) == 1
+    assert in_tok == 6948
+    assert out_tok == 8192
+    assert streamed is True
+    assert "".join(streamed_chunks) == "Sketched the notes workflow."
+
+
+@pytest.mark.asyncio
+async def test_stale_analogy_cards_auto_resolve_and_answered_questions_never_repeat():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.service import _serialize_session
+    from src.kc.modules.canvas.turn_engine import run_single_pass_discovery_llm
+
+    # 1. Stale open analogy card is marked skipped once user sends a follow-up message
+    row = {
+        "session_uuid": "s1",
+        "project_uuid": "p1",
+        "convo_uuid": "c1",
+        "phase": "inception",
+        "active_board_uuid": "b1",
+        "state_json": {
+            "cards": [
+                {"card_id": "a1", "kind": "analogy", "title": "Pick a product model", "status": "proposed", "message_uuid": "ai-1"},
+                {"card_id": "a2", "kind": "analogy", "title": "Adopted choice", "status": "adopted", "message_uuid": "ai-1"},
+            ],
+            "pending_questions": [],
+        },
+        "created_at": "2026-12-17T13:00:00Z",
+        "updated_at": "2026-12-17T13:00:00Z",
+    }
+    serialized = _serialize_session(
+        row,
+        boards=[],
+        messages=[
+            {"message_uuid": "ai-1", "type": "ai", "status": "answered", "content": "Pick one"},
+            {"message_uuid": "h-2", "type": "human", "status": "answered", "content": "- **Which model?** → Simple capture"},
+        ],
+        graph_node_count=0,
+        project_name="Secure Notes App",
+    )
+    cards_by_id = {c["card_id"]: c for c in serialized["state"]["cards"]}
+    assert cards_by_id["a1"]["status"] == "skipped"
+    assert cards_by_id["a2"]["status"] == "adopted"
+
+    # 2. Repeat-question filter drops a question the user already answered
+    class RepeatingModel:
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "Updated flow.",
+                        "questions": [
+                            {
+                                "id": "q_old",
+                                "prompt": "Which note formats should ship in v1?",
+                                "options": [{"id": "md", "label": "Markdown", "description": "Clean", "recommended": True}],
+                            },
+                            {
+                                "id": "q_new",
+                                "prompt": "How should recovery work?",
+                                "options": [{"id": "code", "label": "24-word recovery code", "description": "Standard", "recommended": True}],
+                            },
+                        ],
+                    }
+                )
+            )
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+    with patch("src.kc.core.models.consume_global_resource", AsyncMock()):
+        out, _, _, _ = await run_single_pass_discovery_llm(
+            session=DummySess(),  # type: ignore[arg-type]
+            chat_model=RepeatingModel(),
+            phase="inception",
+            project_name="Secure Notes App",
+            boards=[],
+            active_board=None,
+            dossier=AgileDiscoveryDossier(original_user_prompt="Secure notes app"),
+            digest=None,
+            recent_messages=[],
+            user_content="- **Which note formats should ship in v1?** → Markdown",
+            clean_query="- **Which note formats should ship in v1?** → Markdown",
+            effort="medium",
+        )
+
+    assert [q.prompt for q in out.questions] == ["How should recovery work?"]
+
+
+@pytest.mark.asyncio
+async def test_visual_review_inspects_png_and_repairs_hallucinated_nodes():
+    from src.kc.modules.canvas.visual_review import review_and_repair_canvas_board
+
+    fake_session = {
+        "session_uuid": "sess-1",
+        "project_uuid": "proj-1",
+        "project_name": "Secure Notes App",
+        "convo_uuid": "convo-1",
+        "phase": "inception",
+        "active_board_uuid": "board-1",
+        "state": {"dossier": {"original_user_prompt": "Build a secure notes app"}},
+        "boards": [
+            {
+                "board_uuid": "board-1",
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "revision": 3,
+                "semantic_index_json": {
+                    "direction": "LR",
+                    "frames": [{"id": "f_1", "label": "1. Capture"}],
+                    "nodes": [
+                        {"id": "user", "label": "User", "kind": "actor", "group_id": "f_1"},
+                        {"id": "write_note", "label": "Write Note", "kind": "process", "group_id": "f_1"},
+                        {"id": "redis_cluster", "label": "Redis Cluster", "kind": "store", "group_id": "f_1"},
+                    ],
+                    "edges": [{"id": "e1", "source": "user", "target": "write_note", "label": "creates"}],
+                },
+            }
+        ],
+    }
+
+    captured_image_urls: list[str] = []
+    updates_executed: list[str] = []
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            updates_executed.append(str(stmt))
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+    class RepairCriticModel:
+        async def ainvoke(self, messages):
+            human_content = messages[1].content
+            for part in human_content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    captured_image_urls.append(part["image_url"]["url"])
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "status": "repair",
+                        "issues": ["Removed premature Redis Cluster node from Inception user journey"],
+                        "repair_diagram": {
+                            "action": "patch_active",
+                            "direction": "LR",
+                            "frames": [{"id": "f_1", "label": "1. Capture"}],
+                            "nodes": [
+                                {"id": "user", "label": "User", "kind": "actor", "group_id": "f_1"},
+                                {"id": "write_note", "label": "Write Note", "kind": "process", "group_id": "f_1"},
+                            ],
+                            "edges": [{"id": "e1", "source": "user", "target": "write_note", "label": "creates"}],
+                            "remove_ids": ["redis_cluster"],
+                            "summary": "Removed hallucinated Redis Cluster from Inception journey",
+                        },
+                    }
+                )
+            )
+
+    class PassCriticModel:
+        async def ainvoke(self, messages):
+            return AIMessage(content=json.dumps({"status": "pass", "issues": [], "repair_diagram": None}))
+
+    fake_png = "data:image/png;base64," + ("A" * 64)
+    with (
+        patch("src.kc.modules.canvas.visual_review.get_or_create_canvas_session", AsyncMock(return_value=fake_session)),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+    ):
+        # 1. Pass case: does not write to DB
+        res_pass = await review_and_repair_canvas_board(
+            session=DummySess(),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            board_uuid="board-1",
+            user_uuid="u1",
+            snapshot_data_url=fake_png,
+            last_user_prompt="Build a secure notes app",
+            chat_model_override=PassCriticModel(),
+        )
+        assert res_pass["status"] == "pass"
+        assert res_pass["patch"] is None
+        assert len(updates_executed) == 0
+
+        # 2. Repair case: receives PNG, removes hallucinated node, commits updated semantic index
+        res_repair = await review_and_repair_canvas_board(
+            session=DummySess(),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            board_uuid="board-1",
+            user_uuid="u1",
+            snapshot_data_url=fake_png,
+            last_user_prompt="Build a secure notes app",
+            chat_model_override=RepairCriticModel(),
+        )
+        assert captured_image_urls == [fake_png]
+        assert res_repair["status"] == "repaired"
+        assert res_repair["patch"] is not None
+        assert res_repair["patch"]["revision"] == 4
+        remaining_ids = [n["id"] for n in res_repair["patch"]["semantic_index"]["nodes"]]
+        assert "redis_cluster" not in remaining_ids
+        assert "write_note" in remaining_ids
+        assert len(updates_executed) == 1
+
+
+@pytest.mark.asyncio
+async def test_canvas_turn_manager_buffers_replays_and_cancels():
+    from src.kc.modules.chat.turns import CanvasTurnManager
+
+    mgr = CanvasTurnManager()
+    turn_id = "turn-test-1"
+    handle = mgr.register(turn_id=turn_id, project_uuid="proj-1", user_uuid="user-1")
+
+    assert mgr.get_active_for_project("proj-1") is not None
+
+    async def producer():
+        mgr.publish_event(turn_id, "trace", {"id": "t1", "title": "Thinking", "status": "running"})
+        mgr.publish_event(turn_id, "token", {"delta": "Hello "})
+        mgr.publish_event(turn_id, "token", {"delta": "world"})
+        mgr.publish_event(turn_id, "done", {"reply": "Hello world"})
+
+    task = asyncio.create_task(producer())
+    handle.task = task
+    await task
+
+    # Reconnect after completion replays buffered events cleanly
+    replayed: list[tuple[str, dict]] = []
+    async for ev_type, payload in mgr.stream_events(handle):
+        replayed.append((ev_type, payload))
+
+    assert [e for e, _ in replayed] == ["init", "trace", "token", "done"]
+    assert handle.streaming_text == "Hello world"
+
+    # Cancellation test
+    turn_2 = "turn-test-2"
+    handle_2 = mgr.register(turn_id=turn_2, project_uuid="proj-2", user_uuid="user-1")
+    started = asyncio.Event()
+
+    async def slow_producer():
+        started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            mgr.finish_cancelled(turn_2)
+            raise
+
+    t2 = asyncio.create_task(slow_producer())
+    handle_2.task = t2
+    await started.wait()
+
+    cancelled = mgr.cancel(turn_2, project_uuid="proj-2")
+    assert cancelled is not None
+    assert handle_2.status == "cancelled"
+    await mgr.shutdown()

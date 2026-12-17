@@ -4,7 +4,11 @@ import { describe, it } from 'node:test'
 import {
   applySemanticPatchToElements,
   buildCanvasDigest,
+  CANONICAL_KIND_STYLES,
+  CANVAS_TEXT_COLOR,
+  getDefaultCanvasBackground,
   markUserMovedElements,
+  normalizeAgentElementStyles,
 } from './semanticPatcher.ts'
 import type { ExcalidrawLikeElement, SemanticBoardPatch } from './types.ts'
 
@@ -161,5 +165,76 @@ describe('semanticPatcher (ELK compound orthogonal renderer)', () => {
     assert.deepEqual(digest2.user_delta.added, ['Checkout Modal', 'Redis Cache'])
     // Ensure unbound text inside user shape was absorbed rather than producing "Sketch (rectangle)"
     assert.equal(digest2.nodes.some((n) => n.label.startsWith('Sketch')), false)
+  })
+
+  it('uses a single canonical palette across light/dark modes, maps dark canvas bg to #ffffff, and normalizes legacy dark agent styles', async () => {
+    assert.equal(getDefaultCanvasBackground('light'), '#fafafa')
+    assert.equal(getDefaultCanvasBackground('dark'), '#ffffff')
+
+    const patch: SemanticBoardPatch = {
+      board_uuid: 'b-theme',
+      direction: 'LR',
+      upsert_frames: [{ id: 'f1', label: 'Stage 1' }],
+      upsert_nodes: [{ id: 'n1', label: 'Encrypt Vault', kind: 'process', group_id: 'f1' }],
+      upsert_edges: [],
+      remove_ids: [],
+    }
+    const lightEls = await applySemanticPatchToElements([], patch, 'light')
+    const darkEls = await applySemanticPatchToElements([], patch, 'dark')
+
+    const lightBox = lightEls.find((e) => e.id === 'kc-node-n1')
+    const darkBox = darkEls.find((e) => e.id === 'kc-node-n1')
+    const lightTxt = lightEls.find((e) => e.id === 'kc-txt-n1')
+    const darkTxt = darkEls.find((e) => e.id === 'kc-txt-n1')
+
+    assert.equal(lightBox?.backgroundColor, CANONICAL_KIND_STYLES.process.background)
+    assert.equal(darkBox?.backgroundColor, CANONICAL_KIND_STYLES.process.background)
+    assert.equal(lightBox?.strokeColor, CANONICAL_KIND_STYLES.process.stroke)
+    assert.equal(darkBox?.strokeColor, CANONICAL_KIND_STYLES.process.stroke)
+    assert.equal(lightTxt?.strokeColor, CANVAS_TEXT_COLOR)
+    assert.equal(darkTxt?.strokeColor, CANVAS_TEXT_COLOR)
+
+    // Legacy double-inverted dark-mode agent elements self-heal; user elements stay untouched
+    const legacyScene: ExcalidrawLikeElement[] = [
+      {
+        id: 'kc-node-n1',
+        type: 'rectangle',
+        x: 0,
+        y: 0,
+        width: 160,
+        height: 60,
+        strokeColor: '#38bdf8',
+        backgroundColor: '#0c1f2e',
+        customData: { semanticId: 'n1', kind: 'process', source: 'agent' },
+      },
+      {
+        id: 'kc-txt-n1',
+        type: 'text',
+        x: 10,
+        y: 20,
+        width: 140,
+        height: 20,
+        strokeColor: '#f1f5f9',
+        containerId: 'kc-node-n1',
+        customData: { semanticId: 'n1', kind: 'label', source: 'agent' },
+      },
+      {
+        id: 'user-box',
+        type: 'rectangle',
+        x: 300,
+        y: 0,
+        width: 100,
+        height: 50,
+        strokeColor: '#ff00aa',
+        backgroundColor: '#112233',
+        customData: null,
+      },
+    ]
+    const normalized = normalizeAgentElementStyles(legacyScene)
+    assert.equal(normalized[0]?.backgroundColor, CANONICAL_KIND_STYLES.process.background)
+    assert.equal(normalized[0]?.strokeColor, CANONICAL_KIND_STYLES.process.stroke)
+    assert.equal(normalized[1]?.strokeColor, CANVAS_TEXT_COLOR)
+    assert.equal(normalized[2]?.strokeColor, '#ff00aa')
+    assert.equal(normalized[2]?.backgroundColor, '#112233')
   })
 })

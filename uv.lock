@@ -452,7 +452,6 @@ dependencies = [
     { name = "neo4j" },
     { name = "psycopg", extra = ["binary"] },
     { name = "python-docx" },
-    { name = "requests" },
     { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 
@@ -492,7 +491,6 @@ requires-dist = [
     { name = "neo4j", specifier = ">=5.28" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3" },
     { name = "python-docx", specifier = ">=1.1" },
-    { name = "requests", specifier = ">=2.34" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1" },
 ]
 

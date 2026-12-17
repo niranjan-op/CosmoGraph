@@ -471,11 +471,23 @@ class CanvasActionRequest(BaseModel):
     feature_status: FeatureStatus | None = None
 
 
+class QuotedCanvasElement(BaseModel):
+    """A specific node, frame, or edge selected on the Excalidraw canvas and quoted to the agent."""
+
+    id: str = Field(..., min_length=1, max_length=120)
+    label: str = Field(..., min_length=1, max_length=200)
+    kind: str = Field(default="node", max_length=40)
+    description: str = Field(default="", max_length=320)
+    group_label: str = Field(default="", max_length=120)
+    neighbors: list[str] = Field(default_factory=list)
+
+
 class CanvasTurnRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=12_000)
     board_uuid: str | None = None
     phase: CanvasPhase | None = None
     digest: CanvasDigest | None = None
+    quoted_elements: list[QuotedCanvasElement] = Field(default_factory=list)
     freehand_snapshot_data_url: str | None = None
     ephemeral_attachments: list[CanvasEphemeralAttachment] = Field(default_factory=list)
     mode: Literal["managed", "byok"] = "managed"
@@ -490,3 +502,11 @@ class UpdateGraphNodeRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     summary: str | None = Field(default=None, max_length=2000)
     status: Literal["open", "agreed", "deferred", "rejected", "superseded", "resolved"] | None = None
+
+
+class CanvasVisualReviewRequest(BaseModel):
+    snapshot_data_url: str = Field(..., min_length=32, max_length=4_500_000)
+    last_user_prompt: str = Field(default="", max_length=2000)
+    mode: Literal["managed", "byok"] = "managed"
+    model: str | None = Field(default=None, max_length=200)
+    base_url: str | None = Field(default=None, max_length=500)

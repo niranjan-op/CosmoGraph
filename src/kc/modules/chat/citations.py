@@ -18,15 +18,24 @@ logger = logging.getLogger(__name__)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
+_LENIENT_JSON_DECODER = json.JSONDecoder(strict=False)
+
+
 def extract_json_object(text: str) -> str:
-    """Return the JSON object embedded in a model reply (fenced or bare), else the stripped text."""
+    """Return the first JSON object embedded in a model reply (fenced or bare), else the stripped text."""
     candidate = text.strip()
     fence = _FENCE_RE.search(candidate)
     if fence:
         candidate = fence.group(1).strip()
-    start, end = candidate.find("{"), candidate.rfind("}")
-    if start != -1 and end > start:
-        return candidate[start : end + 1]
+    start = candidate.find("{")
+    if start != -1:
+        try:
+            _, end_idx = _LENIENT_JSON_DECODER.raw_decode(candidate, start)
+            return candidate[start:end_idx]
+        except ValueError:
+            end = candidate.rfind("}")
+            if end > start:
+                return candidate[start : end + 1]
     return candidate
 
 _UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"

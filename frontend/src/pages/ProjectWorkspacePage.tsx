@@ -12,6 +12,8 @@ import {
   GlobeIcon,
   LayersIcon,
   LockIcon,
+  MessageSquareIcon,
+  Minimize2Icon,
   MoonIcon,
   MoreHorizontalIcon,
   MoreVerticalIcon,
@@ -502,8 +504,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
   // Sidebar visibility states (resizable panes on >= 1280px, slide-over Sheets below 1280px)
   const isDesktopLayout = useMediaQuery('(min-width: 1280px)')
   const leftPanelRef = usePanelRef()
+  const centerPanelRef = usePanelRef()
   const rightPanelRef = usePanelRef()
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true)
+  const [centerChatOpen, setCenterChatOpen] = useState(true)
   const [rightSidebarOpen, setRightSidebarOpen] = useState(true)
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false)
   const [mobileRightOpen, setMobileRightOpen] = useState(false)
@@ -4916,7 +4920,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             {serpKeyDraft.trim() !== (getSerpApiKey() || '')
                               ? 'Unsaved — Click Save'
                               : savedSerpKeyPresent
-                                ? 'In Memory (Session)'
+                                ? 'Saved (30d Local)'
                                 : 'Not Set'}
                           </Badge>
                         </div>
@@ -4933,7 +4937,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                           }}
                         />
                         <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Held in memory only for this tab session — never saved to localStorage, sessionStorage, or the database.
+                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Saved locally in this browser for 30 days — never stored in our server database.
                         </FieldDescription>
                       </Field>
 
@@ -5473,6 +5477,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>
+                        {isDesktopLayout && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            className="text-foreground/75 hover:text-foreground"
+                            aria-label="Collapse chat window"
+                            title="Collapse chat window"
+                            data-testid="kc-workspace-collapse-chat-btn"
+                            onClick={() => {
+                              centerPanelRef.current?.collapse()
+                              setCenterChatOpen(false)
+                            }}
+                          >
+                            <Minimize2Icon className="size-3.5" />
+                          </Button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -5853,6 +5874,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                           <AgentMarkdown
                                             content={msg.content}
                                             animateTokens={isTokenStreaming}
+                                            allowMermaid={false}
                                             onStreamComplete={() =>
                                               setStreamingMessageUuid((curr) =>
                                                 curr === msg.message_uuid ? null : curr,
@@ -6155,11 +6177,41 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
                 <ResizablePanel
                   id="center"
+                  panelRef={centerPanelRef}
+                  collapsible
+                  collapsedSize="0%"
                   minSize="32%"
+                  onResize={(panelSize) => {
+                    const open = panelSize.asPercentage > 0.5
+                    setCenterChatOpen((prev) => (prev === open ? prev : open))
+                  }}
                   className="flex min-h-0 min-w-0 flex-col overflow-hidden"
                 >
                   {centerMainContent}
                 </ResizablePanel>
+
+                {!centerChatOpen && (
+                  <div className="flex shrink-0 flex-col items-center justify-center border-x border-border/60 bg-card/60 px-1.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        centerPanelRef.current?.expand()
+                        setCenterChatOpen(true)
+                      }}
+                      data-testid="kc-workspace-expand-chat-btn"
+                      aria-label="Show chat window"
+                      title="Show chat window"
+                      className="flex h-auto flex-col gap-1.5 px-1.5 py-3 text-muted-foreground hover:text-foreground"
+                    >
+                      <MessageSquareIcon className="size-4" />
+                      <span className="text-[11px] font-medium [writing-mode:vertical-rl]">
+                        Chat
+                      </span>
+                    </Button>
+                  </div>
+                )}
 
                 <ResizableHandle
                   withHandle={rightSidebarOpen}

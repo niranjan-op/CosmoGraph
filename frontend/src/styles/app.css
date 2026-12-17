@@ -832,7 +832,6 @@
   [data-slot='sheet-overlay'],
   .aurora-field,
   .pattern-svg,
-  .section-conduit,
   canvas {
     display: none !important;
   }

@@ -10,7 +10,9 @@ import {
   GlobeIcon,
   HelpCircleIcon,
   ListChecksIcon,
+  PanelRightCloseIcon,
   PaperclipIcon,
+  QuoteIcon,
   SlidersHorizontalIcon,
   SquareIcon,
   WrenchIcon,
@@ -71,10 +73,15 @@ import {
 } from '../ui/select'
 import { Spinner } from '../ui/spinner'
 import { Trace, TraceIcon, TraceLine, TraceTitle } from '../ui/trace'
+import { extractClipboardFiles } from '@/lib/clipboard'
 import { EFFORTS, MODELS } from '@/lib/modelCatalog'
 import type { EffortLevel } from '@/lib/workspaceStore'
 import { CanvasCardView } from './CanvasCards'
-import { QuestionDeckCard } from './QuestionDeckCard'
+import {
+  AnsweredQuestionsCard,
+  parseAnsweredQuestionsMessage,
+  QuestionDeckCard,
+} from './QuestionDeckCard'
 import type {
   CanvasCard,
   CanvasMessageRecord,
@@ -83,6 +90,7 @@ import type {
   DiscoveryQuestion,
   FeatureItem,
   FeatureStatus,
+  QuotedCanvasElement,
 } from './types'
 
 export interface CanvasDiscoveryChatProps {
@@ -98,15 +106,21 @@ export interface CanvasDiscoveryChatProps {
   promptInput: string
   onPromptInputChange: (val: string) => void
   stagedAttachments: StagedAttachment[]
-  onUploadFiles: (files: FileList | null) => void
+  onUploadFiles: (files: FileList | File[] | null) => void
   onRemoveAttachment: (id: string) => void
   extractingAttachment: boolean
+  quotedElements: QuotedCanvasElement[]
+  onRemoveQuotedElement: (id: string) => void
+  onClearQuotedElements: () => void
+  onCollapseChat?: () => void
   selectedModel: string
   onSelectModel: (modelId: string) => void
   selectedEffort: EffortLevel
   onSelectEffort: (effort: EffortLevel) => void
   webSearchEnabled: boolean
   onToggleWebSearch: () => void
+  hasSerpApiKey?: boolean
+  onOpenKeysSettings?: () => void
   onSend: () => void
   onStop: () => void
   onSubmitQuestionAnswers: (formattedAnswer: string) => void
@@ -136,12 +150,18 @@ export function CanvasDiscoveryChat({
   onUploadFiles,
   onRemoveAttachment,
   extractingAttachment,
+  quotedElements,
+  onRemoveQuotedElement,
+  onClearQuotedElements,
+  onCollapseChat,
   selectedModel,
   onSelectModel,
   selectedEffort,
   onSelectEffort,
   webSearchEnabled,
   onToggleWebSearch,
+  hasSerpApiKey = true,
+  onOpenKeysSettings,
   onSend,
   onStop,
   onSubmitQuestionAnswers,
@@ -160,9 +180,28 @@ export function CanvasDiscoveryChat({
   const agreedCount = features.filter((f) => f.status === 'agreed').length
   const openCount = features.filter((f) => f.status === 'open').length
 
+  const latestAnsweredAiId = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]
+      if (m.type === 'ai' && m.status === 'answered') return m.message_uuid
+    }
+    return null
+  })()
+  const lastMessageIsHuman = messages.length > 0 && messages[messages.length - 1].type === 'human'
+
   const cardsByMessage = new Map<string, CanvasCard[]>()
   const unattachedCards: CanvasCard[] = []
   for (const c of cards) {
+    if (c.kind === 'phase_transition' || c.status === 'skipped') continue
+    if (
+      (c.kind === 'analogy' || c.kind === 'tradeoff') &&
+      c.status === 'proposed' &&
+      (sending ||
+        lastMessageIsHuman ||
+        (c.message_uuid && latestAnsweredAiId && c.message_uuid !== latestAnsweredAiId))
+    ) {
+      continue
+    }
     if (c.message_uuid) {
       const list = cardsByMessage.get(c.message_uuid) || []
       list.push(c)
@@ -206,22 +245,37 @@ export function CanvasDiscoveryChat({
             </span>
           </div>
 
-          {features.length > 0 && (
-            <CollapsibleTrigger asChild>
-              <Button type="button" variant="ghost" size="xs">
-                <ListChecksIcon data-icon="inline-start" />
-                <span>
-                  {agreedCount}/{features.length} agreed
-                  {openCount > 0 ? ` · ${openCount} open` : ''}
-                </span>
-                {checklistOpen ? (
-                  <ChevronDownIcon data-icon="inline-end" />
-                ) : (
-                  <ChevronRightIcon data-icon="inline-end" />
-                )}
+          <div className="flex shrink-0 items-center gap-1">
+            {features.length > 0 && (
+              <CollapsibleTrigger asChild>
+                <Button type="button" variant="ghost" size="xs">
+                  <ListChecksIcon data-icon="inline-start" />
+                  <span>
+                    {agreedCount}/{features.length} agreed
+                    {openCount > 0 ? ` · ${openCount} open` : ''}
+                  </span>
+                  {checklistOpen ? (
+                    <ChevronDownIcon data-icon="inline-end" />
+                  ) : (
+                    <ChevronRightIcon data-icon="inline-end" />
+                  )}
+                </Button>
+              </CollapsibleTrigger>
+            )}
+            {onCollapseChat && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={onCollapseChat}
+                aria-label="Collapse chat panel"
+                title="Collapse chat panel"
+                data-testid="kc-canvas-collapse-chat-btn"
+              >
+                <PanelRightCloseIcon />
               </Button>
-            </CollapsibleTrigger>
-          )}
+            )}
+          </div>
         </div>
 
         <CollapsibleContent>
@@ -287,18 +341,51 @@ export function CanvasDiscoveryChat({
                   >
                     <Message align={isHuman ? 'end' : 'start'}>
                       <MessageContent>
-                        <Bubble
-                          variant={isHuman ? 'secondary' : 'ghost'}
-                          align={isHuman ? 'end' : 'start'}
-                        >
-                          <BubbleContent className="text-sm">
-                            {isHuman ? (
-                              <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
-                            ) : (
-                              <AgentMarkdown content={msg.content || msg.error || ''} />
-                            )}
-                          </BubbleContent>
-                        </Bubble>
+                        {isHuman ? (
+                          (() => {
+                            const parsed = parseAnsweredQuestionsMessage(msg.content)
+                            const hasQa = parsed.answeredQuestions.length > 0
+                            return (
+                              <div className="flex flex-col items-end gap-1.5">
+                                {parsed.quotedLabels.length > 0 && (
+                                  <div className="flex flex-wrap justify-end gap-1">
+                                    {parsed.quotedLabels.map((lbl, qIdx) => (
+                                      <Badge
+                                        key={`${lbl}-${qIdx}`}
+                                        variant="outline"
+                                        className="gap-1 bg-background/80 text-[11px] font-medium text-muted-foreground"
+                                      >
+                                        <QuoteIcon className="size-3 text-primary" aria-hidden="true" />
+                                        <span className="max-w-44 truncate">{lbl}</span>
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                )}
+                                {hasQa ? (
+                                  <AnsweredQuestionsCard
+                                    items={parsed.answeredQuestions}
+                                    note={parsed.userNote}
+                                    extraText={parsed.plainBody}
+                                  />
+                                ) : (
+                                  <Bubble variant="secondary" align="end">
+                                    <BubbleContent className="text-sm">
+                                      <p className="whitespace-pre-wrap leading-relaxed">
+                                        {parsed.plainBody || msg.content}
+                                      </p>
+                                    </BubbleContent>
+                                  </Bubble>
+                                )}
+                              </div>
+                            )
+                          })()
+                        ) : (
+                          <Bubble variant="ghost" align="start">
+                            <BubbleContent className="text-sm">
+                              <AgentMarkdown content={msg.content || msg.error || ''} allowMermaid={false} />
+                            </BubbleContent>
+                          </Bubble>
+                        )}
                       </MessageContent>
                     </Message>
 
@@ -352,9 +439,9 @@ export function CanvasDiscoveryChat({
                               }
                             >
                               <TraceIcon>
-                                <WrenchIcon />
+                                {tr.kind === 'tool' ? <GlobeIcon /> : <WrenchIcon />}
                               </TraceIcon>
-                              <TraceTitle className="capitalize">{tr.title}</TraceTitle>
+                              <TraceTitle>{tr.title}</TraceTitle>
                             </TraceLine>
                           ))}
                         </Trace>
@@ -369,7 +456,7 @@ export function CanvasDiscoveryChat({
                       {streamingText && (
                         <Bubble variant="ghost" align="start">
                           <BubbleContent className="text-sm">
-                            <AgentMarkdown content={streamingText} />
+                            <AgentMarkdown content={streamingText} allowMermaid={false} />
                           </BubbleContent>
                         </Bubble>
                       )}
@@ -396,9 +483,9 @@ export function CanvasDiscoveryChat({
         </MessageScroller>
       </MessageScrollerProvider>
 
-      {/* Interactive Question Deck (docked in place of composer while waiting for answers) */}
-      {hasPendingQuestions ? (
-        <div className="shrink-0 p-3 pt-1">
+      {/* Interactive Question Deck (docked above composer so user can ALWAYS write freely too) */}
+      {hasPendingQuestions && (
+        <div className="max-h-[46%] shrink-0 overflow-y-auto border-t border-border/70 bg-card/90 p-3 pb-1.5">
           <QuestionDeckCard
             key={pendingQuestions.map((q) => q.id).join('|')}
             questions={pendingQuestions}
@@ -408,9 +495,30 @@ export function CanvasDiscoveryChat({
             onDismiss={onDismissQuestions}
           />
         </div>
-      ) : (
-        /* Bottom Prompt Composer */
-        <div className="shrink-0 border-t border-border/80 bg-card/80 p-3">
+      )}
+
+      {/* Bottom Prompt Composer (always available for freeform suggestions & quoted diagram elements) */}
+      <div className="shrink-0 border-t border-border/80 bg-card/80 p-3">
+        {webSearchEnabled && !hasSerpApiKey && (
+          <div
+            role="status"
+            data-testid="kc-canvas-serp-warning"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-foreground"
+          >
+            <span>Add a SerpApi key to run live web research.</span>
+            {onOpenKeysSettings && (
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                onClick={onOpenKeysSettings}
+                className="h-auto shrink-0 px-0 py-0 text-xs font-medium text-primary"
+              >
+                Set SerpApi Key
+              </Button>
+            )}
+          </div>
+        )}
         <input
           ref={fileInputRef}
           type="file"
@@ -423,6 +531,43 @@ export function CanvasDiscoveryChat({
             e.target.value = ''
           }}
         />
+
+        {quotedElements.length > 0 && (
+          <div
+            data-testid="kc-canvas-quoted-tray"
+            className="mb-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-primary/30 bg-primary/5 px-2.5 py-1.5"
+          >
+            <QuoteIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+            {quotedElements.map((el) => (
+              <Badge
+                key={el.id}
+                variant="secondary"
+                className="gap-1 bg-background/90 pr-1 text-xs font-medium text-foreground"
+              >
+                <span className="max-w-36 truncate">{el.label}</span>
+                <button
+                  type="button"
+                  onClick={() => onRemoveQuotedElement(el.id)}
+                  aria-label={`Remove quote ${el.label}`}
+                  className="rounded-sm p-0.5 text-muted-foreground hover:text-foreground"
+                >
+                  <XIcon className="size-3" />
+                </button>
+              </Badge>
+            ))}
+            {quotedElements.length > 1 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={onClearQuotedElements}
+                className="ml-auto h-5 px-1.5 text-[11px] text-muted-foreground"
+              >
+                Clear
+              </Button>
+            )}
+          </div>
+        )}
 
         {stagedAttachments.length > 0 && (
           <AttachmentGroup className="mb-2">
@@ -460,10 +605,20 @@ export function CanvasDiscoveryChat({
             value={promptInput}
             onChange={(e) => onPromptInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={(e) => {
+              e.stopPropagation()
+              const pastedFiles = extractClipboardFiles(e.clipboardData)
+              if (pastedFiles.length > 0) {
+                e.preventDefault()
+                onUploadFiles(pastedFiles)
+              }
+            }}
             placeholder={
-              phase === 'inception'
-                ? 'Describe a feature, answer a question, or ask to edit the diagram…'
-                : 'Share budget/scale constraints, paste a UI link, or refine architecture…'
+              quotedElements.length > 0
+                ? 'Ask to change, explain, or expand the quoted diagram elements…'
+                : phase === 'inception'
+                  ? 'Share your own idea, override defaults, or ask to edit the diagram…'
+                  : 'Share budget/scale constraints, paste a UI link, or refine architecture…'
             }
             rows={2}
             disabled={sending}
@@ -566,7 +721,7 @@ export function CanvasDiscoveryChat({
               <Button
                 type="button"
                 size="icon-sm"
-                disabled={!promptInput.trim() && stagedAttachments.length === 0}
+                disabled={!promptInput.trim() && stagedAttachments.length === 0 && quotedElements.length === 0}
                 onClick={onSend}
                 aria-label="Send message"
                 data-testid="kc-canvas-send-btn"
@@ -576,8 +731,7 @@ export function CanvasDiscoveryChat({
             )}
           </InputGroupAddon>
         </InputGroup>
-        </div>
-      )}
+      </div>
     </div>
   )
 }

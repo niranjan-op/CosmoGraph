@@ -7,7 +7,6 @@ import {
   createProjectInviteApi,
   createResearchRunApi,
   fetchConversationsApi,
-  fetchJobStatusApi,
   fetchProjectDocumentsApi,
   fetchProjectsApi,
   fetchResearchRunApi,
@@ -650,37 +649,122 @@ export function saveSearchLimits(limits: SearchLimits): void {
   }
 }
 
-// Security contract (D019/D020): BYOK and SerpApi keys MUST live in memory only,
-// never in localStorage, sessionStorage, DB, or logs.
+// Browser-local API key storage with a 30-day TTL (never sent to or stored in our server DB;
+// only forwarded per-request over HTTPS headers when the user triggers search/BYOK turns).
+const SERP_API_KEY_STORAGE = 'kc_serp_api_key_v2'
+const LLM_BYOK_KEY_STORAGE = 'kc_llm_byok_key_v2'
 const LEGACY_SERP_API_KEY_STORAGE = 'kc_serp_api_key_v1'
 const LEGACY_LLM_BYOK_KEY_STORAGE = 'kc_llm_byok_key_v1'
+export const API_KEY_TTL_DAYS = 30
+const API_KEY_TTL_MS = API_KEY_TTL_DAYS * 24 * 60 * 60 * 1000
 
-let serpApiKeyInMemory: string | null = null
-let llmByokKeyInMemory: string | null = null
+interface StoredApiKeyEntry {
+  value: string
+  savedAt: number
+  expiresAt: number
+}
 
-try {
-  if (typeof window !== 'undefined') {
-    window.localStorage.removeItem(LEGACY_SERP_API_KEY_STORAGE)
-    window.localStorage.removeItem(LEGACY_LLM_BYOK_KEY_STORAGE)
+function readStoredApiKey(storageKey: string, legacyKey: string): string | null {
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StoredApiKeyEntry>
+      if (
+        typeof parsed?.value === 'string' &&
+        parsed.value.trim() &&
+        typeof parsed.expiresAt === 'number' &&
+        Date.now() < parsed.expiresAt
+      ) {
+        return parsed.value.trim()
+      }
+      window.localStorage.removeItem(storageKey)
+    }
+    const legacy = window.localStorage.getItem(legacyKey)
+    if (legacy && legacy.trim()) {
+      writeStoredApiKey(storageKey, legacy.trim())
+      window.localStorage.removeItem(legacyKey)
+      return legacy.trim()
+    }
+  } catch {
+    // ignore storage errors
   }
-} catch {
-  // ignore storage errors
+  return null
+}
+
+function writeStoredApiKey(storageKey: string, value: string | null): void {
+  if (typeof window === 'undefined') return
+  try {
+    if (!value || !value.trim()) {
+      window.localStorage.removeItem(storageKey)
+      return
+    }
+    const now = Date.now()
+    const entry: StoredApiKeyEntry = {
+      value: value.trim(),
+      savedAt: now,
+      expiresAt: now + API_KEY_TTL_MS,
+    }
+    window.localStorage.setItem(storageKey, JSON.stringify(entry))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+let serpApiKeyCache: string | null = readStoredApiKey(
+  SERP_API_KEY_STORAGE,
+  LEGACY_SERP_API_KEY_STORAGE,
+)
+let llmByokKeyCache: string | null = readStoredApiKey(
+  LLM_BYOK_KEY_STORAGE,
+  LEGACY_LLM_BYOK_KEY_STORAGE,
+)
+
+const apiKeyListeners = new Set<() => void>()
+
+function notifyApiKeyListeners(): void {
+  for (const listener of apiKeyListeners) {
+    try {
+      listener()
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+export function subscribeApiKeys(listener: () => void): () => void {
+  apiKeyListeners.add(listener)
+  return () => {
+    apiKeyListeners.delete(listener)
+  }
 }
 
 export function getSerpApiKey(): string | null {
-  return serpApiKeyInMemory
+  if (!serpApiKeyCache) {
+    serpApiKeyCache = readStoredApiKey(SERP_API_KEY_STORAGE, LEGACY_SERP_API_KEY_STORAGE)
+  }
+  return serpApiKeyCache
 }
 
 export function setSerpApiKey(key: string | null): void {
-  serpApiKeyInMemory = key && key.trim() ? key.trim() : null
+  const clean = key && key.trim() ? key.trim() : null
+  serpApiKeyCache = clean
+  writeStoredApiKey(SERP_API_KEY_STORAGE, clean)
+  notifyApiKeyListeners()
 }
 
 export function getLlmByokKey(): string | null {
-  return llmByokKeyInMemory
+  if (!llmByokKeyCache) {
+    llmByokKeyCache = readStoredApiKey(LLM_BYOK_KEY_STORAGE, LEGACY_LLM_BYOK_KEY_STORAGE)
+  }
+  return llmByokKeyCache
 }
 
 export function setLlmByokKey(key: string | null): void {
-  llmByokKeyInMemory = key && key.trim() ? key.trim() : null
+  const clean = key && key.trim() ? key.trim() : null
+  llmByokKeyCache = clean
+  writeStoredApiKey(LLM_BYOK_KEY_STORAGE, clean)
+  notifyApiKeyListeners()
 }
 
 function mapApiProjectToWorkspace(
@@ -978,67 +1062,6 @@ export async function enqueueWorkspaceDocuments(
     .filter((d) => uploadedIds.has(d.doc_uuid))
     .map(mapApiDocumentToWorkspace)
   return { uploaded, errors }
-}
-
-export async function uploadWorkspaceDocument(
-  idToken: string | undefined,
-  _userUid: string,
-  projectUuid: string,
-  file: File,
-  onProgress?: (statusText: string) => void,
-): Promise<WorkspaceDocument> {
-  const validationError = validateUploadFile(file)
-  if (validationError) {
-    throw new Error(validationError)
-  }
-
-  const token = getEffectiveIdToken(idToken)
-  if (!token) {
-    throw new Error('Sign in required to upload source documents.')
-  }
-
-  onProgress?.(`Uploading ${file.name}...`)
-  const res = await uploadDocumentApi(token, projectUuid, file, true)
-
-  // Large PDFs (Docling parse + embeddings) routinely take 4-10 min on CPU. Wait longer than the
-  // backend worker lease (WORKER_LEASE_SECONDS, 900s) so we only give up when the job is truly stuck;
-  // terminal job/document failures still surface immediately below.
-  const pollIntervalMs = 2000
-  const deadline = Date.now() + 20 * 60 * 1000
-  let stageLabel = 'parsing, chunking & indexing'
-  while (Date.now() < deadline) {
-    onProgress?.(`Preprocessing & chunking ${file.name} (${stageLabel})...`)
-    const docs = await fetchProjectDocumentsApi(token, projectUuid)
-    const matched = docs.find((d) => d.doc_uuid === res.doc_uuid)
-    if (matched) {
-      if (matched.status === 'ready') {
-        return mapApiDocumentToWorkspace(matched)
-      }
-      if (matched.status === 'failed') {
-        throw new Error(
-          matched.error || `Preprocessing failed for ${file.name}.`,
-        )
-      }
-    }
-
-    if (res.job_uuid) {
-      const job = await fetchJobStatusApi(token, res.job_uuid).catch(() => null)
-      if (job && (job.status === 'failed' || job.status === 'dead' || job.status === 'cancelled')) {
-        throw new Error(job.error || `Ingestion job failed for ${file.name}.`)
-      }
-      if (job?.status === 'queued') {
-        stageLabel = 'queued'
-      } else if (job?.status === 'running') {
-        stageLabel = job.stage || 'parsing, chunking & indexing'
-      }
-    }
-
-    await new Promise((resolve) => window.setTimeout(resolve, pollIntervalMs))
-  }
-
-  throw new Error(
-    `Timed out waiting for ${file.name} preprocessing and chunking to complete.`,
-  )
 }
 
 export interface ResearchTaskProgress {

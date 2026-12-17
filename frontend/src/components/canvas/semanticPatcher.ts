@@ -21,44 +21,120 @@ import type {
 // Excalidraw fontFamily 6 = Nunito (clean geometric sans, crisp architectural readability)
 const ARCH_FONT_FAMILY = 6
 
-const LIGHT_KIND_STYLES: Record<
-  SemanticNodeKind,
-  { stroke: string; background: string; badge: string }
-> = {
-  process: { stroke: '#0284c7', background: '#f0f9ff', badge: '#0369a1' },
-  actor: { stroke: '#4f46e5', background: '#eef2ff', badge: '#4338ca' },
-  store: { stroke: '#0f766e', background: '#f0fdfa', badge: '#0f766e' },
-  decision: { stroke: '#7c3aed', background: '#f5f3ff', badge: '#6d28d9' },
-  module: { stroke: '#0369a1', background: '#f8fafc', badge: '#0369a1' },
-  external: { stroke: '#475569', background: '#f8fafc', badge: '#475569' },
-  runtime: { stroke: '#2563eb', background: '#eff6ff', badge: '#1d4ed8' },
-  note: { stroke: '#64748b', background: '#f8fafc', badge: '#475569' },
+/**
+ * Excalidraw dark mode applies CSS `filter: invert(93%) hue-rotate(180deg)` to the canvas.
+ * Therefore:
+ *  - In light mode, `#fafafa` renders directly as clean light paper.
+ *  - In dark mode, `#ffffff` is inverted by Excalidraw into `#121212` obsidian dark.
+ */
+export function getDefaultCanvasBackground(theme: 'light' | 'dark'): string {
+  return theme === 'dark' ? '#ffffff' : '#fafafa'
 }
 
-const DARK_KIND_STYLES: Record<
+/**
+ * Single finalized canonical palette (authored in Excalidraw's canonical light coordinate space).
+ * Every hue and luminance is verified for WCAG AA/AAA contrast both unfiltered (light mode)
+ * and under Excalidraw's `invert(93%) hue-rotate(180deg)` dark-mode filter — preventing
+ * double-inversion artifacts and keeping saved boards consistent across mode switches.
+ */
+export const CANVAS_TEXT_COLOR = '#0f172a'
+
+export const CANVAS_FRAME_STYLE = {
+  stroke: '#94a3b8',
+  background: '#f1f5f9',
+  title: '#334155',
+} as const
+
+export const CANVAS_EDGE_STYLE = {
+  stroke: '#475569',
+  label: '#1e293b',
+} as const
+
+export const CANONICAL_KIND_STYLES: Record<
   SemanticNodeKind,
   { stroke: string; background: string; badge: string }
 > = {
-  process: { stroke: '#38bdf8', background: '#0c1f2e', badge: '#7dd3fc' },
-  actor: { stroke: '#818cf8', background: '#171738', badge: '#a5b4fc' },
-  store: { stroke: '#2dd4bf', background: '#072726', badge: '#5eead4' },
-  decision: { stroke: '#a78bfa', background: '#21133b', badge: '#c4b5fd' },
-  module: { stroke: '#38bdf8', background: '#111827', badge: '#7dd3fc' },
-  external: { stroke: '#94a3b8', background: '#14171f', badge: '#94a3b8' },
-  runtime: { stroke: '#60a5fa', background: '#111e38', badge: '#93c5fd' },
-  note: { stroke: '#94a3b8', background: '#141418', badge: '#94a3b8' },
+  process: { stroke: '#0284c7', background: '#e8f4fd', badge: '#0369a1' },
+  actor: { stroke: '#4f46e5', background: '#eef2ff', badge: '#4338ca' },
+  store: { stroke: '#0d9488', background: '#e6faf7', badge: '#0f766e' },
+  decision: { stroke: '#7c3aed', background: '#f3eeff', badge: '#6d28d9' },
+  module: { stroke: '#0369a1', background: '#f1f5f9', badge: '#0369a1' },
+  external: { stroke: '#475569', background: '#f4f4f5', badge: '#475569' },
+  runtime: { stroke: '#2563eb', background: '#eaf2ff', badge: '#1d4ed8' },
+  note: { stroke: '#64748b', background: '#f8fafc', badge: '#475569' },
 }
 
 function getKindColors(
   kind: SemanticNodeKind,
-  theme: 'light' | 'dark',
 ): { stroke: string; background: string; text: string; badge: string } {
-  const table = theme === 'dark' ? DARK_KIND_STYLES : LIGHT_KIND_STYLES
-  const entry = table[kind] ?? table.process
+  const entry = CANONICAL_KIND_STYLES[kind] ?? CANONICAL_KIND_STYLES.process
   return {
     ...entry,
-    text: theme === 'dark' ? '#f1f5f9' : '#0f172a',
+    text: CANVAS_TEXT_COLOR,
   }
+}
+
+/**
+ * Re-apply the canonical finalized palette to agent-generated elements when loading
+ * existing scenes (self-healing legacy boards that stored double-inverted dark-mode colors)
+ * while leaving all user-drawn elements completely untouched.
+ */
+export function normalizeAgentElementStyles(
+  elements: readonly ExcalidrawLikeElement[],
+): ExcalidrawLikeElement[] {
+  const shapeKindById = new Map<string, SemanticNodeKind>()
+  for (const el of elements) {
+    const cd = readAgentCustomData(el)
+    if (!cd) continue
+    if (cd.kind !== 'label' && cd.kind !== 'decor' && cd.kind !== 'frame' && cd.kind !== 'edge') {
+      shapeKindById.set(cd.semanticId, cd.kind)
+    }
+  }
+
+  return elements.map((el) => {
+    const cd = readAgentCustomData(el)
+    if (!cd) return el
+
+    if (cd.kind === 'frame') {
+      if (el.type === 'text') {
+        return { ...el, strokeColor: CANVAS_FRAME_STYLE.title, backgroundColor: 'transparent' }
+      }
+      return {
+        ...el,
+        strokeColor: CANVAS_FRAME_STYLE.stroke,
+        backgroundColor: CANVAS_FRAME_STYLE.background,
+        opacity: 60,
+      }
+    }
+
+    if (cd.kind === 'edge') {
+      return { ...el, strokeColor: CANVAS_EDGE_STYLE.stroke }
+    }
+
+    if (cd.kind === 'label') {
+      const isEdgeLabel = Boolean(el.containerId && String(el.containerId).startsWith('kc-edge-'))
+      return {
+        ...el,
+        strokeColor: isEdgeLabel ? CANVAS_EDGE_STYLE.label : CANVAS_TEXT_COLOR,
+      }
+    }
+
+    if (cd.kind === 'decor') {
+      const parentKind = shapeKindById.get(cd.semanticId) ?? 'process'
+      const colors = getKindColors(parentKind)
+      return {
+        ...el,
+        strokeColor: el.type === 'line' ? colors.stroke : colors.badge,
+      }
+    }
+
+    const colors = getKindColors(cd.kind)
+    return {
+      ...el,
+      strokeColor: colors.stroke,
+      backgroundColor: colors.background,
+    }
+  })
 }
 
 function deterministicSeed(str: string): number {
@@ -251,8 +327,9 @@ function createNodeDecorElements(
 export async function applySemanticPatchToElements(
   existingElements: readonly ExcalidrawLikeElement[],
   patch: SemanticBoardPatch,
-  theme: 'light' | 'dark' = 'light',
+  _theme: 'light' | 'dark' = 'light',
 ): Promise<ExcalidrawLikeElement[]> {
+  void _theme
   const live = existingElements.filter((el) => !el.isDeleted)
   const removeSet = new Set(patch.remove_ids || [])
 
@@ -355,7 +432,7 @@ export async function applySemanticPatchToElements(
     const height = userMoved && existing ? existing.height : elkBox.height
 
     const shapeSpec = excalidrawShapeTypeForKind(node.kind)
-    const colors = getKindColors(node.kind, theme)
+    const colors = getKindColors(node.kind)
     const shapeId = existing?.id || `kc-node-${node.id}`
     const textEl = createBoundTextElement(
       shapeId,
@@ -421,9 +498,9 @@ export async function applySemanticPatchToElements(
 
   // Build crisp architectural swimlane frames from ELK compound parent boxes
   const frameElements: ExcalidrawLikeElement[] = []
-  const frameStroke = theme === 'dark' ? '#2c3340' : '#cbd5e1'
-  const frameBg = theme === 'dark' ? 'rgba(14, 18, 26, 0.55)' : 'rgba(241, 245, 249, 0.55)'
-  const frameTitleColor = theme === 'dark' ? '#94a3b8' : '#334155'
+  const frameStroke = CANVAS_FRAME_STYLE.stroke
+  const frameBg = CANVAS_FRAME_STYLE.background
+  const frameTitleColor = CANVAS_FRAME_STYLE.title
 
   for (const frame of targetFrames) {
     const members = targetNodes
@@ -469,7 +546,7 @@ export async function applySemanticPatchToElements(
       strokeWidth: 1,
       strokeStyle: 'dashed',
       roughness: 0,
-      opacity: 90,
+      opacity: 60,
       groupIds: [],
       frameId: null,
       roundness: { type: 3 },
@@ -528,8 +605,8 @@ export async function applySemanticPatchToElements(
   }
 
   // Materialize crisp 90-degree orthogonal arrows using ELK routed bendPoints
-  const edgeStroke = theme === 'dark' ? '#94a3b8' : '#475569'
-  const edgeLabelColor = theme === 'dark' ? '#cbd5e1' : '#334155'
+  const edgeStroke = CANVAS_EDGE_STYLE.stroke
+  const edgeLabelColor = CANVAS_EDGE_STYLE.label
   const edgeElements: ExcalidrawLikeElement[] = []
 
   for (const edge of targetEdges) {

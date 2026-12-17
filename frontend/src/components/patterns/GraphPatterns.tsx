@@ -98,45 +98,6 @@ export function ScrollProgressIndicator(): React.ReactElement {
   )
 }
 
-export function ScrollRevealObserver(): null {
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-
-    const elements = Array.from(
-      document.querySelectorAll<HTMLElement>('[data-reveal]'),
-    )
-    if (elements.length === 0) return
-
-    // Immediately reveal elements already within the initial viewport
-    const vh = window.innerHeight || 900
-    elements.forEach((el) => {
-      const rect = el.getBoundingClientRect()
-      if (rect.top < vh * 0.92 && rect.bottom > 0) {
-        el.classList.add('is-in-view')
-      }
-    })
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('is-in-view')
-          }
-        })
-      },
-      {
-        threshold: 0.08,
-        rootMargin: '0px 0px -4% 0px',
-      },
-    )
-
-    elements.forEach((el) => observer.observe(el))
-    return () => observer.disconnect()
-  }, [])
-
-  return null
-}
-
 export function PatternDotGrid({
   id = 'kc-dot-grid',
   className = '',
@@ -242,78 +203,5 @@ export function PatternRadialHalftone({
         />
       ))}
     </svg>
-  )
-}
-
-export function SectionConduit({
-  variant = 'left-to-center',
-}: {
-  variant?: 'left-to-center' | 'center-to-right' | 'converge'
-  coordLabel?: string
-}): React.ReactElement {
-  const anchorX =
-    variant === 'left-to-center'
-      ? 600
-      : variant === 'center-to-right'
-        ? 820
-        : 600
-
-  const strands = [-90, -60, -30, 0, 30, 60, 90]
-
-  return (
-    <div className="section-conduit" aria-hidden="true">
-      <div className="container section-conduit-inner">
-        <svg
-          className="conduit-svg"
-          viewBox="0 0 1200 84"
-          fill="none"
-          preserveAspectRatio="none"
-        >
-          {strands.map((offset, idx) => {
-            const topX = anchorX + offset * 1.65
-            const botX = anchorX + offset * 0.52
-            const d = `M ${topX} 0 C ${topX} 36, ${botX} 44, ${botX} 84`
-            const isCenter = idx === 3
-            return (
-              <g key={offset}>
-                <path
-                  d={d}
-                  stroke={
-                    isCenter
-                      ? 'rgba(175, 99, 255, 0.48)'
-                      : 'rgba(205, 194, 237, 0.16)'
-                  }
-                  strokeWidth={isCenter ? 1.6 : 1}
-                />
-                {(idx === 2 || idx === 3 || idx === 4) && (
-                  <path
-                    d={d}
-                    pathLength={100}
-                    stroke={idx === 3 ? '#af63ff' : '#14f194'}
-                    strokeWidth={1.9}
-                    strokeLinecap="round"
-                    className="conduit-signal-pulse"
-                    style={
-                      {
-                        '--pulse-delay': `${idx * 0.45}s`,
-                      } as React.CSSProperties
-                    }
-                  />
-                )}
-              </g>
-            )
-          })}
-          <circle
-            cx={anchorX}
-            cy={42}
-            r={5.5}
-            fill="var(--bg-obsidian)"
-            stroke="var(--accent-cyan)"
-            strokeWidth={1.8}
-          />
-          <circle cx={anchorX} cy={42} r={2.2} fill="#f5f7ff" />
-        </svg>
-      </div>
-    </div>
   )
 }

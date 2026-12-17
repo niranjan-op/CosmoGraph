@@ -1,14 +1,12 @@
 import React from 'react'
 import {
   ArchiveIcon,
-  ArrowRightIcon,
   CheckCircle2Icon,
   CompassIcon,
   ExternalLinkIcon,
   PaletteIcon,
   ScaleIcon,
   SkipForwardIcon,
-  SparklesIcon,
 } from 'lucide-react'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -38,43 +36,12 @@ export function CanvasCardView({
   busy = false,
   onAdopt,
   onSkip,
-  onSwitchPhase,
   onOpenVault,
-}: CanvasCardViewProps): React.ReactElement {
+}: CanvasCardViewProps): React.ReactElement | null {
   const isResolved = card.status === 'adopted' || card.status === 'skipped'
 
   if (card.kind === 'phase_transition') {
-    const target = card.target_phase || 'system_design'
-    return (
-      <Card size="sm" className="border-primary/40">
-        <CardHeader>
-          <CardTitle className="flex items-center gap-1.5">
-            <SparklesIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-            <span>{card.title}</span>
-          </CardTitle>
-          <CardAction>
-            <Badge variant="secondary">Phase Check</Badge>
-          </CardAction>
-          {card.summary && <CardDescription className="text-xs">{card.summary}</CardDescription>}
-        </CardHeader>
-        {card.highlights && card.highlights.length > 0 && (
-          <CardContent className="flex flex-col gap-1.5">
-            {card.highlights.slice(0, 5).map((h, i) => (
-              <div key={i} className="flex items-start gap-1.5 text-xs text-foreground">
-                <CheckCircle2Icon className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <span>{h}</span>
-              </div>
-            ))}
-          </CardContent>
-        )}
-        <CardFooter>
-          <Button type="button" size="sm" onClick={() => onSwitchPhase(target)}>
-            <span>{target === 'system_design' ? 'Move to System Design' : 'Back to Inception'}</span>
-            <ArrowRightIcon data-icon="inline-end" />
-          </Button>
-        </CardFooter>
-      </Card>
-    )
+    return null
   }
 
   if (card.kind === 'vault_ready') {

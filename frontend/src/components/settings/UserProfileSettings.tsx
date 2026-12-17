@@ -7,20 +7,22 @@ import { Input } from '../ui/input'
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from '../ui/select'
-import { GraphLoader } from '../shared/GraphLoader'
-import { Skeleton } from '../ui/skeleton'
 import {
   clearProfileApi,
   fetchProfileApi,
   updateProfileApi,
   type ExpertiseLevel,
+  type UserProfile,
   type UserProfileExpertise,
 } from '../../lib/api'
 import { cn } from '../../lib/utils'
+
+let cachedUserProfile: UserProfile | null = null
 
 const MAX_NAME_CHARS = 120
 const MAX_PROFESSION_CHARS = 160
@@ -47,20 +49,19 @@ export function UserProfileSettings({
   idToken,
   active,
 }: UserProfileSettingsProps): React.ReactElement {
-  const [loadedToken, setLoadedToken] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
-  const [name, setName] = useState('')
-  const [profession, setProfession] = useState('')
-  const [interests, setInterests] = useState<string[]>([])
+  const [name, setName] = useState(() => cachedUserProfile?.name ?? '')
+  const [profession, setProfession] = useState(() => cachedUserProfile?.profession ?? '')
+  const [interests, setInterests] = useState<string[]>(() => cachedUserProfile?.interests ?? [])
   const [interestInput, setInterestInput] = useState('')
-  const [expertise, setExpertise] = useState<UserProfileExpertise[]>([])
+  const [expertise, setExpertise] = useState<UserProfileExpertise[]>(
+    () => cachedUserProfile?.expertise ?? [],
+  )
   const [statusMessage, setStatusMessage] = useState<{
     kind: 'ok' | 'err'
     text: string
   } | null>(null)
-
-  const loading = active && Boolean(idToken) && loadedToken !== idToken
 
   useEffect(() => {
     if (!active || !idToken) return
@@ -68,22 +69,19 @@ export function UserProfileSettings({
     void fetchProfileApi(idToken)
       .then((profile) => {
         if (cancelled) return
+        cachedUserProfile = profile
         setName(profile.name ?? '')
         setProfession(profile.profession ?? '')
         setInterests(Array.isArray(profile.interests) ? profile.interests : [])
         setExpertise(Array.isArray(profile.expertise) ? profile.expertise : [])
-        setStatusMessage(null)
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!cancelled && !cachedUserProfile) {
           setStatusMessage({
             kind: 'err',
             text: err instanceof Error ? err.message : 'Failed to load profile.',
           })
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadedToken(idToken)
       })
     return () => {
       cancelled = true
@@ -193,6 +191,7 @@ export function UserProfileSettings({
         interests: mergedInterests,
         expertise: cleanedExpertise,
       })
+      cachedUserProfile = saved
       setName(saved.name ?? '')
       setProfession(saved.profession ?? '')
       setInterests(saved.interests ?? [])
@@ -215,6 +214,7 @@ export function UserProfileSettings({
     setStatusMessage(null)
     try {
       await clearProfileApi(idToken)
+      cachedUserProfile = { name: null, profession: null, interests: [], expertise: [] }
       setName('')
       setProfession('')
       setInterests([])
@@ -229,16 +229,6 @@ export function UserProfileSettings({
     } finally {
       setClearing(false)
     }
-  }
-
-  if (loading) {
-    return (
-      <div className="flex flex-col gap-3 py-4">
-        <GraphLoader variant="inline" label="Loading profile…" />
-        <Skeleton className="h-12 w-full rounded-lg" />
-        <Skeleton className="h-24 w-full rounded-lg" />
-      </div>
-    )
   }
 
   return (
@@ -463,11 +453,13 @@ export function UserProfileSettings({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent data-workspace-theme={theme}>
-                      {EXPERTISE_LEVELS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value} className="text-xs">
-                          {opt.label}
-                        </SelectItem>
-                      ))}
+                      <SelectGroup>
+                        {EXPERTISE_LEVELS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value} className="text-xs">
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                     </SelectContent>
                   </Select>
                   <Button

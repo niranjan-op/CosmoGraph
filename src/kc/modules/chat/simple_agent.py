@@ -1,4 +1,4 @@
-"""LangGraph simple agent: model-decided retrieval with a structured submit_answer tool and citation gate (D029 §6)."""
+"""Simple chat agent: model-decided retrieval with a structured submit_answer tool and citation gate (D029 §6)."""
 from __future__ import annotations
 
 import inspect
@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Annotated, Any, TypedDict
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
@@ -16,11 +16,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, StructuredTool
-from langgraph.errors import GraphRecursionError
-from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -120,12 +116,6 @@ class SimpleAgentResult:
     citation_retry_used: bool
 
 
-class _SimpleAgentState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    citation_retry: bool
-    submitted_answer: GroundedAgentAnswer | None
-
-
 @dataclass
 class _SimpleAgentRuntime:
     model: BaseChatModel
@@ -155,15 +145,7 @@ class _SimpleAgentRuntime:
             await res
 
 
-def _get_runtime(config: RunnableConfig) -> _SimpleAgentRuntime:
-    configurable = config.get("configurable") or {}
-    rt = configurable.get("runtime")
-    assert isinstance(rt, _SimpleAgentRuntime)
-    return rt
-
-
-async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[str, Any]:
-    rt = _get_runtime(config)
+async def _run_agent_step(messages: list[BaseMessage], rt: _SimpleAgentRuntime) -> tuple[AIMessage, bool]:
     rt.plan_round += 1
     plan_id = f"tr-plan-{rt.plan_round}"
     await rt.emit_trace(
@@ -185,13 +167,13 @@ async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
     if budget_exhausted:
         ai_msg = await ainvoke_metered(
             rt.model,
-            [*state["messages"], HumanMessage(content=_TOOL_BUDGET_EXHAUSTED_PROMPT)],
+            [*messages, HumanMessage(content=_TOOL_BUDGET_EXHAUSTED_PROMPT)],
             session=meter_session,
         )
         ai_msg = AIMessage(content=message_text(ai_msg), usage_metadata=getattr(ai_msg, "usage_metadata", None))
     else:
         try:
-            ai_msg = await ainvoke_metered(rt.bound_model, list(state["messages"]), session=meter_session)
+            ai_msg = await ainvoke_metered(rt.bound_model, list(messages), session=meter_session)
         except Exception as exc:
             # Some BYOK providers reject a forced tool choice; fall back to `auto` once and keep going
             # (the plain-text gate still covers models that then answer without submit_answer).
@@ -199,7 +181,7 @@ async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
                 raise
             rt.tool_choice_relaxed = True
             rt.bound_model = rt.model.bind_tools(rt.all_tools)
-            ai_msg = await ainvoke_metered(rt.bound_model, list(state["messages"]), session=meter_session)
+            ai_msg = await ainvoke_metered(rt.bound_model, list(messages), session=meter_session)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
 
     rt.llm_calls += 1
@@ -222,17 +204,13 @@ async def _agent_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
             "description": f"{elapsed_ms} ms",
         }
     )
-    update: dict[str, Any] = {"messages": [ai_msg], "submitted_answer": None}
-    if budget_exhausted:
-        update["citation_retry"] = True  # no further gate retries once the budget is spent
-    return update
+    return ai_msg, budget_exhausted
 
 
-async def _tools_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[str, Any]:
-    rt = _get_runtime(config)
-    last_msg = state["messages"][-1]
-    assert isinstance(last_msg, AIMessage)
-    all_calls = extract_all_tool_calls(last_msg)
+async def _run_tools_step(
+    ai_msg: AIMessage, rt: _SimpleAgentRuntime
+) -> tuple[list[ToolMessage], GroundedAgentAnswer | None]:
+    all_calls = extract_all_tool_calls(ai_msg)
 
     def next_step() -> int:
         rt.tool_step_counter += 1
@@ -277,20 +255,20 @@ async def _tools_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[
 
     # Only forward submitted_answer to gate if no other tool calls or validation errors need another agent step.
     effective_submitted = submitted if (submitted is not None and not had_non_submit_or_error) else None
-    return {"messages": tool_messages, "submitted_answer": effective_submitted}
+    return tool_messages, effective_submitted
 
 
-async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[str, Any]:
-    rt = _get_runtime(config)
-    candidate = state.get("submitted_answer")
+async def _run_gate_step(
+    messages: list[BaseMessage],
+    candidate: GroundedAgentAnswer | None,
+    citation_retry: bool,
+    rt: _SimpleAgentRuntime,
+) -> tuple[HumanMessage | None, bool]:
     if candidate is None:
-        # Plain-text fallback: inspect the latest AIMessage
-        ai_msg = next((m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None)
+        ai_msg = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         raw_text = message_text(ai_msg) if ai_msg is not None else ""
         candidate = parse_answer_with_citations(raw_text)
-        if not has_citation_block(raw_text) and not state.get("citation_retry", False):
-            # No structured trailer, so `uses_project_facts` is unknown: ask once for a proper submission.
-            # Shares the single gate retry, so a plain-text greeting costs at most one extra call.
+        if not has_citation_block(raw_text) and not citation_retry:
             rt.citation_retry_used = True
             await rt.emit_trace(
                 {
@@ -300,11 +278,7 @@ async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[s
                     "description": "Reply had no citation data; asking the model to submit it",
                 }
             )
-            return {
-                "messages": [HumanMessage(content=_SUBMIT_REQUIRED_PROMPT)],
-                "citation_retry": True,
-                "submitted_answer": None,
-            }
+            return HumanMessage(content=_SUBMIT_REQUIRED_PROMPT), True
 
     has_verified_citation = any(cid in rt.ctx.shown_chunks for cid in candidate.cited_chunk_ids) or any(
         nid in rt.ctx.shown_nodes for nid in candidate.cited_node_uuids
@@ -313,7 +287,7 @@ async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[s
         candidate.uses_project_facts
         and not has_verified_citation
         and not rt.has_ephemeral_attachments
-        and not state.get("citation_retry", False)
+        and not citation_retry
     ):
         rt.citation_retry_used = True
         await rt.emit_trace(
@@ -324,49 +298,10 @@ async def _gate_node(state: _SimpleAgentState, config: RunnableConfig) -> dict[s
                 "description": "Project-specific claim had no retrieved citations; prompting retrieval",
             }
         )
-        return {
-            "messages": [HumanMessage(content=_CITATION_REQUIRED_PROMPT)],
-            "citation_retry": True,
-            "submitted_answer": None,
-        }
+        return HumanMessage(content=_CITATION_REQUIRED_PROMPT), True
 
     rt.final_answer = candidate
-    return {"submitted_answer": candidate}
-
-
-def _route_after_agent(state: _SimpleAgentState) -> str:
-    last_msg = state["messages"][-1]
-    if isinstance(last_msg, AIMessage) and extract_all_tool_calls(last_msg):
-        return "tools"
-    return "gate"
-
-
-def _route_after_tools(state: _SimpleAgentState) -> str:
-    if state.get("submitted_answer") is not None:
-        return "gate"
-    return "agent"
-
-
-def _route_after_gate(state: _SimpleAgentState, config: RunnableConfig) -> str:
-    rt = _get_runtime(config)
-    if rt.final_answer is not None:
-        return END
-    return "agent"
-
-
-def _compile_simple_agent_graph():
-    builder: StateGraph[Any] = StateGraph(_SimpleAgentState)
-    builder.add_node("agent", _agent_node)
-    builder.add_node("tools", _tools_node)
-    builder.add_node("gate", _gate_node)
-    builder.add_edge(START, "agent")
-    builder.add_conditional_edges("agent", _route_after_agent, {"tools": "tools", "gate": "gate"})
-    builder.add_conditional_edges("tools", _route_after_tools, {"gate": "gate", "agent": "agent"})
-    builder.add_conditional_edges("gate", _route_after_gate, {"agent": "agent", END: END})
-    return builder.compile()
-
-
-_SIMPLE_AGENT_GRAPH = _compile_simple_agent_graph()
+    return None, citation_retry
 
 
 async def run_simple_agent(
@@ -383,7 +318,7 @@ async def run_simple_agent(
     image_data_urls: list[str] | None = None,
     has_ephemeral_attachments: bool = False,
 ) -> SimpleAgentResult:
-    """Execute one chat turn through the compiled LangGraph simple agent."""
+    """Execute one chat turn with structured submit_answer and a citation gate."""
     turn_tools = build_turn_tools(ctx) if extra_tools is None else list(extra_tools)
     all_tools: list[BaseTool] = [*turn_tools, _SUBMIT_TOOL_INSTANCE]
     # Force a tool call every step so the model always finishes through `submit_answer` (structured
@@ -411,27 +346,35 @@ async def run_simple_agent(
     else:
         human_content = query
 
-    initial_messages: list[BaseMessage] = [
+    messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
         *history,
         HumanMessage(content=human_content),
     ]
     max_calls = int(ctx.max_tool_calls if ctx.max_tool_calls is not None else settings.agent_max_tool_calls_per_turn)
     rt.max_rounds = max_calls + 2
-    # agent+tools per round, one final no-tools agent call, up to two gate passes, plus headroom.
-    recursion_limit = 2 * (rt.max_rounds + 1) + 6
+    citation_retry = False
 
-    try:
-        await _SIMPLE_AGENT_GRAPH.ainvoke(
-            {
-                "messages": initial_messages,
-                "citation_retry": False,
-                "submitted_answer": None,
-            },
-            config={"configurable": {"runtime": rt}, "recursion_limit": recursion_limit},
-        )
-    except GraphRecursionError:
-        logger.warning("Simple agent hit recursion limit after %d LLM calls", rt.llm_calls)
+    for _ in range(rt.max_rounds + 3):
+        ai_msg, budget_exhausted = await _run_agent_step(messages, rt)
+        messages.append(ai_msg)
+        if budget_exhausted:
+            citation_retry = True
+
+        submitted: GroundedAgentAnswer | None = None
+        if extract_all_tool_calls(ai_msg):
+            tool_messages, submitted = await _run_tools_step(ai_msg, rt)
+            messages.extend(tool_messages)
+            if submitted is None:
+                continue
+
+        retry_msg, citation_retry = await _run_gate_step(messages, submitted, citation_retry, rt)
+        if rt.final_answer is not None:
+            break
+        if retry_msg is not None:
+            messages.append(retry_msg)
+    else:
+        logger.warning("Simple agent hit round limit after %d LLM calls", rt.llm_calls)
         if rt.final_answer is None:
             rt.final_answer = GroundedAgentAnswer(answer=_LOOP_FALLBACK_ANSWER)
 

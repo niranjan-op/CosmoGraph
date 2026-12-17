@@ -13,7 +13,6 @@ dependencies = [
     "google-cloud-storage",  # keyless GCS on Cloud Run (src/kc/core/storage.py)
     "boto3",
     "google-auth>=2.62",
-    "requests>=2.34",
     "google-genai>=2.30.1",
     "neo4j>=5.28",
     "certifi",  # CA bundle for Aura TLS (see src/kc/modules/graph/aura.py)

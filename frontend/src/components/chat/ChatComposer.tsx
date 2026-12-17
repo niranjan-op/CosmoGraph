@@ -369,7 +369,7 @@ export function ChatComposer({
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
           >
             <span>
-              No SerpApi key entered for this session. Web search will not run until you add one in memory.
+              No SerpApi key saved yet. Web search will not run until you add your key.
             </span>
             <Button
               type="button"

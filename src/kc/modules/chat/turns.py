@@ -244,3 +244,226 @@ class ChatTurnManager:
 
 
 chat_turn_manager = ChatTurnManager()
+
+
+@dataclass
+class CanvasTurnHandle:
+    turn_id: str
+    project_uuid: str
+    user_uuid: str
+    status: Literal["running", "done", "error", "cancelled"] = "running"
+    init_payload: dict[str, Any] | None = None
+    trace_steps: list[dict[str, Any]] = field(default_factory=list)
+    buffered_events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    streaming_text: str = ""
+    final_payload: dict[str, Any] | None = None
+    error_payload: dict[str, Any] | None = None
+    cancel_message: str | None = None
+    subscribers: set[asyncio.Queue[tuple[str, Any]]] = field(default_factory=set)
+    task: asyncio.Task[None] | None = None
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: float | None = None
+
+
+class CanvasTurnManager:
+    """Detached server-side registry for Discovery Canvas turns so refreshes resume cleanly
+    and SSE keepalives prevent proxy/Cloud Run idle disconnects."""
+
+    def __init__(self) -> None:
+        self._turns: dict[str, CanvasTurnHandle] = {}
+
+    def cleanup_expired(self) -> None:
+        now = time.monotonic()
+        expired = [
+            tid
+            for tid, handle in self._turns.items()
+            if handle.finished_at is not None and (now - handle.finished_at) > _FINISHED_TTL_SECONDS
+        ]
+        for tid in expired:
+            self._turns.pop(tid, None)
+
+    def register(
+        self,
+        *,
+        turn_id: str,
+        project_uuid: str,
+        user_uuid: str,
+    ) -> CanvasTurnHandle:
+        self.cleanup_expired()
+        handle = CanvasTurnHandle(
+            turn_id=str(turn_id),
+            project_uuid=str(project_uuid),
+            user_uuid=str(user_uuid),
+        )
+        self._turns[handle.turn_id] = handle
+        return handle
+
+    def get(self, turn_id: str) -> CanvasTurnHandle | None:
+        self.cleanup_expired()
+        return self._turns.get(str(turn_id))
+
+    def get_active_for_project(self, project_uuid: str) -> CanvasTurnHandle | None:
+        self.cleanup_expired()
+        pid = str(project_uuid)
+        for handle in reversed(list(self._turns.values())):
+            if handle.project_uuid == pid and handle.status == "running":
+                return handle
+        return None
+
+    def _broadcast(self, handle: CanvasTurnHandle, event_kind: str, payload: Any) -> None:
+        for q in list(handle.subscribers):
+            q.put_nowait((event_kind, payload))
+
+    def publish_event(self, turn_id: str, kind: str, payload: dict[str, Any]) -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status != "running":
+            return
+        if kind == "init":
+            handle.init_payload = dict(payload)
+            self._broadcast(handle, "init", handle.init_payload)
+            return
+        if kind == "trace":
+            step_copy = dict(payload)
+            step_id = str(step_copy.get("id") or "")
+            replaced = False
+            if step_id:
+                for idx, existing in enumerate(handle.trace_steps):
+                    if str(existing.get("id") or "") == step_id:
+                        handle.trace_steps[idx] = step_copy
+                        replaced = True
+                        break
+            if not replaced:
+                handle.trace_steps.append(step_copy)
+            self._broadcast(handle, "trace", step_copy)
+            return
+        if kind == "token":
+            delta = str(payload.get("delta") or "")
+            if delta:
+                handle.streaming_text += delta
+                self._broadcast(handle, "token", {"delta": delta})
+            return
+        if kind == "done":
+            self.finish_done(turn_id, payload)
+            return
+        if kind == "error":
+            self.finish_error(turn_id, payload)
+            return
+        handle.buffered_events.append((kind, dict(payload)))
+        self._broadcast(handle, kind, dict(payload))
+
+    def finish_done(self, turn_id: str, payload: dict[str, Any]) -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status != "running":
+            return
+        handle.status = "done"
+        handle.final_payload = dict(payload)
+        handle.finished_at = time.monotonic()
+        self._broadcast(handle, "done", handle.final_payload)
+
+    def finish_error(self, turn_id: str, error_payload: dict[str, Any]) -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status != "running":
+            return
+        handle.status = "error"
+        handle.error_payload = dict(error_payload)
+        handle.finished_at = time.monotonic()
+        self._broadcast(handle, "error", handle.error_payload)
+
+    def finish_cancelled(self, turn_id: str, message: str = "Response stopped by user.") -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status in ("done", "error"):
+            return
+        already = handle.status == "cancelled"
+        handle.status = "cancelled"
+        handle.cancel_message = message
+        handle.finished_at = handle.finished_at or time.monotonic()
+        if not already:
+            self._broadcast(
+                handle,
+                "cancelled",
+                {"turn_id": handle.turn_id, "message": message},
+            )
+
+    def cancel(self, turn_id: str, *, project_uuid: str) -> CanvasTurnHandle | None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.project_uuid != str(project_uuid):
+            return None
+        if handle.status == "running":
+            self.finish_cancelled(handle.turn_id)
+            if handle.task is not None and not handle.task.done():
+                handle.task.cancel()
+        return handle
+
+    async def stream_events(
+        self,
+        handle: CanvasTurnHandle,
+        *,
+        keepalive_seconds: float = 12.0,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        handle.subscribers.add(queue)
+        try:
+            if handle.init_payload is not None:
+                yield ("init", handle.init_payload)
+            else:
+                yield ("init", {"turn_id": handle.turn_id, "ai_message_uuid": handle.turn_id})
+            for step in list(handle.trace_steps):
+                yield ("trace", step)
+            for ev_kind, ev_payload in list(handle.buffered_events):
+                yield (ev_kind, ev_payload)
+            if handle.streaming_text:
+                yield ("token", {"delta": handle.streaming_text})
+
+            if handle.status == "done" and handle.final_payload is not None:
+                yield ("done", handle.final_payload)
+                return
+            if handle.status == "error" and handle.error_payload is not None:
+                yield ("error", handle.error_payload)
+                return
+            if handle.status == "cancelled":
+                yield (
+                    "cancelled",
+                    {
+                        "turn_id": handle.turn_id,
+                        "message": handle.cancel_message or "Response stopped by user.",
+                    },
+                )
+                return
+
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=keepalive_seconds)
+                except TimeoutError:
+                    if handle.status == "done" and handle.final_payload is not None:
+                        yield ("done", handle.final_payload)
+                        return
+                    if handle.status == "error" and handle.error_payload is not None:
+                        yield ("error", handle.error_payload)
+                        return
+                    if handle.status == "cancelled":
+                        yield (
+                            "cancelled",
+                            {
+                                "turn_id": handle.turn_id,
+                                "message": handle.cancel_message or "Response stopped by user.",
+                            },
+                        )
+                        return
+                    yield ("keepalive", None)
+                    continue
+                yield (kind, payload)
+                if kind in ("done", "error", "cancelled"):
+                    return
+        finally:
+            handle.subscribers.discard(queue)
+
+    async def shutdown(self) -> None:
+        for handle in list(self._turns.values()):
+            if handle.task is not None and not handle.task.done():
+                handle.task.cancel()
+        tasks = [h.task for h in self._turns.values() if h.task is not None and not h.task.done()]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+canvas_turn_manager = CanvasTurnManager()

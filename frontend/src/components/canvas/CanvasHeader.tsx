@@ -6,9 +6,12 @@ import {
   LayersIcon,
   MoonIcon,
   PlusIcon,
+  Redo2Icon,
+  ScanEyeIcon,
   SettingsIcon,
   SunIcon,
   Trash2Icon,
+  Undo2Icon,
 } from 'lucide-react'
 import { BrandGlyph } from '../patterns/GraphPatterns'
 import { Badge } from '../ui/badge'
@@ -211,6 +214,17 @@ export interface CanvasBoardBarProps {
     diagram_kind: DiagramKind
   }) => Promise<void>
   onDeleteBoard: (boardUuid: string) => Promise<void>
+  canUndoAgent?: boolean
+  canRedoAgent?: boolean
+  undoCount?: number
+  redoCount?: number
+  undoLabel?: string | null
+  redoLabel?: string | null
+  agentBusy?: boolean
+  visualChecking?: boolean
+  onUndoAgent?: () => void
+  onRedoAgent?: () => void
+  onVisualCheck?: () => void
 }
 
 export function CanvasBoardBar({
@@ -224,6 +238,17 @@ export function CanvasBoardBar({
   onSelectBoard,
   onCreateBoard,
   onDeleteBoard,
+  canUndoAgent = false,
+  canRedoAgent = false,
+  undoCount = 0,
+  redoCount = 0,
+  undoLabel = null,
+  redoLabel = null,
+  agentBusy = false,
+  visualChecking = false,
+  onUndoAgent,
+  onRedoAgent,
+  onVisualCheck,
 }: CanvasBoardBarProps): React.ReactElement {
   const [newBoardOpen, setNewBoardOpen] = useState(false)
   const [newBoardTitle, setNewBoardTitle] = useState('')
@@ -312,6 +337,85 @@ export function CanvasBoardBar({
       {/* Controls stay strictly outside TabsList per WAI-ARIA tabs guidance */}
       {canEdit && (
         <div className="flex shrink-0 items-center gap-1">
+          {(onUndoAgent || onRedoAgent) && (
+            <>
+              <div
+                role="group"
+                aria-label="Agent edit history"
+                className="flex items-center gap-0.5 rounded-md border border-border/70 bg-background/70 p-0.5"
+              >
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={!canUndoAgent || agentBusy}
+                  onClick={onUndoAgent}
+                  aria-label="Undo agent edit"
+                  title={
+                    canUndoAgent
+                      ? undoLabel
+                        ? `Undo agent edit: ${undoLabel}`
+                        : 'Undo last agent edit'
+                      : 'No agent edits to undo'
+                  }
+                  data-testid="kc-canvas-undo-agent-btn"
+                  className="h-6 px-2 text-xs"
+                >
+                  <Undo2Icon data-icon="inline-start" />
+                  <span className="hidden sm:inline">Undo</span>
+                  {undoCount > 1 && (
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {undoCount}
+                    </span>
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={!canRedoAgent || agentBusy}
+                  onClick={onRedoAgent}
+                  aria-label="Redo agent edit"
+                  title={
+                    canRedoAgent
+                      ? redoLabel
+                        ? `Redo agent edit: ${redoLabel}`
+                        : 'Redo agent edit'
+                      : 'No agent edits to redo'
+                  }
+                  data-testid="kc-canvas-redo-agent-btn"
+                  className="h-6 px-2 text-xs"
+                >
+                  <Redo2Icon data-icon="inline-start" />
+                  <span className="hidden sm:inline">Redo</span>
+                  {redoCount > 1 && (
+                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {redoCount}
+                    </span>
+                  )}
+                </Button>
+              </div>
+              {onVisualCheck && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={agentBusy || visualChecking}
+                  onClick={onVisualCheck}
+                  aria-label="Run visual self-correction check on diagram"
+                  title="Screenshot this board with the vision model and auto-fix overlapping labels, orphans, or hallucinated nodes"
+                  data-testid="kc-canvas-visual-check-btn"
+                  className="h-7 px-2 text-xs"
+                >
+                  <ScanEyeIcon data-icon="inline-start" />
+                  <span className="hidden md:inline">
+                    {visualChecking ? 'Checking…' : 'Visual Check'}
+                  </span>
+                </Button>
+              )}
+              <div className="mx-0.5 h-4 w-px shrink-0 bg-border/80" aria-hidden="true" />
+            </>
+          )}
           {activeBoard && boards.length > 1 && (
             <Button
               type="button"

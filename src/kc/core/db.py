@@ -50,6 +50,7 @@ engine = create_async_engine(
     _async_url,
     connect_args=_connect_args,
     pool_pre_ping=True,
+    pool_recycle=1800,
     pool_size=settings.db_pool_size,
     max_overflow=settings.db_max_overflow,
 )

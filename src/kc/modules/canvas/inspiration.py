@@ -1,4 +1,4 @@
-"""Curated free UI/design inspiration catalog + optional live web search helper."""
+"""Curated free UI/design inspiration catalog for Discovery Canvas cards."""
 from __future__ import annotations
 
 import logging

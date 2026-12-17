@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { MoonIcon, SunIcon, Trash2Icon } from 'lucide-react'
 import { ModelTiersSettings } from '../settings/ModelTiersSettings'
 import { UserProfileSettings } from '../settings/UserProfileSettings'
@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
 import { deleteProjectApi } from '@/lib/api'
 import {
+  API_KEY_TTL_DAYS,
   getLlmByokKey,
   getSerpApiKey,
   setLlmByokKey,
@@ -27,6 +28,7 @@ import {
 export interface CanvasSettingsDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  initialTab?: 'general' | 'profile' | 'models' | 'keys'
   theme: 'light' | 'dark'
   onSetTheme: (next: 'light' | 'dark', event: React.MouseEvent<HTMLElement>) => void
   projectId: string | null
@@ -41,6 +43,7 @@ export interface CanvasSettingsDialogProps {
 export function CanvasSettingsDialog({
   open,
   onOpenChange,
+  initialTab = 'general',
   theme,
   onSetTheme,
   projectId,
@@ -51,7 +54,7 @@ export function CanvasSettingsDialog({
   onRenameProject,
   onDeletedProject,
 }: CanvasSettingsDialogProps): React.ReactElement {
-  const [tab, setTab] = useState<'general' | 'profile' | 'models' | 'keys'>('general')
+  const [tab, setTab] = useState<'general' | 'profile' | 'models' | 'keys'>(initialTab)
   const [nameDraft, setNameDraft] = useState(projectName)
   const [savingName, setSavingName] = useState(false)
   const [generalNote, setGeneralNote] = useState<string | null>(null)
@@ -62,15 +65,20 @@ export function CanvasSettingsDialog({
   const [serpDraft, setSerpDraft] = useState(() => getSerpApiKey() || '')
   const [keysNote, setKeysNote] = useState<string | null>(null)
 
-  const handleDialogOpenChange = (nextOpen: boolean): void => {
-    if (nextOpen) {
+  useEffect(() => {
+    if (open) {
+      setTab(initialTab)
       setNameDraft(projectName)
       setByokDraft(getLlmByokKey() || '')
       setSerpDraft(getSerpApiKey() || '')
       setGeneralNote(null)
       setKeysNote(null)
       setConfirmDelete(false)
-    } else {
+    }
+  }, [initialTab, open, projectName])
+
+  const handleDialogOpenChange = (nextOpen: boolean): void => {
+    if (!nextOpen) {
       setTab('general')
     }
     onOpenChange(nextOpen)
@@ -99,9 +107,11 @@ export function CanvasSettingsDialog({
     setLlmByokKey(cleanByok || null)
     setSerpApiKey(cleanSerp || null)
     if (cleanByok && executionMode === 'managed') {
-      setKeysNote('Keys stored in session memory only. Switch execution mode to BYOK in General if you want to route turns through your key.')
+      setKeysNote(`Keys saved in this browser for ${API_KEY_TTL_DAYS} days. Switch execution mode to BYOK in General to route turns through your LLM key.`)
+    } else if (cleanByok || cleanSerp) {
+      setKeysNote(`Keys saved locally in this browser for ${API_KEY_TTL_DAYS} days (never stored on our servers).`)
     } else {
-      setKeysNote('Session API keys updated (held in memory only, never persisted).')
+      setKeysNote('Saved API keys cleared from this browser.')
     }
   }
 
@@ -297,25 +307,46 @@ export function CanvasSettingsDialog({
                     autoComplete="off"
                   />
                   <FieldDescription>
-                    Kept in browser memory for this session only; never saved to localStorage or server DB.
+                    Saved locally in this browser for {API_KEY_TTL_DAYS} days; never persisted in our server database.
                   </FieldDescription>
                 </Field>
                 <Field>
-                  <FieldLabel htmlFor="kc-canvas-serp-key">SerpApi Key (Optional Web Search)</FieldLabel>
+                  <FieldLabel htmlFor="kc-canvas-serp-key">SerpApi Key (Live Web Research)</FieldLabel>
                   <PasswordInput
                     id="kc-canvas-serp-key"
                     value={serpDraft}
                     onChange={(e) => setSerpDraft(e.target.value)}
-                    placeholder="Optional SerpApi key"
+                    placeholder="Paste your SerpApi key..."
                     autoComplete="off"
                   />
+                  <FieldDescription>
+                    Powers real-world app &amp; best-practice research in Discovery Canvas and Workspace chat. Saved in browser localStorage for {API_KEY_TTL_DAYS} days.
+                  </FieldDescription>
                 </Field>
               </FieldGroup>
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-muted-foreground">{keysNote || ''}</span>
-                <Button type="submit" size="sm">
-                  Save Session Keys
-                </Button>
+                <div className="flex items-center gap-2">
+                  {(byokDraft.trim() || serpDraft.trim()) && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        setByokDraft('')
+                        setSerpDraft('')
+                        setLlmByokKey(null)
+                        setSerpApiKey(null)
+                        setKeysNote('Saved API keys cleared from this browser.')
+                      }}
+                    >
+                      Clear Keys
+                    </Button>
+                  )}
+                  <Button type="submit" size="sm">
+                    Save Keys
+                  </Button>
+                </div>
               </div>
             </form>
           </TabsContent>

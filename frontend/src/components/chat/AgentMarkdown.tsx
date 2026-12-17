@@ -64,7 +64,7 @@ function renderTokenizedChildren(children: React.ReactNode, animate: boolean): R
   })
 }
 
-function buildComponents(animate: boolean): Components {
+function buildComponents(animate: boolean, allowMermaid: boolean): Components {
   return {
     h1: ({ node: _node, className, children, ...props }) => (
       <h2 className={cn('agent-md-section mt-5 text-[17px] font-semibold tracking-tight text-foreground first:mt-0', className)} {...props}>
@@ -182,9 +182,12 @@ function buildComponents(animate: boolean): Components {
       ) as React.ReactElement<{ className?: string; children?: React.ReactNode }> | undefined
       const language = /language-([\w+-]+)/.exec(codeEl?.props.className ?? '')?.[1] ?? ''
       const code = textOf(codeEl?.props.children ?? children).replace(/\n$/, '')
+      if (language.toLowerCase() === 'mermaid' && !allowMermaid) {
+        return null
+      }
       const codeBlock = <HighlightedCode code={code} language={language} />
       // While tokens stream the diagram source is incomplete, so render it once the answer settles.
-      if (language === 'mermaid' && !animate) {
+      if (language.toLowerCase() === 'mermaid' && !animate && allowMermaid) {
         return <MermaidDiagram code={code} fallback={codeBlock} />
       }
       return codeBlock
@@ -192,8 +195,10 @@ function buildComponents(animate: boolean): Components {
   }
 }
 
-const staticComponents = buildComponents(false)
-const animatedComponents = buildComponents(true)
+const staticComponents = buildComponents(false, true)
+const animatedComponents = buildComponents(true, true)
+const staticNoMermaidComponents = buildComponents(false, false)
+const animatedNoMermaidComponents = buildComponents(true, false)
 
 /**
  * Renders agent answers as GitHub-flavored Markdown. Raw HTML in model output is never
@@ -205,11 +210,13 @@ export function AgentMarkdown({
   content,
   className,
   animateTokens = false,
+  allowMermaid = true,
   onStreamComplete,
 }: {
   content: string
   className?: string
   animateTokens?: boolean
+  allowMermaid?: boolean
   onStreamComplete?: () => void
 }) {
   const tokens = React.useMemo(() => tokenizeText(content), [content])
@@ -266,7 +273,15 @@ export function AgentMarkdown({
     >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
-        components={shouldAnimate ? animatedComponents : staticComponents}
+        components={
+          allowMermaid
+            ? shouldAnimate
+              ? animatedComponents
+              : staticComponents
+            : shouldAnimate
+              ? animatedNoMermaidComponents
+              : staticNoMermaidComponents
+        }
       >
         {displayedContent}
       </ReactMarkdown>

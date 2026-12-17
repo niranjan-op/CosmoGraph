@@ -83,6 +83,7 @@ def build_chat_model(
     base_url: str | None = None,
     max_output_tokens: int | None = None,
     reasoning: bool = True,
+    reasoning_effort: Literal["low", "medium", "high"] | None = None,
     fallback_models: list[str] | None = None,
 ) -> BaseChatModel:
     """Instantiate a LangChain `BaseChatModel` for `spec`.
@@ -105,6 +106,8 @@ def build_chat_model(
         extra_body: dict[str, Any] = {}
         if not reasoning:
             extra_body["reasoning"] = {"enabled": False}
+        elif reasoning_effort is not None:
+            extra_body["reasoning"] = {"effort": reasoning_effort}
         if fallback_models:
             extra_body["models"] = list(fallback_models)  # OpenRouter provider-side fallback on 429
         if extra_body:
@@ -156,6 +159,7 @@ def chat_model_for_request(
     tier: Tier = "light",
     max_output_tokens: int | None = None,
     reasoning: bool = True,
+    reasoning_effort: Literal["low", "medium", "high"] | None = None,
 ) -> tuple[BaseChatModel, str]:
     """Build the request-scoped chat model and return `(chat_model, resolved_model_id)`.
 
@@ -186,6 +190,7 @@ def chat_model_for_request(
                     base_url=clean_base_url or settings.openrouter_base_url,
                     max_output_tokens=max_output_tokens,
                     reasoning=reasoning,
+                    reasoning_effort=reasoning_effort,
                 ),
                 model_id,
             )
@@ -212,7 +217,15 @@ def chat_model_for_request(
     else:
         spec = resolve_model(tier=tier, set_name=active_managed_set())
 
-    return build_chat_model(spec, max_output_tokens=max_output_tokens, reasoning=reasoning), spec.model
+    return (
+        build_chat_model(
+            spec,
+            max_output_tokens=max_output_tokens,
+            reasoning=reasoning,
+            reasoning_effort=reasoning_effort,
+        ),
+        spec.model,
+    )
 
 
 def extract_message_usage_tokens(msg: Any) -> tuple[int, int]:
