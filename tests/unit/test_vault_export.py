@@ -781,3 +781,44 @@ def test_serialize_job_row_strips_internal_storage_path():
     assert "storage_path" not in serialized["payload"]
     assert "storage_path" not in serialized["payload"]["result"]
     assert serialized["payload"]["result"]["files_ingested"] == 3
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_times_out_stalled_llm_and_falls_back_cleanly(monkeypatch):
+    import asyncio
+
+    from src.kc.modules.vault import exporter as vault_exporter
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    monkeypatch.setattr(vault_exporter, "VAULT_LLM_CALL_TIMEOUT_SECONDS", 0.05)
+
+    class HangingModel(ScriptedChatModel):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            await asyncio.sleep(5)
+            raise AssertionError("Should have timed out")
+
+    state = VaultProjectState(project_uuid="p1", name="Orbit", description="Desc")
+    analytics = {"lint": {"issues": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+    deterministic_agents = base_files["AGENTS.md"]
+
+    updated_files, ai_meta, warnings = await synthesize_ai_vault_files(
+        base_files,
+        state,
+        analytics,
+        session=None,
+        user_uuid="u1",
+        mode="byok",
+        model=HangingModel(responses=[]),
+    )
+
+    assert ai_meta["implementation_brief"] is False
+    assert ai_meta["custom_agents_md"] is False
+    assert updated_files["AGENTS.md"] == deterministic_agents
+    assert len(warnings) == 2
+    assert any("timed out" in w.lower() for w in warnings)

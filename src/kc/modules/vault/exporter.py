@@ -1113,8 +1113,9 @@ def package_vault_zip(root_folder: str, files: dict[str, str]) -> bytes:
     return buf.getvalue()
 
 
-MAX_BRIEF_CONTEXT_CHARS = 32_000
-MAX_AGENTS_CONTEXT_CHARS = 24_000
+MAX_BRIEF_CONTEXT_CHARS = 20_000
+MAX_AGENTS_CONTEXT_CHARS = 16_000
+VAULT_LLM_CALL_TIMEOUT_SECONDS = 75.0
 
 _BRIEF_SYSTEM_PROMPT = """\
 You are a senior principal software architect preparing an implementation-ready handoff document (`IMPLEMENTATION_BRIEF.md`) inside a Markdown Project State Vault (`kc.vault.v1`).
@@ -1254,8 +1255,9 @@ async def synthesize_ai_vault_files(
             model=model,
             byok_api_key=byok_api_key,
             base_url=base_url,
-            tier="medium",
+            tier="light",
             max_output_tokens=4096,
+            reasoning=False,
         )
 
     quota_event_uuids: list[str] = []
@@ -1302,14 +1304,17 @@ async def synthesize_ai_vault_files(
             await on_stage("synthesizing_brief")
         brief_ctx = _build_brief_synthesis_context(updated, state)
         try:
-            msg1 = await ainvoke_metered(
-                chat_model,
-                [
-                    SystemMessage(content=_BRIEF_SYSTEM_PROMPT),
-                    HumanMessage(content=brief_ctx),
-                ],
-                session=None,
-                meter_standalone=(mode == "managed" and session is None),
+            msg1 = await asyncio.wait_for(
+                ainvoke_metered(
+                    chat_model,
+                    [
+                        SystemMessage(content=_BRIEF_SYSTEM_PROMPT),
+                        HumanMessage(content=brief_ctx),
+                    ],
+                    session=None,
+                    meter_standalone=(mode == "managed" and session is None),
+                ),
+                timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
             )
             if quota_event_uuids:
                 quota_event_uuids.pop(0)
@@ -1331,6 +1336,11 @@ async def synthesize_ai_vault_files(
                 warnings.append("AI model returned an empty implementation brief; omitted IMPLEMENTATION_BRIEF.md.")
         except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
             raise
+        except TimeoutError:
+            logger.warning("Vault IMPLEMENTATION_BRIEF synthesis timed out after %.0fs", VAULT_LLM_CALL_TIMEOUT_SECONDS)
+            warnings.append(
+                f"IMPLEMENTATION_BRIEF.md synthesis timed out after {int(VAULT_LLM_CALL_TIMEOUT_SECONDS)}s; deterministic vault files are intact."
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Vault IMPLEMENTATION_BRIEF synthesis failed: %s", scrub_secrets(str(exc)))
             warnings.append(
@@ -1345,14 +1355,17 @@ async def synthesize_ai_vault_files(
             await on_stage("synthesizing_agents_md")
         agents_ctx = _build_agents_synthesis_context(updated, state, brief_md)
         try:
-            msg2 = await ainvoke_metered(
-                chat_model,
-                [
-                    SystemMessage(content=_AGENTS_SYSTEM_PROMPT),
-                    HumanMessage(content=agents_ctx),
-                ],
-                session=None,
-                meter_standalone=(mode == "managed" and session is None),
+            msg2 = await asyncio.wait_for(
+                ainvoke_metered(
+                    chat_model,
+                    [
+                        SystemMessage(content=_AGENTS_SYSTEM_PROMPT),
+                        HumanMessage(content=agents_ctx),
+                    ],
+                    session=None,
+                    meter_standalone=(mode == "managed" and session is None),
+                ),
+                timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
             )
             if quota_event_uuids:
                 quota_event_uuids.pop(0)
@@ -1373,6 +1386,11 @@ async def synthesize_ai_vault_files(
                 warnings.append("AI model returned an empty AGENTS.md; kept deterministic AGENTS.md template.")
         except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
             raise
+        except TimeoutError:
+            logger.warning("Vault custom AGENTS.md synthesis timed out after %.0fs", VAULT_LLM_CALL_TIMEOUT_SECONDS)
+            warnings.append(
+                f"Custom AGENTS.md synthesis timed out after {int(VAULT_LLM_CALL_TIMEOUT_SECONDS)}s; kept deterministic AGENTS.md template."
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Vault custom AGENTS.md synthesis failed: %s", scrub_secrets(str(exc)))
             warnings.append(
