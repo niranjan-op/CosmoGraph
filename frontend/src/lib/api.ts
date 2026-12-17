@@ -2157,5 +2157,198 @@ export async function addArtifactToKbApi(
   )
 }
 
+// ---------------------------------------------------------------------------
+// Project State Vault (Export, Import & Preset Generator Prompt — kc.vault.v1)
+// ---------------------------------------------------------------------------
+
+export interface VaultGeneratorPromptRecord {
+  schema: string
+  title: string
+  prompt: string
+}
+
+export interface VaultExportResultRecord {
+  filename: string
+  size_bytes: number
+  file_count: number
+  ai_synthesized?: {
+    implementation_brief?: boolean
+    custom_agents_md?: boolean
+    model?: string | null
+  }
+  stats?: {
+    node_count?: number
+    edge_count?: number
+    lint_issue_count?: number
+    document_count?: number
+    diagram_count?: number
+    artifact_count?: number
+    research_count?: number
+    conversation_count?: number
+  }
+  warnings?: string[]
+}
+
+export interface VaultExportJobStatus {
+  job_id: string
+  project_uuid?: string
+  type?: 'vault_export'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'dead' | 'cancelled'
+  stage: string
+  stage_label: string
+  progress: number
+  include_ai_synthesis?: boolean
+  error?: string | null
+  result?: VaultExportResultRecord | null
+  created_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export interface VaultImportResultRecord {
+  vault_kind: 'kc_vault_v1' | 'markdown_vault'
+  files_ingested: number
+  files_skipped: number
+  nodes_merged: number
+  edges_merged: number
+  artifacts_restored: number
+  warnings?: string[]
+}
+
+export interface VaultImportJobStatus {
+  job_id: string
+  project_uuid?: string
+  type?: 'vault_import'
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'dead' | 'cancelled'
+  stage: string
+  stage_label: string
+  progress: number
+  error?: string | null
+  result?: VaultImportResultRecord | null
+  created_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export async function fetchVaultGeneratorPromptApi(
+  idToken: string,
+): Promise<VaultGeneratorPromptRecord> {
+  const res = await fetch(`${API_BASE_URL}/vault/generator-prompt`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<VaultGeneratorPromptRecord>(
+    res,
+    'Failed to load vault generator prompt',
+  )
+}
+
+export async function startProjectVaultExportApi(
+  idToken: string,
+  projectUuid: string,
+  options: {
+    include_ai_synthesis: boolean
+    include_research: boolean
+    include_conversations: boolean
+    mode?: 'managed' | 'byok'
+    model?: string | null
+    base_url?: string | null
+    byokKey?: string | null
+  },
+): Promise<VaultExportJobStatus> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/exports/vault`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      json: true,
+      byokKey: options.byokKey,
+    }),
+    body: JSON.stringify({
+      include_ai_synthesis: options.include_ai_synthesis,
+      include_research: options.include_research,
+      include_conversations: options.include_conversations,
+      mode: options.mode ?? 'managed',
+      model: options.model ?? undefined,
+      base_url: options.base_url ?? undefined,
+    }),
+  })
+  return readApiResponse<VaultExportJobStatus>(res, 'Failed to start project vault export')
+}
+
+export async function fetchProjectVaultExportStatusApi(
+  idToken: string,
+  projectUuid: string,
+  jobId: string,
+): Promise<VaultExportJobStatus> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/exports/vault/${jobId}`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<VaultExportJobStatus>(res, 'Failed to check vault export status')
+}
+
+export async function downloadProjectVaultApi(
+  idToken: string,
+  projectUuid: string,
+  jobId: string,
+): Promise<ExportedFile> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/exports/vault/${jobId}/download`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  if (!res.ok) {
+    await readApiResponse<never>(res, 'Failed to download project vault archive')
+  }
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const match = /filename="([^"]+)"/.exec(disposition)
+  return {
+    blob: await res.blob(),
+    filename: match?.[1] ?? 'project-vault.zip',
+  }
+}
+
+export async function startProjectVaultImportApi(
+  idToken: string,
+  projectUuid: string,
+  file: File,
+  options?: {
+    mode?: 'managed' | 'byok'
+    model?: string | null
+    base_url?: string | null
+    byokKey?: string | null
+  },
+): Promise<VaultImportJobStatus> {
+  const formData = new FormData()
+  formData.append('file', file)
+  if (options?.mode) formData.append('mode', options.mode)
+  if (options?.model) formData.append('model', options.model)
+  if (options?.base_url) formData.append('base_url', options.base_url)
+
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/imports/vault`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, {
+      byokKey: options?.byokKey,
+    }),
+    body: formData,
+  })
+  return readApiResponse<VaultImportJobStatus>(res, 'Failed to start project vault import')
+}
+
+export async function fetchProjectVaultImportStatusApi(
+  idToken: string,
+  projectUuid: string,
+  jobId: string,
+): Promise<VaultImportJobStatus> {
+  const res = await fetch(
+    `${API_BASE_URL}/projects/${projectUuid}/imports/vault/${jobId}`,
+    {
+      headers: buildRuntimeHeaders(idToken),
+    },
+  )
+  return readApiResponse<VaultImportJobStatus>(res, 'Failed to check vault import status')
+}
+
 
 
