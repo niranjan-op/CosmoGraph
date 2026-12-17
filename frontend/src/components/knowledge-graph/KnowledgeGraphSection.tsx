@@ -12,7 +12,11 @@ import {
 } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
-import { fetchProjectGraphApi, getEffectiveIdToken } from '@/lib/api'
+import {
+  fetchProjectGraphApi,
+  getEffectiveIdToken,
+  type ProjectGraphRecord,
+} from '@/lib/api'
 import { cn } from '@/lib/utils'
 import {
   DEFAULT_PITCH_3D,
@@ -104,6 +108,48 @@ function getInitialReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+const GRAPH_CACHE_TTL_MS = 5 * 60 * 1000
+const GRAPH_SESSION_KEY_PREFIX = 'kc_graph_cache_v1:'
+
+interface CachedGraphEntry {
+  record: ProjectGraphRecord
+  fetchedAt: number
+}
+
+const memoryGraphCache = new Map<string, CachedGraphEntry>()
+
+function readCachedGraph(projectId: string): CachedGraphEntry | null {
+  const inMem = memoryGraphCache.get(projectId)
+  if (inMem) return inMem
+  if (typeof window === 'undefined') return null
+  try {
+    const raw = window.sessionStorage.getItem(`${GRAPH_SESSION_KEY_PREFIX}${projectId}`)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CachedGraphEntry
+    if (parsed && parsed.record && Array.isArray(parsed.record.nodes) && typeof parsed.fetchedAt === 'number') {
+      memoryGraphCache.set(projectId, parsed)
+      return parsed
+    }
+  } catch {
+    // ignore storage read errors
+  }
+  return null
+}
+
+function writeCachedGraph(projectId: string, record: ProjectGraphRecord): void {
+  const entry: CachedGraphEntry = { record, fetchedAt: Date.now() }
+  memoryGraphCache.set(projectId, entry)
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(
+      `${GRAPH_SESSION_KEY_PREFIX}${projectId}`,
+      JSON.stringify(entry),
+    )
+  } catch {
+    // ignore quota errors for very large graphs
+  }
+}
+
 export function KnowledgeGraphSection({
   projectId,
   idToken,
@@ -113,9 +159,16 @@ export function KnowledgeGraphSection({
   onExpandedChange,
   onInspectDocument,
 }: KnowledgeGraphSectionProps): React.ReactElement {
+  // Hydrate immediately from client cache when switching back to a project so we never blank out or rebuild from scratch.
+  const initialCached = useMemo(
+    () => (projectId ? readCachedGraph(projectId) : null),
+    [projectId],
+  )
   // Remote data state
-  const [graph, setGraph] = useState<BuiltKnowledgeGraph | null>(null)
-  const [initialLoading, setInitialLoading] = useState(true)
+  const [graph, setGraph] = useState<BuiltKnowledgeGraph | null>(() =>
+    initialCached ? buildKnowledgeGraph(initialCached.record) : null,
+  )
+  const [initialLoading, setInitialLoading] = useState(!initialCached)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [manualRefreshTick, setManualRefreshTick] = useState(0)
@@ -269,7 +322,9 @@ export function KnowledgeGraphSection({
     dirtyRef.current = true
   }, [autoSpin])
 
-  const hasLoadedProjectRef = useRef<string | null>(null)
+  const hasLoadedProjectRef = useRef<string | null>(
+    initialCached ? projectId : null,
+  )
   const fetchSeqRef = useRef(0)
 
   const effectiveToken = useMemo(() => getEffectiveIdToken(idToken), [idToken])
@@ -396,13 +451,34 @@ export function KnowledgeGraphSection({
     }
 
     const reqId = ++fetchSeqRef.current
+    const cached = readCachedGraph(projectId)
+    const isForcedRefresh = refreshNonce > 0 || manualRefreshTick > 0
+    const cacheIsFresh =
+      cached !== null && Date.now() - cached.fetchedAt < GRAPH_CACHE_TTL_MS
 
     const loadGraph = async (): Promise<void> => {
       await Promise.resolve()
       if (fetchSeqRef.current !== reqId) return
 
       const isFirstLoadForProject = hasLoadedProjectRef.current !== projectId
-      if (isFirstLoadForProject) {
+      if (isFirstLoadForProject && cached) {
+        const hydrated = buildKnowledgeGraph(cached.record)
+        hasLoadedProjectRef.current = projectId
+        setGraph(hydrated)
+        setInitialLoading(false)
+        setError(null)
+        if (!isForcedRefresh && cacheIsFresh) {
+          setRefreshing(false)
+          return
+        }
+      } else if (!isFirstLoadForProject && !isForcedRefresh && cacheIsFresh) {
+        setInitialLoading(false)
+        setRefreshing(false)
+        setError(null)
+        return
+      }
+
+      if (isFirstLoadForProject && !cached) {
         setInitialLoading(true)
         setGraph(null)
         selectedIdRef.current = null
@@ -421,6 +497,7 @@ export function KnowledgeGraphSection({
       try {
         const record = await fetchProjectGraphApi(effectiveToken, projectId)
         if (fetchSeqRef.current !== reqId) return
+        writeCachedGraph(projectId, record)
         const built = buildKnowledgeGraph(record)
         hasLoadedProjectRef.current = projectId
         setGraph(built)
@@ -435,12 +512,14 @@ export function KnowledgeGraphSection({
         }
       } catch (err) {
         if (fetchSeqRef.current !== reqId) return
-        setFullscreen(false)
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to load the project knowledge graph.',
-        )
+        if (!cached) {
+          setFullscreen(false)
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to load the project knowledge graph.',
+          )
+        }
       } finally {
         if (fetchSeqRef.current === reqId) {
           setInitialLoading(false)
