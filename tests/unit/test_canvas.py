@@ -2258,3 +2258,135 @@ async def test_canvas_turn_manager_buffers_replays_and_cancels():
     assert cancelled is not None
     assert handle_2.status == "cancelled"
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_canvas_history_avoids_ai_message_poisoning_and_recovers_missing_diagram():
+    """Verify:
+    1) `_build_turn_messages` serializes prior chat turns into a transcript SystemMessage
+       (zero raw plain-text `AIMessage` turns that cause Nemotron VL to emit `{"reply": "..."}`).
+    2) `DiagramSpec` coerces `add`/`edit`/edge-only patches into `patch_active`.
+    3) If a streaming LLM still drops structured keys after `"reply"`, the recovery pass
+       synthesizes the promised `diagram` patch so the board actually updates.
+    """
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import (
+        DiagramSpec,
+        _build_turn_messages,
+        run_single_pass_discovery_llm,
+    )
+
+    # 1. History stays in transcript SystemMessage — no raw AIMessage turns
+    msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Secure Notes",
+        boards=[],
+        active_board={
+            "board_uuid": "b1",
+            "title": "User Journey",
+            "diagram_kind": "flowchart",
+            "semantic_index_json": {
+                "direction": "LR",
+                "frames": [{"id": "f1", "label": "1. Capture"}],
+                "nodes": [{"id": "create_note", "label": "Create note", "kind": "process", "group_id": "f1"}],
+                "edges": [],
+            },
+        },
+        dossier=AgileDiscoveryDossier(vision="Secure notes app"),
+        digest=None,
+        existing_graph_nodes=[],
+        recent_messages=[
+            {"type": "human", "status": "answered", "content": "Add vault structure"},
+            {"type": "ai", "status": "answered", "content": "Board updated — vaults added."},
+        ],
+        user_content="Add vault to the canvas",
+        clean_query="Add vault to the canvas",
+        effort="medium",
+    )
+    assert not any(isinstance(m, AIMessage) for m in msgs)
+    assert any("Add vault structure" in str(m.content) and "Board updated" in str(m.content) for m in msgs)
+
+    # 2. DiagramSpec coerces synonyms and edge-only mutations
+    add_spec = DiagramSpec.model_validate(
+        {"action": "add", "nodes": [{"id": "vault", "label": "Optional Vault", "kind": "store"}]}
+    )
+    assert add_spec.action == "patch_active"
+    edge_only_spec = DiagramSpec.model_validate(
+        {"action": "none", "edges": [{"id": "e1", "source": "create_note", "target": "vault", "label": "saves"}]}
+    )
+    assert edge_only_spec.action == "patch_active"
+
+    # 3. Streaming model returns reply-only JSON -> recovery pass populates diagram
+    class ReplyOnlyThenRecoverModel:
+        async def astream(self, _messages):
+            yield AIMessage(content='{"reply": "Board updated — added Optional Vault."}')
+
+        async def ainvoke(self, _messages):
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "diagram": {
+                            "action": "patch_active",
+                            "direction": "LR",
+                            "frames": [{"id": "f1", "label": "1. Capture"}],
+                            "nodes": [
+                                {"id": "create_note", "label": "Create note", "kind": "process", "group_id": "f1"},
+                                {"id": "vault", "label": "Optional Vault", "kind": "store", "group_id": "f1"},
+                            ],
+                            "edges": [
+                                {"id": "e_vault", "source": "create_note", "target": "vault", "label": "locks into"}
+                            ],
+                        },
+                        "questions": [],
+                    }
+                )
+            )
+
+    streamed: list[str] = []
+
+    async def _on_delta(d: str) -> None:
+        streamed.append(d)
+
+    async def _fake_ainvoke_metered(mdl, m, session=None):
+        return await mdl.ainvoke(m)
+
+    with (
+        patch("src.kc.modules.canvas.turn_engine.assert_not_shutdown_sync", lambda: None),
+        patch("src.kc.modules.canvas.turn_engine.consume_global_resource", new=AsyncMock(return_value=None)),
+        patch(
+            "src.kc.modules.canvas.turn_engine.ainvoke_metered",
+            new=AsyncMock(side_effect=_fake_ainvoke_metered),
+        ),
+    ):
+        out, _, _, did_stream = await run_single_pass_discovery_llm(
+            session=None,  # type: ignore[arg-type]
+            chat_model=ReplyOnlyThenRecoverModel(),
+            phase="inception",
+            project_name="Secure Notes",
+            boards=[],
+            active_board={
+                "board_uuid": "b1",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "semantic_index_json": {
+                    "direction": "LR",
+                    "frames": [{"id": "f1", "label": "1. Capture"}],
+                    "nodes": [{"id": "create_note", "label": "Create note", "kind": "process", "group_id": "f1"}],
+                    "edges": [],
+                },
+            },
+            dossier=AgileDiscoveryDossier(vision="Secure notes app"),
+            digest=None,
+            recent_messages=[],
+            user_content="Add optional password vaults",
+            clean_query="Add optional password vaults",
+            effort="medium",
+            on_reply_delta=_on_delta,
+        )
+
+    assert did_stream is True
+    assert "Optional Vault" in out.reply
+    assert out.diagram is not None
+    assert out.diagram.action == "patch_active"
+    assert any(n.id == "vault" for n in out.diagram.nodes)
+

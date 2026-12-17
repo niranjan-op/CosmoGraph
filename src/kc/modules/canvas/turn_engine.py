@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 import openai
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import text
@@ -451,10 +451,24 @@ class DiagramSpec(BaseModel):
             return {}
         d = dict(data)
         raw_action = str(d.get("action") or d.get("board_action") or "").strip().lower()
-        has_nodes = bool(d.get("nodes") or d.get("upsert_nodes") or d.get("remove_ids"))
+        has_mutations = bool(
+            d.get("nodes")
+            or d.get("upsert_nodes")
+            or d.get("edges")
+            or d.get("upsert_edges")
+            or d.get("frames")
+            or d.get("upsert_frames")
+            or d.get("remove_ids")
+        )
         if "create" in raw_action:
             d["action"] = "create_board"
-        elif "patch" in raw_action or "update" in raw_action or (not raw_action and has_nodes):
+        elif (
+            has_mutations
+            or any(
+                kw in raw_action
+                for kw in ("patch", "update", "add", "edit", "modify", "upsert", "append", "replace", "remove", "delete", "redraw")
+            )
+        ):
             d["action"] = "patch_active"
         else:
             d["action"] = "none"
@@ -609,8 +623,10 @@ PHASE BOUNDARY:
   - Emit a `tradeoff` card (2–3 concrete options with `pros`, `cons`, `cost_tier`, `recommended`) or an `inspiration` card using ONLY verified URLs from `curated_ui_references` or `live_web_results`.
   - Set `readiness_nudge: "mark_vault_ready"` ONLY once (`vault_ready` is false) after architecture, storage/sync, auth, deployment, and UI direction are agreed.
 
-EXCALIDRAW DIAGRAM RULES (ALWAYS DRAW ON TURN 1 / EMPTY BOARD):
+EXCALIDRAW DIAGRAM RULES (ALWAYS DRAW & KEEP SYNCED WITH CHAT):
 - If `active_board.node_count == 0`, ALWAYS populate `diagram` (`action: "patch_active"`) with a crisp 6–9 node Walking Skeleton — NEVER delay drawing! Use `"create_board"` only for a genuinely distinct view (e.g. Architecture / Deployment).
+- **NEVER CLAIM AN UNAPPLIED EDIT:** NEVER write in `reply` that you added, updated, renamed, connected, or removed something on the board unless you ACTUALLY emit `"diagram": {"action": "patch_active", ...}` with those concrete `nodes`, `edges`, `frames`, or `remove_ids` in THIS SAME JSON response.
+- **ALWAYS PATCH WHEN USER REQUESTS OR INTRODUCES FEATURES:** Whenever the user asks to add, edit, connect, rename, or remove anything on the canvas—or agrees to new product capabilities/flows—ALWAYS emit `"diagram": {"action": "patch_active", ...}` with the new/updated nodes assigned to valid `group_id` frames and `edges` connecting them into existing node `id`s from `active_board.semantic_index`.
 - **Widescreen `"LR"` Stage Columns:** ALWAYS use `direction: "LR"` with **2 to 3 named `frames`** (e.g. `1. Entry & Capture`, `2. Organize & Find`, `3. Sync & Share`) and assign EVERY node a valid `group_id`.
 - **Node Variety & Crisp Copy:** Use at least 3 distinct `kind` values (`actor`, `process`, `decision` ending with `?` + labeled branches, `store`, `external`, `module`, `runtime`). Labels 2–5 words (max 36 chars); edge labels 1–3 words. Reuse existing `node.id` values when patching.
 
@@ -781,14 +797,30 @@ def _build_turn_messages(
         SystemMessage(content=DISCOVERY_ARCHITECT_SYSTEM_PROMPT),
         SystemMessage(content=f"Session context:\n{json.dumps(context_blob, separators=(',', ':'))}"),
     ]
+    # Include recent conversation history inside a transcript SystemMessage rather than raw
+    # plain-text AIMessage turns. Passing prior assistant turns as plain prose (without the full
+    # JSON schema) causes JSON-mode models like Nemotron VL to imitate plain-text replies and emit
+    # degenerate `{"reply": "..."}` objects missing `diagram`, `questions`, and `dossier_patch`.
+    transcript_lines: list[str] = []
     for msg in recent_messages[-8:]:
         body = str(msg.get("content") or "").strip()
         if not body:
             continue
         if msg.get("type") == "human":
-            messages.append(HumanMessage(content=body[:1200]))
+            transcript_lines.append(f"User: {body[:1000]}")
         elif msg.get("status") == "answered":
-            messages.append(AIMessage(content=body[:1200]))
+            transcript_lines.append(f"Architect: {body[:1000]}")
+    if transcript_lines:
+        messages.append(
+            SystemMessage(
+                content=(
+                    "Recent conversation transcript (for context only — your response MUST still be "
+                    "the complete JSON object with `reply`, `questions`, `diagram`, `dossier_patch`, "
+                    "and `graph_updates`):\n"
+                    + "\n\n".join(transcript_lines)
+                )
+            )
+        )
 
     if research_brief and (research_brief.get("tasks") or research_brief.get("sources")):
         research_payload = {
@@ -1027,6 +1059,46 @@ async def run_single_pass_discovery_llm(
                 raise
 
     reply_md, parsed = split_reply_and_canvas_json(raw_text)
+
+    # Safety net: if a real LLM returned a degenerate `{"reply": "..."}` (or plain prose)
+    # omitting ALL structured keys (`diagram`, `questions`, `dossier_patch`, `graph_updates`),
+    # run ONE fast structured-only synthesis pass so claimed board updates are never silently dropped.
+    has_structured_keys = isinstance(parsed, dict) and any(
+        k in parsed for k in ("diagram", "questions", "dossier_patch", "graph_updates", "card")
+    )
+    if not has_structured_keys and (reply_md or raw_text) and _supports_live_streaming(chat_model):
+        logger.warning(
+            "Canvas LLM omitted structured JSON keys (parsed keys=%s); running structured patch recovery pass",
+            list(parsed.keys()) if isinstance(parsed, dict) else [],
+        )
+        try:
+            recovery_messages = [
+                *messages,
+                SystemMessage(
+                    content=(
+                        "Your previous response only produced prose and omitted the structured JSON fields. "
+                        f"Here is the reply already shown to the user:\n{(reply_md or raw_text)[:1500]}\n\n"
+                        "Now return ONLY ONE valid JSON object containing `questions`, `diagram`, `card`, "
+                        "`dossier_patch`, `graph_updates`, and `readiness_nudge` that faithfully executes "
+                        "every board addition/edit promised in that reply and requested by the user. "
+                        "If the user or reply mentions adding/changing anything on the board, you MUST emit "
+                        "`diagram` with `action: \"patch_active\"`, valid `frames`, `nodes` (with `group_id`), "
+                        "and `edges` connecting into existing nodes from `active_board.semantic_index`."
+                    )
+                ),
+            ]
+            rec_msg = await ainvoke_metered(active_model, recovery_messages, session=session)
+            ri, ro = extract_message_usage_tokens(rec_msg)
+            in_tok += ri
+            out_tok += ro
+            _, rec_parsed = split_reply_and_canvas_json(message_text(rec_msg))
+            if isinstance(rec_parsed, dict) and any(
+                k in rec_parsed for k in ("diagram", "questions", "dossier_patch", "graph_updates", "card")
+            ):
+                parsed = {**rec_parsed, "reply": reply_md or str(parsed.get("reply") or "").strip()}
+        except Exception as rec_exc:  # noqa: BLE001
+            logger.warning("Canvas structured patch recovery pass failed (non-fatal): %s", rec_exc)
+
     if parsed:
         merged_payload = {**parsed, "reply": reply_md or str(parsed.get("reply") or "").strip()}
         output = DiscoveryTurnOutput.model_validate(merged_payload)
@@ -1167,7 +1239,9 @@ async def persist_and_emit_diagram(
     on_emit: Callable[[str, dict[str, Any]], Awaitable[None]],
 ) -> dict[str, Any] | None:
     """Deterministically normalize, auto-frame, commit to Postgres, and emit SSE events for a diagram."""
-    if diagram.action == "none" or (not diagram.nodes and not diagram.remove_ids):
+    if diagram.action == "none" or (
+        not diagram.nodes and not diagram.edges and not diagram.frames and not diagram.remove_ids
+    ):
         return None
 
     create_new = diagram.action == "create_board" or active_board is None
