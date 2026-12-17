@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
 import {
   createUserWithEmailAndPassword,
-  onAuthStateChanged,
+  onIdTokenChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -15,7 +15,7 @@ import {
   hasProductionFirebaseConfig,
 } from './firebase'
 import { generateDeviceId, getDeviceId, setDeviceIdStorage } from './device'
-import { checkBackendHealth, startDeviceSession } from './api'
+import { checkBackendHealth, isJwtExpired, startDeviceSession } from './api'
 
 export interface WorkspaceUser {
   uid: string
@@ -168,6 +168,13 @@ export function AuthProvider({
       if (parsed.mode === 'demo' && !parsed.idToken.startsWith('dev:')) {
         return buildLocalDevUser(parsed.email, parsed.displayName, parsed.uid)
       }
+      // Do not hydrate an expired Firebase JWT from localStorage; wait for onIdTokenChanged to mint a fresh one.
+      if (
+        (parsed.mode === 'firebase' || parsed.mode === 'emulator') &&
+        isJwtExpired(parsed.idToken)
+      ) {
+        return null
+      }
       return parsed
     } catch {
       return null
@@ -201,35 +208,69 @@ export function AuthProvider({
 
     let mounted = true
     const auth = getFirebaseAuth()
-    const unsubscribe = onAuthStateChanged(auth, async (fbUser: User | null) => {
+
+    const syncFirebaseUser = async (
+      fbUser: User,
+      forceRefresh = false,
+    ): Promise<void> => {
+      try {
+        let token = await fbUser.getIdToken(forceRefresh)
+        if (!forceRefresh && isJwtExpired(token)) {
+          token = await fbUser.getIdToken(true)
+        }
+        if (!mounted) return
+        const nextUser: WorkspaceUser = {
+          uid: fbUser.uid,
+          email: fbUser.email || 'engineer@cosmograph.local',
+          displayName:
+            fbUser.displayName ||
+            formatDisplayNameFromEmail(fbUser.email || 'Project Engineer'),
+          mode: hasProductionFirebaseConfig() ? 'firebase' : 'emulator',
+          idToken: token,
+        }
+        setUser(nextUser)
+        window.localStorage.setItem(
+          DEMO_SESSION_KEY,
+          JSON.stringify(nextUser),
+        )
+      } catch {
+        // ignore token refresh error if offline / emulator stopped
+      }
+    }
+
+    const unsubscribe = onIdTokenChanged(auth, async (fbUser: User | null) => {
       if (!mounted) return
       if (fbUser) {
-        try {
-          const token = await fbUser.getIdToken()
-          const nextUser: WorkspaceUser = {
-            uid: fbUser.uid,
-            email: fbUser.email || 'engineer@cosmograph.local',
-            displayName:
-              fbUser.displayName ||
-              formatDisplayNameFromEmail(fbUser.email || 'Project Engineer'),
-            mode: hasProductionFirebaseConfig() ? 'firebase' : 'emulator',
-            idToken: token,
-          }
-          setUser(nextUser)
-          window.localStorage.setItem(
-            DEMO_SESSION_KEY,
-            JSON.stringify(nextUser),
-          )
-        } catch {
-          // ignore token refresh error if emulator went offline
+        await syncFirebaseUser(fbUser)
+      }
+      if (mounted) {
+        setLoading(false)
+      }
+    })
+
+    // Firebase ID tokens expire after 1 hour; proactively refresh every 45m and on tab focus.
+    const refreshIfSignedIn = (): void => {
+      const current = auth.currentUser
+      if (current) {
+        void syncFirebaseUser(current, true)
+      }
+    }
+    const refreshTimer = window.setInterval(refreshIfSignedIn, 45 * 60 * 1000)
+    const handleVisibility = (): void => {
+      if (document.visibilityState === 'visible') {
+        const current = auth.currentUser
+        if (current) {
+          void syncFirebaseUser(current, false)
         }
       }
-      setLoading(false)
-    })
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
 
     return () => {
       mounted = false
       unsubscribe()
+      window.clearInterval(refreshTimer)
+      document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [])
 

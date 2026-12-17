@@ -344,9 +344,31 @@ export class ApiError extends Error {
 const DEFAULT_LOCAL_DEV_TOKEN =
   'dev:dev_user_1:niranjan@cosmograph.local:Niranjan Gadgil'
 
+/**
+ * Return true if `token` is a standard JWT whose `exp` claim is expired (or within `skewSeconds` of expiring).
+ * Non-JWT tokens (such as local `dev:` tokens) return false.
+ */
+export function isJwtExpired(token: string, skewSeconds = 60): boolean {
+  if (!token || token.startsWith('dev:')) return false
+  const parts = token.split('.')
+  if (parts.length !== 3) return false
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=')
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown }
+    if (typeof payload.exp !== 'number') return false
+    return Date.now() / 1000 >= payload.exp - skewSeconds
+  } catch {
+    return false
+  }
+}
+
 export function getEffectiveIdToken(idToken?: string | null): string {
   if (idToken && idToken.trim()) {
-    return idToken.trim()
+    const cleaned = idToken.trim()
+    if (!isJwtExpired(cleaned)) {
+      return cleaned
+    }
   }
   if (typeof window !== 'undefined') {
     try {
@@ -354,7 +376,10 @@ export function getEffectiveIdToken(idToken?: string | null): string {
       if (saved) {
         const parsed = JSON.parse(saved) as { idToken?: string }
         if (parsed.idToken && parsed.idToken.trim()) {
-          return parsed.idToken.trim()
+          const cleaned = parsed.idToken.trim()
+          if (!isJwtExpired(cleaned)) {
+            return cleaned
+          }
         }
       }
     } catch {
