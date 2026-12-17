@@ -24,6 +24,7 @@ from src.kc.modules.usage.budget import (
     trip_circuit_breaker,
     usd_to_micros,
 )
+from src.kc.modules.vault.jobs import run_vault_export_job, run_vault_import_job
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,8 @@ HANDLERS = {
     "ingest": _run_ingest,
     "research": run_research_job,
     "artifact": run_artifact_job,
+    "vault_export": run_vault_export_job,
+    "vault_import": run_vault_import_job,
 }
 
 

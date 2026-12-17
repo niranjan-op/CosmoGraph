@@ -362,7 +362,8 @@ async def collect_project_vault_state(
                 title, md = build_research_report_markdown(
                     run_payload, variant="clean", include_references=True
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Skipping research report %s in vault export: %s", r.get("run_uuid"), exc)
                 continue
             research_reports.append(
                 {
@@ -618,8 +619,10 @@ def _render_deterministic_agents_md(
         "",
         f"# AGENTS.md — {proj_name}",
         "",
-        "This folder is a compressed, machine-readable **CosmoGraph Project State Vault** (`kc.vault.v1`). "
-        "Follow progressive disclosure: do not ingest every file at once—start with the orientation files below and follow relative links on demand.",
+        (
+            "This folder is a compressed, machine-readable **CosmoGraph Project State Vault** (`kc.vault.v1`). "
+            "Follow progressive disclosure: do not ingest every file at once—start with the orientation files below and follow relative links on demand."
+        ),
         "",
     ]
     if proj_desc:
@@ -1276,8 +1279,8 @@ async def synthesize_ai_vault_files(
         if hasattr(session, "commit"):
             try:
                 await session.commit()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Vault synthesis quota refund commit skipped: %s", scrub_secrets(str(exc)))
 
     brief_ok = False
     agents_ok = False

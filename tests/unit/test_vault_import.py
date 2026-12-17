@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from src.kc.modules.vault.exporter import VaultProjectState, package_vault_zip, render_deterministic_vault
+from src.kc.modules.vault.exporter import (
+    VaultProjectState,
+    package_vault_zip,
+    render_deterministic_vault,
+)
 from src.kc.modules.vault.importer import (
     VaultArchiveError,
     import_project_vault,
@@ -179,3 +183,133 @@ async def test_kc_vault_roundtrip_import_is_idempotent_on_reimport():
     assert second["files_ingested"] == 0
     assert second["files_skipped"] == first["files_ingested"]
     assert second["artifacts_restored"] == 0
+
+
+def test_vault_import_routes_enforce_write_rbac_zip_validation_and_status(monkeypatch):
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    import main
+    from src.kc.core.auth import get_current_user
+    from src.kc.core.db import get_session
+    from src.kc.modules.usage import budget
+
+    project_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    state: dict = {"role": "view", "uploaded_paths": []}
+
+    class _FakeRowMappings:
+        def __init__(self, row):
+            self._row = row
+
+        def first(self):
+            return self._row
+
+    class _FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def mappings(self):
+            return _FakeRowMappings(self._row)
+
+    class _FakeSession:
+        async def execute(self, stmt, params=None):
+            return _FakeResult(
+                {
+                    "job_id": job_id,
+                    "project_uuid": project_id,
+                    "type": "vault_import",
+                    "status": "succeeded",
+                    "stage": "ready",
+                    "error": None,
+                    "payload": {
+                        "storage_path": f"imports/{project_id}/u1/upload.zip",
+                        "result": {
+                            "vault_kind": "kc_vault_v1",
+                            "files_ingested": 5,
+                            "files_skipped": 0,
+                            "nodes_merged": 4,
+                            "edges_merged": 3,
+                            "artifacts_restored": 1,
+                            "warnings": [],
+                        },
+                    },
+                    "created_at": None,
+                    "started_at": None,
+                    "finished_at": None,
+                }
+            )
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    async def fake_member(_session, *, project_uuid, user_uuid, require_write=False):
+        if require_write and state["role"] == "view":
+            raise main.HTTPException(403, "Write permission required")
+        return state["role"]
+
+    async def fake_upload_bytes(data: bytes, content_type: str, path: str) -> None:
+        state["uploaded_paths"].append(path)
+
+    async def fake_enqueue(_session, *, project_uuid, user_uuid, job_type, payload, **_kw):
+        assert job_type == "vault_import"
+        return job_id
+
+    async def fake_consume(*_args, **_kwargs):
+        return None
+
+    async def override_user():
+        return {"user_uuid": str(uuid.uuid4())}
+
+    async def override_session():
+        yield _FakeSession()
+
+    monkeypatch.setattr(main, "_ensure_member", fake_member)
+    monkeypatch.setattr(main, "upload_bytes", fake_upload_bytes)
+    monkeypatch.setattr(main, "enqueue_job", fake_enqueue)
+    monkeypatch.setattr(main, "launch_detached_vault_import_job", lambda **_kw: None)
+    monkeypatch.setattr(budget, "consume_global_resource", fake_consume)
+    monkeypatch.setattr(main, "consume_global_resource", fake_consume)
+    main.app.dependency_overrides[get_current_user] = override_user
+    main.app.dependency_overrides[get_session] = override_session
+    try:
+        client = TestClient(main.app)
+        valid_zip = _make_zip({"vault/AGENTS.md": "# Guide"})
+
+        # Viewer gets 403
+        r_view = client.post(
+            f"/projects/{project_id}/imports/vault",
+            files={"file": ("vault.zip", valid_zip, "application/zip")},
+        )
+        assert r_view.status_code == 403
+
+        # Editor uploading non-zip gets 400
+        state["role"] = "edit"
+        r_bad = client.post(
+            f"/projects/{project_id}/imports/vault",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert r_bad.status_code == 400
+
+        # Editor uploading valid zip gets 202
+        r_ok = client.post(
+            f"/projects/{project_id}/imports/vault",
+            files={"file": ("vault.zip", valid_zip, "application/zip")},
+        )
+        assert r_ok.status_code == 202
+        assert r_ok.json()["job_id"] == job_id
+        assert len(state["uploaded_paths"]) == 1
+
+        # Status endpoint returns counts and hides storage_path
+        st = client.get(f"/projects/{project_id}/imports/vault/{job_id}")
+        assert st.status_code == 200
+        st_json = st.json()
+        assert st_json["progress"] == 100
+        assert st_json["result"]["nodes_merged"] == 4
+        assert "storage_path" not in st_json["result"]
+    finally:
+        main.app.dependency_overrides.clear()

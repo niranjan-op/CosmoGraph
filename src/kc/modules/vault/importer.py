@@ -74,9 +74,7 @@ def _is_unsafe_zip_member(raw_name: str, info: zipfile.ZipInfo) -> bool:
     if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
         return True
     parts = [p for p in normalized.split("/") if p]
-    if any(p == ".." for p in parts):
-        return True
-    return False
+    return any(p == ".." for p in parts)
 
 
 def _is_ignored_path(rel_path: str) -> bool:

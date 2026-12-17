@@ -5,7 +5,11 @@ from unittest.mock import patch
 import pytest
 
 from src.kc.core import storage
-from src.kc.modules.graph.gateway import ALLOWED_EDGE_TYPES, ALLOWED_NODE_TYPES, ALLOWED_STATUSES
+from src.kc.modules.graph.gateway import (
+    ALLOWED_EDGE_TYPES,
+    ALLOWED_NODE_TYPES,
+    ALLOWED_STATUSES,
+)
 from src.kc.modules.vault.schema import (
     EXPORT_STAGES,
     IMPORT_STAGES,
@@ -493,3 +497,142 @@ async def test_ai_synthesis_refunds_managed_quota_when_cancelled():
                 check_cancel=cancel_immediately,
             )
         assert refund_mock.await_count == 2
+
+
+def test_vault_export_routes_prompt_enqueue_status_download_and_secret_hygiene(monkeypatch):
+    import uuid
+
+    from fastapi.testclient import TestClient
+
+    import main
+    from src.kc.core.auth import get_current_user
+    from src.kc.core.db import get_session
+    from src.kc.modules.usage import budget
+
+    project_id = str(uuid.uuid4())
+    job_id = str(uuid.uuid4())
+    captured_payloads: list[dict] = []
+
+    class _FakeRowMappings:
+        def __init__(self, row):
+            self._row = row
+
+        def first(self):
+            return self._row
+
+    class _FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def mappings(self):
+            return _FakeRowMappings(self._row)
+
+    state: dict = {
+        "role": "view",
+        "job_row": {
+            "job_id": job_id,
+            "project_uuid": project_id,
+            "type": "vault_export",
+            "status": "succeeded",
+            "stage": "ready",
+            "error": None,
+            "payload": {
+                "include_ai_synthesis": True,
+                "result": {
+                    "filename": "orbit-vault-20261217.zip",
+                    "storage_path": f"exports/{project_id}/{job_id}/orbit-vault-20261217.zip",
+                    "size_bytes": 1234,
+                    "file_count": 6,
+                    "ai_synthesized": {"implementation_brief": True, "custom_agents_md": True, "model": "test"},
+                    "stats": {"node_count": 2},
+                    "warnings": [],
+                },
+            },
+            "created_at": None,
+            "started_at": None,
+            "finished_at": None,
+        },
+    }
+
+    class _FakeSession:
+        async def execute(self, stmt, params=None):
+            if params and str(params.get("p")) != project_id:
+                return _FakeResult(None)
+            return _FakeResult(state["job_row"])
+
+        async def commit(self):
+            return None
+
+        async def rollback(self):
+            return None
+
+    async def fake_member(_session, *, project_uuid, user_uuid, require_write=False):
+        if require_write and state["role"] == "view":
+            raise main.HTTPException(403, "Write permission required")
+        return state["role"]
+
+    async def fake_enqueue(_session, *, project_uuid, user_uuid, job_type, payload, **_kw):
+        captured_payloads.append(dict(payload))
+        return job_id
+
+    async def fake_download(path: str) -> bytes:
+        assert path == f"exports/{project_id}/{job_id}/orbit-vault-20261217.zip"
+        return b"PK\x03\x04fakezip"
+
+    async def fake_consume(*_args, **_kwargs):
+        return None
+
+    async def override_user():
+        return {"user_uuid": str(uuid.uuid4())}
+
+    async def override_session():
+        yield _FakeSession()
+
+    monkeypatch.setattr(main, "_ensure_member", fake_member)
+    monkeypatch.setattr(main, "enqueue_job", fake_enqueue)
+    monkeypatch.setattr(main, "launch_detached_vault_export_job", lambda **_kw: None)
+    monkeypatch.setattr(main, "download_file", fake_download)
+    monkeypatch.setattr(budget, "consume_global_resource", fake_consume)
+    monkeypatch.setattr(main, "consume_global_resource", fake_consume)
+    main.app.dependency_overrides[get_current_user] = override_user
+    main.app.dependency_overrides[get_session] = override_session
+    try:
+        client = TestClient(main.app)
+
+        # 1. Preset generator prompt
+        prompt_res = client.get("/vault/generator-prompt")
+        assert prompt_res.status_code == 200
+        body = prompt_res.json()
+        assert body["schema"] == "kc.vault.v1"
+        assert "AGENTS.md" in body["prompt"]
+
+        # 2. Enqueue export with BYOK key (viewer allowed; secret NEVER in jobs.payload)
+        start_res = client.post(
+            f"/projects/{project_id}/exports/vault",
+            json={"include_ai_synthesis": True, "mode": "byok"},
+            headers={"X-LLM-Api-Key": "sk-or-super-secret-byok-key-999"},
+        )
+        assert start_res.status_code == 202
+        assert start_res.json()["job_id"] == job_id
+        assert len(captured_payloads) == 1
+        assert "sk-or-super-secret-byok-key-999" not in str(captured_payloads[0])
+
+        # 3. Status endpoint hides storage_path
+        st_res = client.get(f"/projects/{project_id}/exports/vault/{job_id}")
+        assert st_res.status_code == 200
+        st_json = st_res.json()
+        assert st_json["progress"] == 100
+        assert st_json["result"]["filename"] == "orbit-vault-20261217.zip"
+        assert "storage_path" not in st_json["result"]
+
+        # 4. Download returns zip; wrong project returns 404
+        dl_res = client.get(f"/projects/{project_id}/exports/vault/{job_id}/download")
+        assert dl_res.status_code == 200
+        assert dl_res.headers["content-type"] == "application/zip"
+        assert 'filename="orbit-vault-20261217.zip"' in dl_res.headers["content-disposition"]
+        assert dl_res.content == b"PK\x03\x04fakezip"
+
+        other_proj = str(uuid.uuid4())
+        assert client.get(f"/projects/{other_proj}/exports/vault/{job_id}/download").status_code == 404
+    finally:
+        main.app.dependency_overrides.clear()
