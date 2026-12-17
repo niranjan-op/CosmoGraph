@@ -1,23 +1,32 @@
 """Project State Vault exporter: DB collection, graph analytics, Markdown rendering, and ZIP packaging (`kc.vault.v1`)."""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
 import posixpath
 import re
 import zipfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.config import settings
 from src.kc.core.llm import scrub_secrets
+from src.kc.core.models import ainvoke_metered, chat_model_for_request, message_text
 from src.kc.modules.exports.service import build_research_report_markdown
 from src.kc.modules.graph import analytics as graph_analytics
 from src.kc.modules.graph.gateway import NODE_TYPE_META
+from src.kc.modules.ingestion.parsers.parse import JobCancelledError
+from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
+from src.kc.modules.usage.service import check_and_consume_quota, refund_usage_event
 from src.kc.modules.vault.schema import (
     HISTORICAL_STATUSES,
     NODE_TYPE_SPECS,
@@ -1092,3 +1101,316 @@ def package_vault_zip(root_folder: str, files: dict[str, str]) -> bytes:
             info.external_attr = 0o644 << 16
             zf.writestr(info, files[rel_path].encode("utf-8"))
     return buf.getvalue()
+
+
+MAX_BRIEF_CONTEXT_CHARS = 32_000
+MAX_AGENTS_CONTEXT_CHARS = 24_000
+
+_BRIEF_SYSTEM_PROMPT = """\
+You are a senior principal software architect preparing an implementation-ready handoff document (`IMPLEMENTATION_BRIEF.md`) inside a Markdown Project State Vault (`kc.vault.v1`).
+A fresh coding agent or LLM will read this document FIRST to understand the entire project and start implementing immediately.
+
+Rules:
+- Ground every claim strictly in the provided vault snapshot. Never invent components, libraries, or decisions that are not present.
+- Cite graph nodes using their exact short IDs (e.g., `DEC-01`, `REQ-02`, `MOD-01`, `Q-01`) and relative Markdown links to the exact vault file paths shown in the index.
+- Clearly distinguish **agreed invariants** from **open questions / lint findings / blockers**, and explicitly warn against implementing `superseded` or `rejected` items.
+- Never include API keys, secrets, tokens, or raw internal UUIDs.
+- Structure the Markdown cleanly with these sections:
+  1. `# Implementation Brief — <Project Name>`
+  2. `## Executive Overview` (concise 1-2 paragraphs)
+  3. `## System Architecture & Key Components` (mapping `What`-layer modules, data stores, runtimes, external entities, and primary flows)
+  4. `## Agreed Invariants & Constraints` (non-negotiable decisions & requirements with short IDs)
+  5. `## Open Questions, Risks & Lint Findings` (what needs clarification or repair before/during implementation)
+  6. `## Phased Implementation Checklist` (concrete, ordered `- [ ]` tasks pointing to exact vault files)
+"""
+
+_AGENTS_SYSTEM_PROMPT = """\
+You are writing a custom, project-tailored `AGENTS.md` navigation and operating manual for the root of a Markdown Project State Vault (`kc.vault.v1`).
+Any coding agent (Claude Code, Cursor, Antigravity, Codex) or fresh LLM opening this unzipped folder will read `AGENTS.md` first to learn how to navigate the vault efficiently without blowing its context window.
+
+Rules:
+- Tailor every section specifically to THIS project's domain, tech stack, architecture, and actual file tree (never write generic boilerplate).
+- Only reference file paths that actually exist in the provided Vault File Inventory.
+- Include:
+  1. `# AGENTS.md — <Project Name>`
+  2. `## What This Project Is` (tight 3-5 sentence domain & architecture summary)
+  3. `## Progressive-Disclosure Reading Order` (exact step-by-step paths tailored to this vault, starting with `IMPLEMENTATION_BRIEF.md` if present, then `INDEX.md`, active `graph/why/`, `graph/what/`, and key `artifacts/`)
+  4. `## Non-Negotiable Rules & Pitfalls` (top agreed decisions, constraints, and superseded items NOT to resurrect)
+  5. `## Status Semantics` (`agreed`, `open`, `deferred`, `superseded`, `rejected`, `resolved`)
+  6. `## Directory Map` (concise guide to the directories present in this vault)
+- Never include secrets, tokens, or raw internal UUIDs.
+"""
+
+
+def _append_section_within_budget(chunks: list[str], remaining: int, title: str, body: str) -> int:
+    if remaining <= 200 or not body.strip():
+        return remaining
+    header = f"\n\n=== {title} ===\n"
+    allowed = remaining - len(header)
+    if allowed <= 80:
+        return remaining
+    snippet = body.strip()
+    if len(snippet) > allowed:
+        snippet = snippet[: allowed - 32].rstrip() + "\n[...truncated for budget...]"
+    chunks.append(header + snippet)
+    return remaining - len(header) - len(snippet)
+
+
+def _build_brief_synthesis_context(files: dict[str, str], state: VaultProjectState) -> str:
+    chunks: list[str] = [
+        f"Project: {scrub_secrets(state.name)}",
+        f"Description: {_truncate(state.description, 800) or '(none)'}",
+    ]
+    remaining = MAX_BRIEF_CONTEXT_CHARS - sum(len(c) for c in chunks)
+    priority_paths = [
+        "INDEX.md",
+        "graph/summary.md",
+        "graph/lint.md",
+        "graph/why/decisions.md",
+        "graph/why/requirements.md",
+        "graph/why/constraints.md",
+        "graph/why/questions.md",
+        "graph/why/assumptions.md",
+        "graph/why/alternatives.md",
+        "graph/what/modules.md",
+        "graph/what/data-stores.md",
+        "graph/what/data-objects.md",
+        "graph/what/runtimes.md",
+        "graph/what/external-entities.md",
+        "sources/manifest.md",
+        "sources/diagrams.md",
+    ]
+    for path in priority_paths:
+        if path in files:
+            remaining = _append_section_within_budget(chunks, remaining, path, files[path])
+
+    for path in sorted(files.keys()):
+        if path.startswith(("artifacts/", "research/", "conversations/")):
+            remaining = _append_section_within_budget(chunks, remaining, path, files[path][:3_500])
+            if remaining <= 400:
+                break
+    return "".join(chunks)
+
+
+def _build_agents_synthesis_context(
+    files: dict[str, str],
+    state: VaultProjectState,
+    brief_md: str | None,
+) -> str:
+    inventory = "\n".join(f"- {p} ({len(c.encode('utf-8'))} bytes)" for p, c in sorted(files.items()))
+    chunks: list[str] = [
+        f"Project: {scrub_secrets(state.name)}",
+        f"Description: {_truncate(state.description, 800) or '(none)'}",
+        f"\n\n=== ACTUAL VAULT FILE INVENTORY ===\n{inventory}",
+    ]
+    remaining = MAX_AGENTS_CONTEXT_CHARS - sum(len(c) for c in chunks)
+    if brief_md:
+        remaining = _append_section_within_budget(chunks, remaining, "IMPLEMENTATION_BRIEF.md", brief_md)
+    for path in ("INDEX.md", "graph/summary.md", "graph/lint.md", "graph/why/decisions.md", "graph/what/modules.md"):
+        if path in files:
+            remaining = _append_section_within_budget(chunks, remaining, path, files[path])
+    return "".join(chunks)
+
+
+async def synthesize_ai_vault_files(
+    vault_files: dict[str, str],
+    state: VaultProjectState,
+    analytics: dict[str, Any],
+    *,
+    session: AsyncSession | None,
+    user_uuid: str,
+    mode: Literal["managed", "byok"] = "managed",
+    model: BaseChatModel | str | None = None,
+    byok_api_key: str | None = None,
+    base_url: str | None = None,
+    on_stage: Callable[[str], Awaitable[None]] | None = None,
+    check_cancel: Callable[[], Awaitable[None]] | None = None,
+) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+    """Run 2 grounded LLM calls to produce `IMPLEMENTATION_BRIEF.md` and a project-tailored `AGENTS.md`.
+
+    Gracefully falls back to the deterministic vault on transient LLM errors (with explicit warnings),
+    while preserving quota refunds on cancellation or shutdown.
+    """
+    assert_not_shutdown_sync()
+    updated = dict(vault_files)
+    warnings: list[str] = []
+
+    if isinstance(model, BaseChatModel):
+        chat_model = model
+        resolved_model = str(getattr(model, "model_name", None) or getattr(model, "model", None) or settings.chat_model)
+    else:
+        chat_model, resolved_model = chat_model_for_request(
+            mode=mode,
+            model=model,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            tier="medium",
+            max_output_tokens=4096,
+        )
+
+    quota_event_uuids: list[str] = []
+    if mode == "managed" and session is not None:
+        # Reserve 2 llm_call units up front and commit to release row locks before LLM I/O.
+        for _ in range(2):
+            ev_id = await check_and_consume_quota(
+                session,
+                user_uuid=str(user_uuid),
+                project_uuid=str(state.project_uuid),
+                kind="llm_call",
+                amount=1,
+            )
+            if ev_id:
+                quota_event_uuids.append(ev_id)
+        if hasattr(session, "commit"):
+            await session.commit()
+
+    async def _refund_remaining() -> None:
+        if session is None or not quota_event_uuids:
+            return
+        while quota_event_uuids:
+            ev_id = quota_event_uuids.pop()
+            try:
+                await refund_usage_event(session, ev_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Vault synthesis quota refund failed: %s", scrub_secrets(str(exc)))
+        if hasattr(session, "commit"):
+            try:
+                await session.commit()
+            except Exception:  # noqa: BLE001
+                pass
+
+    brief_ok = False
+    agents_ok = False
+    brief_md: str | None = None
+
+    try:
+        if check_cancel:
+            await check_cancel()
+
+        # Pass 1: Synthesize IMPLEMENTATION_BRIEF.md
+        if on_stage:
+            await on_stage("synthesizing_brief")
+        brief_ctx = _build_brief_synthesis_context(updated, state)
+        try:
+            msg1 = await ainvoke_metered(
+                chat_model,
+                [
+                    SystemMessage(content=_BRIEF_SYSTEM_PROMPT),
+                    HumanMessage(content=brief_ctx),
+                ],
+                session=None,
+                meter_standalone=(mode == "managed" and session is None),
+            )
+            if quota_event_uuids:
+                quota_event_uuids.pop(0)
+            raw_brief = scrub_secrets(message_text(msg1).strip())
+            if raw_brief:
+                fm = _frontmatter(
+                    {
+                        "schema": VAULT_SCHEMA_VERSION,
+                        "kind": "implementation_brief",
+                        "project": scrub_secrets(state.name),
+                        "ai_synthesized": True,
+                        "model": resolved_model,
+                    }
+                )
+                brief_md = f"{fm}\n\n{raw_brief}\n"
+                updated["IMPLEMENTATION_BRIEF.md"] = brief_md
+                brief_ok = True
+            else:
+                warnings.append("AI model returned an empty implementation brief; omitted IMPLEMENTATION_BRIEF.md.")
+        except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Vault IMPLEMENTATION_BRIEF synthesis failed: %s", scrub_secrets(str(exc)))
+            warnings.append(
+                f"Could not synthesize IMPLEMENTATION_BRIEF.md ({scrub_secrets(str(exc))[:140]}); deterministic vault files are intact."
+            )
+
+        if check_cancel:
+            await check_cancel()
+
+        # Pass 2: Synthesize project-tailored AGENTS.md
+        if on_stage:
+            await on_stage("synthesizing_agents_md")
+        agents_ctx = _build_agents_synthesis_context(updated, state, brief_md)
+        try:
+            msg2 = await ainvoke_metered(
+                chat_model,
+                [
+                    SystemMessage(content=_AGENTS_SYSTEM_PROMPT),
+                    HumanMessage(content=agents_ctx),
+                ],
+                session=None,
+                meter_standalone=(mode == "managed" and session is None),
+            )
+            if quota_event_uuids:
+                quota_event_uuids.pop(0)
+            raw_agents = scrub_secrets(message_text(msg2).strip())
+            if raw_agents:
+                fm = _frontmatter(
+                    {
+                        "schema": VAULT_SCHEMA_VERSION,
+                        "kind": "agents_guide",
+                        "project": scrub_secrets(state.name),
+                        "ai_synthesized": True,
+                        "model": resolved_model,
+                    }
+                )
+                updated["AGENTS.md"] = f"{fm}\n\n{raw_agents}\n"
+                agents_ok = True
+            else:
+                warnings.append("AI model returned an empty AGENTS.md; kept deterministic AGENTS.md template.")
+        except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Vault custom AGENTS.md synthesis failed: %s", scrub_secrets(str(exc)))
+            warnings.append(
+                f"Could not generate custom AGENTS.md ({scrub_secrets(str(exc))[:140]}); kept deterministic AGENTS.md template."
+            )
+    except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
+        await _refund_remaining()
+        raise
+
+    # Refund any unconsumed quota units if an LLM call threw before consuming.
+    await _refund_remaining()
+
+    ai_meta = {
+        "implementation_brief": brief_ok,
+        "custom_agents_md": agents_ok,
+        "model": resolved_model if (brief_ok or agents_ok) else None,
+    }
+
+    # Refresh vault.json and INDEX.md to reflect updated files & AI metadata.
+    try:
+        manifest_obj = json.loads(updated["vault.json"])
+    except Exception:  # noqa: BLE001
+        manifest_obj = {}
+    if isinstance(manifest_obj, dict):
+        manifest_obj["ai_synthesized"] = ai_meta
+        stats_obj = dict(manifest_obj.get("stats") or {})
+        stats_obj["file_count"] = len(updated)
+        manifest_obj["stats"] = stats_obj
+        manifest_obj["files"] = [
+            {"path": p, "kind": _file_kind(p), "bytes": len(c.encode("utf-8"))}
+            for p, c in sorted(updated.items())
+            if p != "vault.json"
+        ]
+        updated["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
+        node_counts = {
+            ntype: sum(1 for n in (manifest_obj.get("nodes") or []) if n.get("type") == ntype)
+            for ntype in NODE_TYPE_SPECS
+        }
+        updated["INDEX.md"] = build_index_markdown(
+            state,
+            files={k: v for k, v in updated.items() if k != "INDEX.md"},
+            stats={
+                "node_count": stats_obj.get("node_count", len(state.nodes)),
+                "edge_count": stats_obj.get("edge_count", len(state.edges)),
+                "artifact_count": stats_obj.get("artifact_count", len(state.artifacts)),
+            },
+            node_counts_by_type=node_counts,
+            exported_at=str(manifest_obj.get("exported_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+
+    return updated, ai_meta, warnings

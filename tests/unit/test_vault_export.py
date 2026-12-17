@@ -313,3 +313,183 @@ async def test_collect_project_vault_state_queries_shared_conversations_only():
     assert len(convo_queries) == 1
     assert "visibility = 'shared'" in convo_queries[0]
     assert "deleted_at IS NULL" in convo_queries[0]
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_generates_implementation_brief_and_custom_agents_md():
+    from langchain_core.messages import AIMessage
+
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    state = VaultProjectState(
+        project_uuid="11111111-1111-1111-1111-111111111111",
+        name="Orbit Engine",
+        description="Event-driven indexing service.",
+        nodes=[
+            {
+                "node_uuid": "n1",
+                "type": "Decision",
+                "layer": "Why",
+                "role": "Decision",
+                "name": "Use PostgreSQL",
+                "status": "agreed",
+                "summary": "Store canonical graph and chunks in Postgres.",
+                "text": "Transactional guarantees.",
+                "aliases": [],
+                "evidence": [],
+            },
+            {
+                "node_uuid": "n3",
+                "type": "Module",
+                "layer": "What",
+                "role": "Structure",
+                "name": "Indexer Worker",
+                "status": "agreed",
+                "summary": "Parses and embeds uploaded documents.",
+                "text": "",
+                "aliases": [],
+                "evidence": [],
+            },
+        ],
+        edges=[],
+        documents=[{"doc_uuid": "d1", "filename": "arch.pdf", "doc_kind": "architecture", "page_count": 4, "description": "System design."}],
+        diagrams=[],
+        artifacts=[],
+        research_reports=[],
+        shared_conversations=[],
+    )
+    analytics = {"lint": {"total_findings": 0, "findings": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+    stages: list[str] = []
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(content="# Implementation Brief\n\nBuild Orbit Engine on Postgres (`DEC-01`).\n\n## Phased Checklist\n- [ ] Stand up `MOD-01`"),
+            AIMessage(content="# AGENTS.md — Orbit Engine\n\nRead `IMPLEMENTATION_BRIEF.md` first, then `graph/why/decisions.md`."),
+        ]
+    )
+
+    async def on_stage(st: str) -> None:
+        stages.append(st)
+
+    updated_files, ai_meta, warnings = await synthesize_ai_vault_files(
+        base_files,
+        state,
+        analytics,
+        session=None,
+        user_uuid="u1",
+        mode="byok",
+        model=scripted,
+        on_stage=on_stage,
+    )
+
+    assert stages == ["synthesizing_brief", "synthesizing_agents_md"]
+    assert warnings == []
+    assert ai_meta["implementation_brief"] is True
+    assert ai_meta["custom_agents_md"] is True
+    assert "IMPLEMENTATION_BRIEF.md" in updated_files
+    assert "Build Orbit Engine on Postgres" in updated_files["IMPLEMENTATION_BRIEF.md"]
+    assert "# AGENTS.md — Orbit Engine" in updated_files["AGENTS.md"]
+    assert "IMPLEMENTATION_BRIEF.md" in updated_files["INDEX.md"]
+    manifest = VaultManifestV1.model_validate_json(updated_files["vault.json"])
+    assert manifest.ai_synthesized["custom_agents_md"] is True
+    assert manifest.ai_synthesized["implementation_brief"] is True
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_falls_back_gracefully_with_warnings_on_llm_error():
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    state = VaultProjectState(
+        project_uuid="11111111-1111-1111-1111-111111111111",
+        name="Orbit Engine",
+        description="Event-driven indexing service.",
+        nodes=[],
+        edges=[],
+        documents=[],
+        diagrams=[],
+        artifacts=[],
+        research_reports=[],
+        shared_conversations=[],
+    )
+    analytics = {"lint": {"total_findings": 0, "findings": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+    deterministic_agents = base_files["AGENTS.md"]
+
+    broken = ScriptedChatModel(
+        responses=[
+            RuntimeError("Upstream 503 overloaded"),
+            RuntimeError("Upstream 503 overloaded"),
+        ]
+    )
+
+    updated_files, ai_meta, warnings = await synthesize_ai_vault_files(
+        base_files,
+        state,
+        analytics,
+        session=None,
+        user_uuid="u1",
+        mode="byok",
+        model=broken,
+    )
+
+    assert ai_meta["implementation_brief"] is False
+    assert ai_meta["custom_agents_md"] is False
+    assert updated_files["AGENTS.md"] == deterministic_agents
+    assert "IMPLEMENTATION_BRIEF.md" not in updated_files
+    assert len(warnings) == 2
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_refunds_managed_quota_when_cancelled():
+    from unittest.mock import AsyncMock
+
+    from src.kc.modules.ingestion.parsers.parse import JobCancelledError
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    state = VaultProjectState(
+        project_uuid="11111111-1111-1111-1111-111111111111",
+        name="Orbit Engine",
+        description="",
+    )
+    analytics = {"lint": {"total_findings": 0, "findings": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+
+    async def cancel_immediately() -> None:
+        raise JobCancelledError("Cancelled by user")
+
+    class _DummySession:
+        async def commit(self):
+            return None
+
+    with (
+        patch("src.kc.modules.vault.exporter.check_and_consume_quota", new=AsyncMock(return_value="quota-ev-1")),
+        patch("src.kc.modules.vault.exporter.refund_usage_event", new=AsyncMock()) as refund_mock,
+    ):
+        with pytest.raises(JobCancelledError):
+            await synthesize_ai_vault_files(
+                base_files,
+                state,
+                analytics,
+                session=_DummySession(),  # type: ignore[arg-type]
+                user_uuid="u1",
+                mode="managed",
+                model=ScriptedChatModel(responses=[]),
+                check_cancel=cancel_immediately,
+            )
+        assert refund_mock.await_count == 2
