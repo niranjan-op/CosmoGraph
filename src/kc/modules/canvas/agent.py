@@ -24,6 +24,7 @@ from src.kc.modules.canvas.graph_sync import (
     load_project_graph_summary,
     sync_canvas_graph_updates,
 )
+from src.kc.modules.canvas.inspiration import search_inspiration_and_examples
 from src.kc.modules.canvas.schemas import CanvasCard, CanvasDigest, CanvasPhase
 from src.kc.modules.canvas.service import (
     derive_project_title_from_prompt,
@@ -93,6 +94,7 @@ async def run_canvas_turn(
     mode: Literal["managed", "byok"] = "managed",
     model: str | None = None,
     effort: Literal["low", "medium", "high"] = "medium",
+    web_search: bool = False,
     byok_api_key: str | None = None,
     serp_api_key: str | None = None,
     base_url: str | None = None,
@@ -290,6 +292,46 @@ async def run_canvas_turn(
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not preload existing graph nodes: %s", exc)
 
+        web_search_results: list[dict[str, Any]] = []
+        if web_search:
+            await _emit(
+                "trace",
+                {"id": "canvas-web-search", "kind": "tool", "status": "running", "title": "Searching the web"},
+            )
+            try:
+                search_query = f"{sess['project_name']} {clean_query}".strip()[:180]
+                web_res = await search_inspiration_and_examples(
+                    session=session,
+                    user_uuid=str(user_uuid),
+                    project_uuid=str(project_uuid),
+                    query=search_query,
+                    include_web=True,
+                    mode=mode,
+                    serp_api_key=serp_api_key,
+                    search_limits_override=search_limits_override,
+                    limit=5,
+                )
+                web_search_results = list(web_res.get("web_results") or [])
+                await _emit(
+                    "trace",
+                    {
+                        "id": "canvas-web-search",
+                        "kind": "tool",
+                        "status": "done",
+                        "title": (
+                            f"Found {len(web_search_results)} web reference(s)"
+                            if web_search_results
+                            else f"Web search ({web_res.get('web_status', 'no results')})"
+                        ),
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Canvas web search failed (non-fatal): %s", exc)
+                await _emit(
+                    "trace",
+                    {"id": "canvas-web-search", "kind": "tool", "status": "error", "title": "Web search unavailable"},
+                )
+
         turn_out, total_input_tokens, total_output_tokens, streamed_live = await run_single_pass_discovery_llm(
             session=session,
             chat_model=chat_model,
@@ -300,6 +342,7 @@ async def run_canvas_turn(
             dossier=initial_dossier,
             digest=digest,
             existing_graph_nodes=existing_graph_nodes,
+            web_search_results=web_search_results,
             phase_ready=bool(state.get("phase_ready")),
             vault_ready=bool(state.get("vault_ready")),
             recent_messages=recent_messages,

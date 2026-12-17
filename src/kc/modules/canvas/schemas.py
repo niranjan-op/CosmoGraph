@@ -292,20 +292,26 @@ class AnalogyOption(BaseModel):
     label: str = Field(..., min_length=1, max_length=120)
     reference_product: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=400)
+    recommended: bool = False
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_analogy_opt(cls, data: Any) -> Any:
         if isinstance(data, str):
             raw = data.strip()
-            return {"id": slug_semantic_id(raw, "opt"), "label": raw[:120]}
+            rec = bool(re.search(r"[\(\[]\s*recommended\s*[\)\]]", raw, re.IGNORECASE))
+            clean_lbl = re.sub(r"\s*[\(\[]\s*recommended\s*[\)\]]\s*", " ", raw, flags=re.IGNORECASE).strip()
+            return {"id": slug_semantic_id(clean_lbl or raw, "opt"), "label": (clean_lbl or raw)[:120], "recommended": rec}
         if isinstance(data, dict):
             d = dict(data)
-            lbl = str(d.get("label") or d.get("name") or d.get("title") or d.get("reference_product") or "Option").strip()
+            raw_lbl = str(d.get("label") or d.get("name") or d.get("title") or d.get("reference_product") or "Option").strip()
+            has_tag = bool(re.search(r"[\(\[]\s*recommended\s*[\)\]]", raw_lbl, re.IGNORECASE))
+            lbl = re.sub(r"\s*[\(\[]\s*recommended\s*[\)\]]\s*", " ", raw_lbl, flags=re.IGNORECASE).strip() or raw_lbl
             d["id"] = slug_semantic_id(str(d.get("id") or lbl), "opt")
             d["label"] = lbl[:120]
             d["reference_product"] = str(d.get("reference_product") or "")[:120]
             d["description"] = str(d.get("description") or "")[:400]
+            d["recommended"] = bool(d.get("recommended", d.get("is_recommended", False))) or has_tag
             return d
         return data
 
@@ -340,19 +346,25 @@ class QuestionOption(BaseModel):
     id: str = Field(..., min_length=1, max_length=64)
     label: str = Field(..., min_length=1, max_length=140)
     description: str = Field(default="", max_length=240)
+    recommended: bool = False
 
     @model_validator(mode="before")
     @classmethod
     def _coerce_q_opt(cls, data: Any) -> Any:
         if isinstance(data, str):
             raw = data.strip()
-            return {"id": slug_semantic_id(raw, "opt"), "label": raw[:140]}
+            rec = bool(re.search(r"[\(\[]\s*recommended\s*[\)\]]", raw, re.IGNORECASE))
+            clean_lbl = re.sub(r"\s*[\(\[]\s*recommended\s*[\)\]]\s*", " ", raw, flags=re.IGNORECASE).strip()
+            return {"id": slug_semantic_id(clean_lbl or raw, "opt"), "label": (clean_lbl or raw)[:140], "recommended": rec}
         if isinstance(data, dict):
             d = dict(data)
-            lbl = str(d.get("label") or d.get("title") or d.get("text") or d.get("name") or "Option").strip()
+            raw_lbl = str(d.get("label") or d.get("title") or d.get("text") or d.get("name") or "Option").strip()
+            has_tag = bool(re.search(r"[\(\[]\s*recommended\s*[\)\]]", raw_lbl, re.IGNORECASE))
+            lbl = re.sub(r"\s*[\(\[]\s*recommended\s*[\)\]]\s*", " ", raw_lbl, flags=re.IGNORECASE).strip() or raw_lbl
             d["id"] = slug_semantic_id(str(d.get("id") or lbl), "opt")
             d["label"] = lbl[:140]
             d["description"] = str(d.get("description") or "")[:240]
+            d["recommended"] = bool(d.get("recommended", d.get("is_recommended", False))) or has_tag
             return d
         return data
 
@@ -469,6 +481,7 @@ class CanvasTurnRequest(BaseModel):
     mode: Literal["managed", "byok"] = "managed"
     model: str | None = None
     effort: Literal["low", "medium", "high"] = "medium"
+    web_search: bool = False
     base_url: str | None = None
     search_limits: dict[str, int] | None = None
 

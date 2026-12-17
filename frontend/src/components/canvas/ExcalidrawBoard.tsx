@@ -35,7 +35,7 @@ import type {
 
 export interface ExcalidrawBoardHandle {
   applyPatch: (patch: SemanticBoardPatch) => Promise<ExcalidrawLikeElement[] | null>
-  getDigest: () => CanvasDigest
+  getDigest: (consumeDelta?: boolean) => CanvasDigest
   exportFreehandSnapshot: () => Promise<string | null>
   getCurrentScene: () => {
     elements: ExcalidrawLikeElement[]
@@ -190,13 +190,14 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
         const targetBoardUuid = board.board_uuid
         const direction = board.semantic_index_json?.direction || 'LR'
         saveTimerRef.current = window.setTimeout(() => {
+          // Do NOT overwrite `lastDigestRef.current` during autosave — keep the baseline pinned
+          // to what the agent last saw so `user_delta` stays intact until the user's next turn.
           const digest = buildCanvasDigest(
             elements,
             targetBoardUuid,
-            lastDigestRef.current,
+            null,
             direction,
           )
-          lastDigestRef.current = digest
           void onSaveBoard(
             targetBoardUuid,
             {
@@ -349,7 +350,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
       ref,
       () => ({
         applyPatch: applyPatchInternal,
-        getDigest() {
+        getDigest(consumeDelta = false) {
           const liveElements = (
             apiRef.current?.getSceneElements() || elementsRef.current
           ) as unknown as ExcalidrawLikeElement[]
@@ -359,7 +360,9 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
             lastDigestRef.current,
             board.semantic_index_json?.direction || 'LR',
           )
-          lastDigestRef.current = digest
+          if (consumeDelta) {
+            lastDigestRef.current = digest
+          }
           return digest
         },
         async exportFreehandSnapshot() {

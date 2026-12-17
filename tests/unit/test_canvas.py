@@ -1213,6 +1213,100 @@ async def test_phase_transition_card_not_duplicated_once_phase_ready():
     assert res["cards"] == []
 
 
+@pytest.mark.asyncio
+async def test_canvas_user_edits_are_surfaced_directly_in_human_message():
+    from src.kc.modules.canvas.schemas import CanvasDigest, CanvasUserDelta
+
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Notes App",
+        "convo_uuid": convo_id,
+        "phase": "inception",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    captured_human: list[str] = []
+
+    class CapturingModel:
+        async def ainvoke(self, messages):
+            for m in messages:
+                if getattr(m, "type", "") == "human":
+                    captured_human.append(str(getattr(m, "content", "")))
+            return AIMessage(content=json.dumps({"reply": "Saw your Redis Cache box and rename.", "questions": []}))
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    digest = CanvasDigest(
+        board_uuid=board_id,
+        direction="LR",
+        nodes=[SemanticNode(id="user-abc", label="Redis Cache", kind="store")],
+        edges=[],
+        frames=[],
+        user_delta=CanvasUserDelta(
+            added=["Redis Cache"],
+            renamed=["Old DB -> Postgres"],
+            deleted=["Legacy Queue"],
+            moved_count=2,
+        ),
+    )
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+    ):
+        await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="What do you think of my canvas edit?",
+            digest=digest,
+            mode="managed",
+            consume_quota=False,
+            chat_model_override=CapturingModel(),
+        )
+
+    assert len(captured_human) == 1
+    assert "LIVE CANVAS EDITS MADE BY USER" in captured_human[0]
+    assert "Redis Cache" in captured_human[0]
+    assert "Old DB -> Postgres" in captured_human[0]
+    assert "Legacy Queue" in captured_human[0]
+    assert "Repositioned 2 shape(s)" in captured_human[0]
+
+
 def test_sanitize_scene_json_strips_collaborators_and_transient_app_state():
     """Saved Excalidraw appState must never retain JSON-serialized `collaborators: {}`."""
     from src.kc.modules.canvas.service import _sanitize_scene_json
@@ -1238,3 +1332,192 @@ def test_sanitize_scene_json_strips_collaborators_and_transient_app_state():
     assert cleaned["appState"]["viewBackgroundColor"] == "#000000"
     assert cleaned["appState"]["gridSize"] == 20
     assert cleaned["appState"]["zoom"] == {"value": 1}
+
+
+@pytest.mark.asyncio
+async def test_canvas_turn_web_search_opt_in_and_context_injection():
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Notes App",
+        "convo_uuid": convo_id,
+        "phase": "system_design",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "system_design",
+                "title": "System Architecture",
+                "diagram_kind": "architecture",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    captured_system: list[str] = []
+
+    class CapturingModel:
+        async def ainvoke(self, messages):
+            sys_chunks = [str(getattr(m, "content", "")) for m in messages if getattr(m, "type", "") == "system"]
+            captured_system.append("\n".join(sys_chunks))
+            return AIMessage(content=json.dumps({"reply": "- Checked Cloudflare KV free tier limits.", "questions": []}))
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    mock_search = AsyncMock(
+        return_value={
+            "curated": [],
+            "web_results": [
+                {
+                    "title": "Cloudflare Workers KV Pricing",
+                    "url": "https://developers.cloudflare.com/kv/platform/pricing/",
+                    "snippet": "Free tier includes 100,000 reads/day and 1,000 writes/day.",
+                    "source": "web",
+                }
+            ],
+            "web_status": "ok",
+        }
+    )
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(ev_type: str, data: dict):
+        events.append((ev_type, data))
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+        patch("src.kc.modules.canvas.agent.search_inspiration_and_examples", mock_search),
+    ):
+        # 1. Opt-out (default): must NOT call web search
+        await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Compare sync options",
+            mode="managed",
+            consume_quota=False,
+            web_search=False,
+            chat_model_override=CapturingModel(),
+        )
+        assert mock_search.await_count == 0
+        assert '"live_web_results":' not in captured_system[-1]
+
+        # 2. Opt-in: calls web search, emits trace events, and injects results into prompt context
+        await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Compare Cloudflare KV vs Supabase free tier",
+            mode="managed",
+            consume_quota=False,
+            web_search=True,
+            on_event=on_event,
+            chat_model_override=CapturingModel(),
+        )
+        mock_search.assert_awaited_once()
+        assert mock_search.call_args.kwargs.get("include_web") is True
+        assert '"live_web_results":' in captured_system[-1]
+        assert "Cloudflare Workers KV Pricing" in captured_system[-1]
+        web_traces = [d for ev, d in events if ev == "trace" and d.get("id") == "canvas-web-search"]
+        assert len(web_traces) == 2
+        assert web_traces[0]["status"] == "running"
+        assert web_traces[1]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_recommended_options_coercion_and_promotion_to_first():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.schemas import AnalogyOption, QuestionOption
+    from src.kc.modules.canvas.turn_engine import (
+        DISCOVERY_ARCHITECT_SYSTEM_PROMPT,
+        run_single_pass_discovery_llm,
+    )
+
+    # 1. Prompt mandates industry-standard practices + recommending the best option at every step
+    assert "industry-standard" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT.lower()
+    assert '"recommended": true' in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+
+    # 2. QuestionOption & AnalogyOption strip redundant "(Recommended)" suffix and flip recommended=True
+    q_opt = QuestionOption.model_validate({"label": "Markdown with preview (Recommended)", "description": "Portable"})
+    assert q_opt.label == "Markdown with preview"
+    assert q_opt.recommended is True
+
+    a_opt = AnalogyOption.model_validate({"label": "Notion-style [Recommended]", "reference_product": "Notion"})
+    assert a_opt.label == "Notion-style"
+    assert a_opt.recommended is True
+
+    # 3. Recommended option is automatically promoted to index 0 so shortcut key 1 picks it
+    class RecModel:
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "- **Recommended direction:** Use OAuth 2.0 + PKCE for browser auth.",
+                        "questions": [
+                            {
+                                "id": "auth",
+                                "prompt": "How should users sign in?",
+                                "options": [
+                                    {"id": "custom", "label": "Custom passwords", "description": "Higher security burden"},
+                                    {
+                                        "id": "pkce",
+                                        "label": "OAuth 2.0 + PKCE",
+                                        "description": "Industry standard for browser apps with no client secret",
+                                        "recommended": True,
+                                    },
+                                ],
+                            }
+                        ],
+                    }
+                )
+            )
+
+    class DummySess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+    with patch("src.kc.core.models.consume_global_resource", AsyncMock()):
+        out, _, _, _ = await run_single_pass_discovery_llm(
+            session=DummySess(),  # type: ignore[arg-type]
+            chat_model=RecModel(),
+            phase="system_design",
+            project_name="Notes App",
+            boards=[],
+            active_board=None,
+            dossier=AgileDiscoveryDossier(original_user_prompt="Build a notes app"),
+            digest=None,
+            recent_messages=[],
+            user_content="How should we handle auth?",
+            clean_query="How should we handle auth?",
+            effort="medium",
+        )
+
+    assert len(out.questions) == 1
+    assert out.questions[0].options[0].id == "pkce"
+    assert out.questions[0].options[0].recommended is True
+    assert out.questions[0].options[1].id == "custom"
+    assert out.questions[0].options[1].recommended is False

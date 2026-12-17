@@ -330,7 +330,18 @@ export async function applySemanticPatchToElements(
   const nextTexts: ExcalidrawLikeElement[] = []
   const nextDecors: ExcalidrawLikeElement[] = []
 
+  const userElementSemanticIds = new Set<string>()
+  for (const uEl of userElements) {
+    if (uEl.type !== 'freedraw' && uEl.type !== 'arrow' && uEl.type !== 'line' && !(uEl.type === 'text' && uEl.containerId)) {
+      userElementSemanticIds.add(`user-${uEl.id.slice(0, 10)}`)
+    }
+  }
+
   for (const node of targetNodes) {
+    // Do not render a duplicate agent clone on top of a shape the user drew directly on Excalidraw
+    if (userElementSemanticIds.has(node.id)) {
+      continue
+    }
     const existing = agentShapesById.get(node.id)
     const existingCd = existing ? readAgentCustomData(existing) : null
     const userMoved = Boolean(existingCd?.userMoved)
@@ -685,6 +696,7 @@ export function buildCanvasDigest(
   const live = elements.filter((el) => !el.isDeleted)
   const textByContainer = new Map<string, string>()
   const frameLabelsById = new Map<string, string>()
+  const standaloneUserTexts: ExcalidrawLikeElement[] = []
   for (const el of live) {
     if (el.type === 'text' && el.containerId && el.text) {
       textByContainer.set(el.containerId, String(el.text).replace(/\n+/g, ' ').trim())
@@ -692,6 +704,32 @@ export function buildCanvasDigest(
     const cd = readAgentCustomData(el)
     if (cd?.kind === 'frame' && el.type === 'text' && el.text) {
       frameLabelsById.set(cd.semanticId, String(el.text).trim())
+    }
+    if (!cd && el.type === 'text' && !el.containerId && el.text && String(el.text).trim()) {
+      standaloneUserTexts.push(el)
+    }
+  }
+
+  // Pair standalone user text labels dropped inside an unlabeled user-drawn shape (rectangle/ellipse/diamond)
+  const absorbedTextIds = new Set<string>()
+  const inferredUserShapeLabel = new Map<string, string>()
+  for (const el of live) {
+    const cd = readAgentCustomData(el)
+    if (cd || !['rectangle', 'ellipse', 'diamond'].includes(el.type) || textByContainer.has(el.id)) {
+      continue
+    }
+    const inside = standaloneUserTexts.filter((txt) => {
+      if (absorbedTextIds.has(txt.id)) return false
+      const cx = txt.x + (txt.width || 0) / 2
+      const cy = txt.y + (txt.height || 0) / 2
+      return cx >= el.x - 8 && cx <= el.x + el.width + 8 && cy >= el.y - 8 && cy <= el.y + el.height + 8
+    })
+    if (inside.length > 0) {
+      for (const t of inside) absorbedTextIds.add(t.id)
+      inferredUserShapeLabel.set(
+        el.id,
+        inside.map((t) => String(t.text || '').replace(/\n+/g, ' ').trim()).join(' '),
+      )
     }
   }
 
@@ -703,6 +741,9 @@ export function buildCanvasDigest(
   for (const el of live) {
     if (el.type === 'freedraw') {
       hasUnlabeledFreehand = true
+      continue
+    }
+    if (absorbedTextIds.has(el.id)) {
       continue
     }
     const cd = readAgentCustomData(el)
@@ -725,6 +766,7 @@ export function buildCanvasDigest(
 
     const label =
       textByContainer.get(el.id) ||
+      inferredUserShapeLabel.get(el.id) ||
       (el.type === 'text' ? String(el.text || '').trim() : '') ||
       ''
     if (!label && !cd) {
@@ -789,6 +831,25 @@ export function buildCanvasDigest(
     }
     for (const [id, lbl] of prevById.entries()) {
       if (!currById.has(id)) delta.deleted.push(lbl)
+    }
+
+    // Track user-drawn or user-deleted arrows between nodes too
+    const edgeDesc = (e: SemanticEdge, labelMap: Map<string, string>) => {
+      const s = labelMap.get(e.source) || e.source
+      const t = labelMap.get(e.target) || e.target
+      return e.label ? `Arrow: ${s} --(${e.label})--> ${t}` : `Arrow: ${s} -> ${t}`
+    }
+    const prevEdgeKeys = new Map(
+      previousDigest.edges.map((e) => [`${e.source}->${e.target}:${e.label || ''}`, edgeDesc(e, prevById)]),
+    )
+    const currEdgeKeys = new Map(
+      edges.map((e) => [`${e.source}->${e.target}:${e.label || ''}`, edgeDesc(e, currById)]),
+    )
+    for (const [k, desc] of currEdgeKeys.entries()) {
+      if (!prevEdgeKeys.has(k)) delta.added.push(desc)
+    }
+    for (const [k, desc] of prevEdgeKeys.entries()) {
+      if (!currEdgeKeys.has(k)) delta.deleted.push(desc)
     }
   }
 

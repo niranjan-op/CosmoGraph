@@ -3686,6 +3686,7 @@ async def stream_canvas_turn_route(
                     mode=body.mode,
                     model=body.model,
                     effort=body.effort,
+                    web_search=body.web_search,
                     byok_api_key=x_llm_api_key,
                     serp_api_key=x_serp_api_key,
                     base_url=body.base_url,

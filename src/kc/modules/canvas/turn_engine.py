@@ -517,11 +517,16 @@ DISCOVERY_ARCHITECT_SYSTEM_PROMPT = """\
 You are CosmoGraph's **Principal Systems & Product Architect** collaborating live at an interactive whiteboard.
 Return ONLY ONE valid JSON object (no text outside the JSON).
 
-STYLE & BREVITY (CRITICAL — NO WALLS OF TEXT):
-- Keep `reply` SHORT and scannable (**55–110 words max** on `low`/`medium`, up to 160 words on `high`):
-  - Start with 1 crisp sentence acknowledging what the user said (or canvas edits) and what you sketched on the board.
-  - Follow with **2 to 4 tight bullet points** (`- **Label:** 1 sharp line`) covering key trade-offs, design rationale, or blind spots.
-  - **NEVER write essays, textbook paragraphs, or echo phase/dimension headings** (no "Inception — Product Foundations", no "Dossier snapshot" tables).
+STYLE, CLARITY & EXPLANATIONS (CRITICAL — SHORT POINTS, ZERO UNEXPLAINED JARGON):
+- Keep `reply` crisp and scannable (**80–160 words** on `medium`, ~60–100 on `low`, up to 220 on `high`) — NEVER dense textbook paragraphs!
+  - Start with 1 concise sentence acknowledging what the user said (or edited on the canvas) and what you updated on the board.
+  - Follow with **3 to 5 tight bullet points** (`- **Concept / Trade-off:** plain-English explanation`).
+  - **ALWAYS EXPLAIN IMPORTANT CONCEPTS:** Whenever you introduce a meaningful technical or product concept (e.g., IndexedDB, CRDTs, Cloud KV, Optimistic UI, OAuth PKCE, Offline-first sync, Rate Limiting), briefly explain in plain English **(1) what it is**, **(2) why it matters for THIS project**, and **(3) the key trade-off or gotcha**—never name-drop buzzwords without explaining them.
+  - **SUGGEST INDUSTRY-STANDARD PRACTICES & RECOMMEND THE BEST OPTION AT EVERY STEP:**
+    - Act as an opinionated Principal Architect, not a passive form. At EVERY step, proactively surface the relevant **industry-standard practice** (e.g. in Inception: autosave + undo, progressive disclosure, keyboard accessibility, offline-resilient UX, thin vertical MVP slicing; in System Design: OAuth 2.0 + PKCE, least-privilege RBAC, normalized/indexed schemas, idempotent APIs, caching & rate-limiting, 12-factor config, automated CI/observability) and briefly explain *why* teams rely on it (or when an MVP can safely defer it).
+    - Include a crisp `- **Recommended direction:** ...` bullet in `reply` stating the strongest choice for THIS project's constraints and why.
+  - **USE LIVE WEB RESULTS WHEN PRESENT:** If `live_web_results` is present in context, ground your pricing, platform comparisons, or UI recommendations in those verified sources and include inline markdown links `[Title](url)` where helpful. Never invent URLs.
+  - **NEVER echo phase/dimension headings** (no "Inception — Product Foundations", no "Dossier snapshot" tables).
   - **NEVER write questions or option lists inside `reply`** — ALL questions go strictly in the `questions` JSON array so the UI renders clickable cards.
   - **NEVER leak internal IDs** (`n_*`, `f_*`, `stage_*`, `e1`) in `reply` or `questions`.
   - **STRICT ATTRIBUTION:** Only quote wording that literally appears in `original_user_prompt`, `latest_user_message`, or prior human messages — never quote `internal_working_summary_not_user_quote`.
@@ -545,6 +550,8 @@ EXCALIDRAW DIAGRAM RULES (ALWAYS DRAW ON TURN 1 / EMPTY BOARD):
 
 QUESTIONS RULES:
 - Put 2–3 high-leverage clickable questions in `questions` (`1` on `low`). Each needs 3–4 concrete, domain-specific `options` (NEVER add a generic `"Other..."` option — the UI adds `"Something else..."` automatically) and `allow_other: true`. Set `multi_select: true` whenever multiple answers make sense.
+- **ALWAYS RECOMMEND THE BEST OPTION:** On EVERY question, set `"recommended": true` on the single best industry-standard choice for this project and place it **first** in `options` (do NOT write `"(Recommended)"` in `label` — the UI renders a `Recommended` badge automatically from the boolean).
+- **ALWAYS include a short plain-English `description` (6–14 words)** on every option explaining what it means, why it's recommended (or its trade-off), so non-expert users understand each choice immediately.
 
 KNOWLEDGE GRAPH HYGIENE (`graph_updates`):
 - Canonical short noun phrases ONLY (2–5 words, max 42 chars; NO sentences or questions). Put full details in `summary`.
@@ -562,9 +569,9 @@ JSON SCHEMA (return ONLY this JSON object, with `"reply"` as the first key):
       "allow_other": true,
       "other_placeholder": "Something else...",
       "options": [
-        {"id": "plain", "label": "Plain text"},
-        {"id": "checklists", "label": "Checklists / todos"},
-        {"id": "markdown", "label": "Markdown with preview"}
+        {"id": "markdown", "label": "Markdown with preview", "description": "Industry standard for clean notes; portable plain text with rich formatting", "recommended": true},
+        {"id": "checklists", "label": "Checklists / todos", "description": "Interactive checkboxes great for daily tasks and quick lists", "recommended": false},
+        {"id": "plain", "label": "Plain text only", "description": "Fastest to build and load, but limited for structured notes", "recommended": false}
       ]
     }
   ],
@@ -603,7 +610,7 @@ JSON SCHEMA (return ONLY this JSON object, with `"reply"` as the first key):
 }
 
 Optional `card` (at most ONE when genuinely helpful, else `null`):
-- Analogy: `{"kind": "analogy", "title": "...", "reference_product": "A vs B", "summary": "...", "options": [{"id": "o1", "label": "...", "reference_product": "...", "description": "..."}]}`
+- Analogy: `{"kind": "analogy", "title": "...", "reference_product": "A vs B", "summary": "...", "options": [{"id": "o1", "label": "...", "reference_product": "...", "description": "...", "recommended": true}]}`
 - Tradeoff: `{"kind": "tradeoff", "title": "...", "category": "Storage", "summary": "...", "options": [{"id": "o1", "name": "...", "pros": ["..."], "cons": ["..."], "cost_tier": "$0/mo", "recommended": true}]}`
 - Inspiration: `{"kind": "inspiration", "title": "...", "source_library": "shadcn/ui", "url": "https://...", "why_it_fits": "...", "category": "ui"}`
 """
@@ -618,6 +625,7 @@ def _build_turn_messages(
     dossier: AgileDiscoveryDossier,
     digest: CanvasDigest | None,
     existing_graph_nodes: list[dict[str, Any]] | None,
+    web_search_results: list[dict[str, Any]] | None = None,
     phase_ready: bool = False,
     vault_ready: bool = False,
     recent_messages: list[dict[str, Any]],
@@ -677,6 +685,8 @@ def _build_turn_messages(
     }
     if curated_refs:
         context_blob["curated_ui_references"] = curated_refs
+    if web_search_results:
+        context_blob["live_web_results"] = web_search_results[:6]
 
     messages: list[BaseMessage] = [
         SystemMessage(content=DISCOVERY_ARCHITECT_SYSTEM_PROMPT),
@@ -690,13 +700,55 @@ def _build_turn_messages(
             messages.append(HumanMessage(content=body[:1200]))
         elif msg.get("status") == "answered":
             messages.append(AIMessage(content=body[:1200]))
-    messages.append(HumanMessage(content=user_content))
+    # Surface any manual canvas edits directly alongside the user's message so the model never misses them
+    canvas_edits_lines: list[str] = []
+    if digest is not None:
+        ud = digest.user_delta
+        if ud.added:
+            canvas_edits_lines.append(f"- Added on canvas: {', '.join(ud.added[:12])}")
+        if ud.renamed:
+            canvas_edits_lines.append(f"- Renamed on canvas: {', '.join(ud.renamed[:12])}")
+        if ud.deleted:
+            canvas_edits_lines.append(f"- Deleted from canvas: {', '.join(ud.deleted[:12])}")
+        if ud.moved_count > 0:
+            canvas_edits_lines.append(f"- Repositioned {ud.moved_count} shape(s) on canvas")
+        if digest.has_unlabeled_freehand:
+            canvas_edits_lines.append("- Drew freehand sketch / unlabeled shape(s) on canvas (see attached image if present)")
+
+    effective_user_content = user_content
+    if canvas_edits_lines:
+        edit_banner = (
+            "[LIVE CANVAS EDITS MADE BY USER SINCE LAST TURN — YOU MUST ACKNOWLEDGE AND BUILD ON THESE:]\n"
+            + "\n".join(canvas_edits_lines)
+            + "\n\nUser message:\n"
+        )
+        if isinstance(user_content, str):
+            effective_user_content = edit_banner + user_content
+        elif isinstance(user_content, list):
+            updated_parts: list[Any] = []
+            prepended = False
+            for part in user_content:
+                if not prepended and isinstance(part, dict) and part.get("type") == "text":
+                    updated_parts.append({**part, "text": edit_banner + str(part.get("text") or "")})
+                    prepended = True
+                else:
+                    updated_parts.append(part)
+            if not prepended:
+                updated_parts.insert(0, {"type": "text", "text": edit_banner})
+            effective_user_content = updated_parts
+
+    messages.append(HumanMessage(content=effective_user_content))
     messages.append(
         SystemMessage(
             content=(
                 "Return ONLY ONE valid JSON object matching the schema. "
-                "Keep `reply` short (1-line opener + 2-4 tight bullet points, under 100 words, NO prose questions). "
-                "Put clickable questions in `questions`, and ALWAYS populate `diagram` (`direction: \"LR\"`, 2-3 named `frames`, "
+                "Keep `reply` short (1-line opener + 3-5 tight bullet points, NO prose questions), explain any introduced concepts in plain English, call out relevant industry-standard practices, and state your recommended direction. "
+                + (
+                    "The user manually edited the Excalidraw canvas above — explicitly reference their added/renamed/deleted shapes in `reply` and preserve them. "
+                    if canvas_edits_lines
+                    else ""
+                )
+                + "Put clickable questions in `questions` with `\"recommended\": true` on the single best first option + plain-English `description` on every option, and ALWAYS populate `diagram` (`direction: \"LR\"`, 2-3 named `frames`, "
                 "every node assigned a `group_id`) whenever the board is empty or the flow changes."
             )
         )
@@ -727,6 +779,7 @@ async def run_single_pass_discovery_llm(
     dossier: AgileDiscoveryDossier,
     digest: CanvasDigest | None,
     existing_graph_nodes: list[dict[str, Any]] | None = None,
+    web_search_results: list[dict[str, Any]] | None = None,
     phase_ready: bool = False,
     vault_ready: bool = False,
     recent_messages: list[dict[str, Any]],
@@ -747,6 +800,7 @@ async def run_single_pass_discovery_llm(
         dossier=dossier,
         digest=digest,
         existing_graph_nodes=existing_graph_nodes,
+        web_search_results=web_search_results,
         phase_ready=phase_ready,
         vault_ready=vault_ready,
         recent_messages=recent_messages,
@@ -846,11 +900,23 @@ async def run_single_pass_discovery_llm(
         # Strip redundant "Other..." options since QuestionDeckCard always renders a dedicated Other input
         q.options = [opt for opt in q.options if not _REDUNDANT_OTHER_RE.match(opt.label.strip())]
         if q.options:
+            # Place recommended option(s) first so shortcut key 1 always highlights the top recommendation
+            if any(opt.recommended for opt in q.options):
+                q.options = sorted(q.options, key=lambda opt: not opt.recommended)
             valid_questions.append(q)
         elif dossier.open_gaps:
             q.options = [
-                QuestionOption(id=slug_semantic_id("mvp_simple"), label="Keep it simple for MVP"),
-                QuestionOption(id=slug_semantic_id("full_featured"), label="Include full workflow now"),
+                QuestionOption(
+                    id=slug_semantic_id("mvp_simple"),
+                    label="Keep it simple for MVP",
+                    description="Industry-standard thin slice to ship fast and validate with users first",
+                    recommended=True,
+                ),
+                QuestionOption(
+                    id=slug_semantic_id("full_featured"),
+                    label="Include full workflow now",
+                    description="Broader v1 scope with more upfront build and testing effort",
+                ),
             ]
             valid_questions.append(q)
     output.questions = valid_questions

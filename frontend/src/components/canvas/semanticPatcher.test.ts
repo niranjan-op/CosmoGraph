@@ -142,10 +142,24 @@ describe('semanticPatcher (ELK compound orthogonal renderer)', () => {
         containerId: 'u-box',
         text: 'Checkout Modal',
       },
+      // Standalone unbound text dropped inside an unlabeled user box (common Excalidraw UX)
+      { id: 'u-free-box', type: 'rectangle', x: 500, y: 120, width: 140, height: 60 },
+      {
+        id: 'u-free-txt',
+        type: 'text',
+        x: 520,
+        y: 140,
+        width: 90,
+        height: 20,
+        containerId: null,
+        text: 'Redis Cache',
+      },
       { id: 'u-pen', type: 'freedraw', x: 10, y: 10, width: 40, height: 40 },
     ]
     const digest2 = buildCanvasDigest(withUserDrawing, 'b1', digest1, 'TB')
     assert.equal(digest2.has_unlabeled_freehand, true)
-    assert.deepEqual(digest2.user_delta.added, ['Checkout Modal'])
+    assert.deepEqual(digest2.user_delta.added, ['Checkout Modal', 'Redis Cache'])
+    // Ensure unbound text inside user shape was absorbed rather than producing "Sketch (rectangle)"
+    assert.equal(digest2.nodes.some((n) => n.label.startsWith('Sketch')), false)
   })
 })

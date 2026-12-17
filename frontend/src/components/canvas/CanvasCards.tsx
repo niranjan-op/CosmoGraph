@@ -136,14 +136,24 @@ export function CanvasCardView({
                   )}
                 >
                   <div className="flex min-w-0 flex-col gap-0.5">
-                    <span className="font-medium text-foreground">
-                      {opt.label}
-                      {opt.reference_product ? (
-                        <span className="ml-1 font-normal text-muted-foreground">
-                          ({opt.reference_product})
-                        </span>
-                      ) : null}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">
+                        {opt.label}
+                        {opt.reference_product ? (
+                          <span className="ml-1 font-normal text-muted-foreground">
+                            ({opt.reference_product})
+                          </span>
+                        ) : null}
+                      </span>
+                      {opt.recommended && (
+                        <Badge
+                          variant="secondary"
+                          className="border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0 text-[10px] font-medium text-cyan-700 dark:text-cyan-300"
+                        >
+                          Recommended
+                        </Badge>
+                      )}
+                    </div>
                     {opt.description && (
                       <span className="text-[11px] text-muted-foreground">{opt.description}</span>
                     )}

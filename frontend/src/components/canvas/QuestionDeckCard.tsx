@@ -5,6 +5,7 @@ import {
   PencilLineIcon,
   XIcon,
 } from 'lucide-react'
+import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import {
   Card,
@@ -242,7 +243,9 @@ export function QuestionDeckCard({
                     'group flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                     selected
                       ? 'border-primary/60 bg-primary/10 text-foreground'
-                      : 'border-border/60 bg-card/60 text-foreground/90 hover:border-border hover:bg-muted/70',
+                      : opt.recommended
+                        ? 'border-cyan-500/35 bg-cyan-500/[0.04] text-foreground hover:border-cyan-500/55 hover:bg-cyan-500/[0.08]'
+                        : 'border-border/60 bg-card/60 text-foreground/90 hover:border-border hover:bg-muted/70',
                   )}
                 >
                   <span
@@ -251,13 +254,26 @@ export function QuestionDeckCard({
                       'flex size-6 shrink-0 items-center justify-center rounded-md border text-xs font-medium tabular-nums transition-colors',
                       selected
                         ? 'border-primary bg-primary text-primary-foreground'
-                        : 'border-border bg-muted/80 text-muted-foreground group-hover:text-foreground',
+                        : opt.recommended
+                          ? 'border-cyan-500/40 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
+                          : 'border-border bg-muted/80 text-muted-foreground group-hover:text-foreground',
                     )}
                   >
                     {idx + 1}
                   </span>
-                  <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="text-sm font-medium leading-snug">{opt.label}</span>
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-medium leading-snug">{opt.label}</span>
+                      {opt.recommended && (
+                        <Badge
+                          variant="secondary"
+                          data-testid={`kc-question-opt-recommended-${idx + 1}`}
+                          className="border-cyan-500/35 bg-cyan-500/12 px-1.5 py-0 text-[10px] font-medium text-cyan-700 dark:text-cyan-300"
+                        >
+                          Recommended
+                        </Badge>
+                      )}
+                    </div>
                     {opt.description && (
                       <span className="text-xs text-muted-foreground">{opt.description}</span>
                     )}

@@ -100,6 +100,7 @@ export interface AnalogyOption {
   label: string
   reference_product: string
   description: string
+  recommended?: boolean
 }
 
 export interface TradeoffOption {
@@ -115,6 +116,7 @@ export interface QuestionOption {
   id: string
   label: string
   description?: string
+  recommended?: boolean
 }
 
 export interface DiscoveryQuestion {

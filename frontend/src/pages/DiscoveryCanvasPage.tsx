@@ -107,6 +107,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     () => MODELS.find((m) => m.tier === 'reasoning')?.id || 'nvidia/nemotron-3-ultra-550b-a55b:free',
   )
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(false)
 
   const [sessionData, setSessionData] = useState<CanvasSessionPayload | null>(null)
   const [loadingSession, setLoadingSession] = useState<boolean>(Boolean(projectId))
@@ -335,7 +336,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       const effBoardUuid = effSession?.active_board_uuid || null
       const effPhase = effSession?.phase || 'inception'
 
-      const digest = boardRef.current ? boardRef.current.getDigest() : null
+      const digest = boardRef.current ? boardRef.current.getDigest(true) : null
       let freehandSnapshot: string | null = null
       if (digest?.has_unlabeled_freehand && boardRef.current) {
         freehandSnapshot = await boardRef.current.exportFreehandSnapshot()
@@ -394,6 +395,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
             mode: executionMode,
             model: selectedModel || undefined,
             effort: selectedEffort,
+            web_search: webSearchEnabled,
             byokKey,
             serpKey,
           },
@@ -582,7 +584,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         abortRef.current = null
       }
     },
-    [executionMode, handleSaveBoard, selectedEffort, selectedModel, sessionData, user],
+    [executionMode, handleSaveBoard, selectedEffort, selectedModel, sessionData, user, webSearchEnabled],
   )
 
   // Fire pending initial turn immediately after `/canvas/new` -> `/projects/:id/canvas` redirect
@@ -897,6 +899,8 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       onSelectModel={setSelectedModel}
       selectedEffort={selectedEffort}
       onSelectEffort={setSelectedEffort}
+      webSearchEnabled={webSearchEnabled}
+      onToggleWebSearch={() => setWebSearchEnabled((v) => !v)}
       onSend={() => void handleSendChat()}
       onStop={() => abortRef.current?.abort()}
       onSubmitQuestionAnswers={(ans) => void handleSubmitQuestionAnswers(ans)}

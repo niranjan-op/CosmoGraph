@@ -2570,6 +2570,7 @@ export async function streamCanvasTurnApi(
     mode: 'managed' | 'byok'
     model?: string
     effort?: 'low' | 'medium' | 'high'
+    web_search?: boolean
     base_url?: string
     search_limits?: Record<string, number>
     byokKey?: string | null

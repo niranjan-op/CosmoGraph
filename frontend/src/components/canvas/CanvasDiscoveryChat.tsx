@@ -7,6 +7,7 @@ import {
   CircleDashedIcon,
   CpuIcon,
   FileTextIcon,
+  GlobeIcon,
   HelpCircleIcon,
   ListChecksIcon,
   PaperclipIcon,
@@ -104,6 +105,8 @@ export interface CanvasDiscoveryChatProps {
   onSelectModel: (modelId: string) => void
   selectedEffort: EffortLevel
   onSelectEffort: (effort: EffortLevel) => void
+  webSearchEnabled: boolean
+  onToggleWebSearch: () => void
   onSend: () => void
   onStop: () => void
   onSubmitQuestionAnswers: (formattedAnswer: string) => void
@@ -137,6 +140,8 @@ export function CanvasDiscoveryChat({
   onSelectModel,
   selectedEffort,
   onSelectEffort,
+  webSearchEnabled,
+  onToggleWebSearch,
   onSend,
   onStop,
   onSubmitQuestionAnswers,
@@ -523,6 +528,28 @@ export function CanvasDiscoveryChat({
                   </DropdownMenuGroup>
                 </DropdownMenuContent>
               </DropdownMenu>
+
+              <Button
+                type="button"
+                variant={webSearchEnabled ? 'secondary' : 'ghost'}
+                size="xs"
+                onClick={onToggleWebSearch}
+                aria-pressed={webSearchEnabled}
+                data-testid="kc-canvas-web-search-toggle"
+                title={
+                  webSearchEnabled
+                    ? 'Web search is ON — the agent will look up live docs, pricing, and benchmarks'
+                    : 'Turn on web search for live docs, pricing, and current tech benchmarks'
+                }
+                className={
+                  webSearchEnabled
+                    ? 'border border-cyan-500/40 bg-cyan-500/15 text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300'
+                    : 'text-muted-foreground'
+                }
+              >
+                <GlobeIcon data-icon="inline-start" />
+                <span>Web</span>
+              </Button>
             </div>
 
             {sending ? (
