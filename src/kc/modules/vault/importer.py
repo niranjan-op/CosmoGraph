@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.llm import scrub_secrets
+from src.kc.core.models import chat_model_for_request
 from src.kc.modules.artifacts.service import normalize_artifact_type
 from src.kc.modules.graph.extractor import extract_and_sync_document_graph
 from src.kc.modules.graph.gateway import (
@@ -114,7 +115,8 @@ def validate_and_read_vault_zip(zip_bytes: bytes) -> ParsedVaultArchive:
 
     raw_entries: dict[str, bytes] = {}
     warnings: list[str] = []
-    total_uncompressed = 0
+    total_header_uncompressed = 0
+    total_actual_uncompressed = 0
 
     buf.seek(0)
     try:
@@ -128,15 +130,16 @@ def validate_and_read_vault_zip(zip_bytes: bytes) -> ParsedVaultArchive:
                 norm = posixpath.normpath(info.filename.replace("\\", "/")).lstrip("/")
                 if _is_ignored_path(norm):
                     continue
-                total_uncompressed += max(0, int(info.file_size))
-                if total_uncompressed > MAX_VAULT_UNCOMPRESSED_BYTES:
+                total_header_uncompressed += max(0, int(info.file_size))
+                if total_header_uncompressed > MAX_VAULT_UNCOMPRESSED_BYTES:
                     raise VaultArchiveError(
                         f"Vault archive exceeds maximum uncompressed size ({MAX_VAULT_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)."
                     )
-                # Stream-read with hard cap so forged ZipInfo headers cannot bypass zip-bomb guard
+                remaining_budget = MAX_VAULT_UNCOMPRESSED_BYTES - total_actual_uncompressed
                 with zf.open(info, "r") as member:
-                    data = member.read(MAX_VAULT_UNCOMPRESSED_BYTES + 1)
-                if len(data) > MAX_VAULT_UNCOMPRESSED_BYTES:
+                    data = member.read(remaining_budget + 1)
+                total_actual_uncompressed += len(data)
+                if total_actual_uncompressed > MAX_VAULT_UNCOMPRESSED_BYTES:
                     raise VaultArchiveError(
                         f"Vault archive exceeds maximum uncompressed size ({MAX_VAULT_UNCOMPRESSED_BYTES // (1024 * 1024)} MB)."
                     )
@@ -219,7 +222,7 @@ def parse_structured_graph_markdown(rel_path: str, content: str) -> list[VaultNo
         if current_heading is None:
             return
         short_id, name = current_heading
-        status = "agreed"
+        status = "open" if node_type == "Question" else "agreed"
         summary = ""
         body_parts: list[str] = []
         in_meta_block = False
@@ -351,28 +354,47 @@ async def _ingest_vault_markdown_doc(
     description = f"Imported vault file ({rel_path}): {first_line}"[:240]
 
     doc_uuid_str = str(uuid.uuid4())
+    inserted_doc_uuid = (
+        await session.execute(
+            text(
+                """
+                INSERT INTO documents (
+                    doc_uuid, project_uuid, filename, doc_hash, uploaded_by,
+                    mime_type, size_bytes, status, doc_kind, description, page_count, deleted_at
+                )
+                VALUES (
+                    :d, :p, :fn, :h, :u,
+                    'text/markdown', :sz, 'ready', 'vault_doc', :desc, 1, NULL
+                )
+                ON CONFLICT (project_uuid, doc_hash) DO UPDATE SET
+                    filename = EXCLUDED.filename,
+                    uploaded_by = EXCLUDED.uploaded_by,
+                    mime_type = EXCLUDED.mime_type,
+                    size_bytes = EXCLUDED.size_bytes,
+                    status = 'ready',
+                    doc_kind = 'vault_doc',
+                    description = EXCLUDED.description,
+                    page_count = 1,
+                    error = NULL,
+                    deleted_at = NULL
+                RETURNING doc_uuid
+                """
+            ),
+            {
+                "d": doc_uuid_str,
+                "p": str(project_uuid),
+                "fn": filename[:240],
+                "h": doc_hash,
+                "u": str(user_uuid),
+                "sz": len(raw_bytes),
+                "desc": description,
+            },
+        )
+    ).scalar_one()
+    doc_uuid_str = str(inserted_doc_uuid)
     await session.execute(
-        text(
-            """
-            INSERT INTO documents (
-                doc_uuid, project_uuid, filename, doc_hash, uploaded_by,
-                mime_type, size_bytes, status, doc_kind, description, page_count
-            )
-            VALUES (
-                :d, :p, :fn, :h, :u,
-                'text/markdown', :sz, 'ready', 'vault_doc', :desc, 1
-            )
-            """
-        ),
-        {
-            "d": doc_uuid_str,
-            "p": str(project_uuid),
-            "fn": filename[:240],
-            "h": doc_hash,
-            "u": str(user_uuid),
-            "sz": len(raw_bytes),
-            "desc": description,
-        },
+        text("DELETE FROM chunks WHERE project_uuid = :p AND doc_uuid = :d"),
+        {"p": str(project_uuid), "d": doc_uuid_str},
     )
 
     chunks = _split_markdown_chunks(doc_uuid_str, rel_path, content)
@@ -597,7 +619,7 @@ async def import_project_vault(
                     status=node.status,
                     created_by=u_str,
                     evidence=ev_items or None,
-                    force_create=False,
+                    action="check",
                 )
                 nid = str(res.get("node_uuid") or "")
                 if not nid and res.get("candidates"):
@@ -708,6 +730,19 @@ async def import_project_vault(
                     artifacts_restored += 1
 
         # 3. Extract graph entities from top narrative markdown docs (bounded to avoid quota explosion)
+        extraction_llm = None
+        if mode == "byok" or model:
+            try:
+                extraction_llm, _ = chat_model_for_request(
+                    mode=mode,
+                    model=model,
+                    byok_api_key=byok_api_key,
+                    base_url=base_url,
+                    tier="light",
+                )
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"Graph extraction skipped model override: {scrub_secrets(str(exc))[:120]}")
+
         for rel_path, doc_uuid, chunks in _prioritize_external_extraction_docs(ingested_for_extraction):
             if check_cancel:
                 await check_cancel()
@@ -718,10 +753,22 @@ async def import_project_vault(
                     filename=rel_path,
                     chunks=chunks,
                     user_uuid=u_str,
+                    model=extraction_llm,
+                    meter_managed=(mode != "byok"),
                 )
                 if isinstance(ext_res, dict):
-                    nodes_merged += int(ext_res.get("nodes_written") or ext_res.get("nodes_created") or 0)
-                    edges_merged += int(ext_res.get("edges_written") or ext_res.get("edges_created") or 0)
+                    nodes_merged += int(
+                        ext_res.get("nodes_processed")
+                        or ext_res.get("nodes_written")
+                        or ext_res.get("nodes_created")
+                        or 0
+                    )
+                    edges_merged += int(
+                        ext_res.get("edges_processed")
+                        or ext_res.get("edges_written")
+                        or ext_res.get("edges_created")
+                        or 0
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("External vault graph extraction skipped for %s: %s", rel_path, scrub_secrets(str(exc)))
 

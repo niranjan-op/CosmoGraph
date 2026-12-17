@@ -135,9 +135,15 @@ def _build_extractor_model() -> BaseChatModel:
     return build_chat_model(spec)
 
 
-async def _call_graph_llm(prompt: str, *, model: BaseChatModel | None = None) -> GraphExtraction:
+async def _call_graph_llm(
+    prompt: str,
+    *,
+    model: BaseChatModel | None = None,
+    meter_managed: bool = True,
+) -> GraphExtraction:
     assert_not_shutdown_sync()
-    await reserve_managed_llm_call(None)
+    if meter_managed:
+        await reserve_managed_llm_call(None)
     chat_model = model or _build_extractor_model()
     structured = chat_model.with_structured_output(GraphExtraction)
     messages = [
@@ -170,6 +176,9 @@ async def extract_and_sync_document_graph(
     user_uuid: str | None,
     filename: str,
     chunks: list[dict[str, Any]],
+    *,
+    model: BaseChatModel | None = None,
+    meter_managed: bool = True,
 ) -> dict[str, Any]:
     global _AURA_SCHEMA_INITIALIZED
     if not chunks:
@@ -180,7 +189,10 @@ async def extract_and_sync_document_graph(
 
     prompt = _build_extraction_prompt(filename, chunks)
     try:
-        extracted = await _call_graph_llm(prompt)
+        if model is None and meter_managed:
+            extracted = await _call_graph_llm(prompt)
+        else:
+            extracted = await _call_graph_llm(prompt, model=model, meter_managed=meter_managed)
     except AppShutdownError:
         raise
     except Exception as exc:  # noqa: BLE001

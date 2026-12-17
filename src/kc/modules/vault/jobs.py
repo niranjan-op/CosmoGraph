@@ -15,13 +15,11 @@ from src.kc.core.storage import download_file, upload_bytes
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
     is_cancel_requested,
+    mark_failed_terminal,
     set_job_stage,
 )
 from src.kc.modules.ingestion.parsers.parse import (
     complete as complete_job,
-)
-from src.kc.modules.ingestion.parsers.parse import (
-    fail as fail_job,
 )
 from src.kc.modules.ingestion.parsers.parse import (
     mark_cancelled as mark_job_cancelled,
@@ -33,7 +31,7 @@ from src.kc.modules.vault.exporter import (
     render_deterministic_vault,
     synthesize_ai_vault_files,
 )
-from src.kc.modules.vault.importer import import_project_vault
+from src.kc.modules.vault.importer import VaultArchiveError, import_project_vault
 from src.kc.modules.vault.schema import slugify
 
 logger = logging.getLogger(__name__)
@@ -247,7 +245,7 @@ def launch_detached_vault_export_job(
                 logger.warning("Could not mark vault export job %s cancelled: %s", job_id, scrub_secrets(str(cancel_exc)))
         except Exception as exc:  # noqa: BLE001
             try:
-                await fail_job(job_id, scrub_secrets(str(exc)))
+                await mark_failed_terminal(job_id, scrub_secrets(str(exc)))
             except Exception as fail_exc:  # noqa: BLE001
                 logger.warning("Could not mark vault export job %s failed: %s", job_id, scrub_secrets(str(fail_exc)))
 
@@ -307,15 +305,19 @@ async def run_vault_import_job(job: dict[str, Any]) -> None:
     storage_path = str(payload.get("storage_path") or "")
     if not storage_path:
         raise ValueError("Vault import job missing storage_path")
-    await _execute_vault_import(
-        job_id=job_id,
-        project_uuid=str(job["project_uuid"]),
-        user_uuid=str(job["user_uuid"]),
-        storage_path=storage_path,
-        mode="managed",
-        base_url=payload.get("base_url"),
-        model=payload.get("model"),
-    )
+    try:
+        await _execute_vault_import(
+            job_id=job_id,
+            project_uuid=str(job["project_uuid"]),
+            user_uuid=str(job["user_uuid"]),
+            storage_path=storage_path,
+            mode="managed",
+            base_url=payload.get("base_url"),
+            model=payload.get("model"),
+        )
+    except VaultArchiveError as exc:
+        await mark_failed_terminal(job_id, scrub_secrets(str(exc)))
+        return
 
 
 def launch_detached_vault_import_job(
@@ -351,7 +353,7 @@ def launch_detached_vault_import_job(
                 logger.warning("Could not mark vault import job %s cancelled: %s", job_id, scrub_secrets(str(cancel_exc)))
         except Exception as exc:  # noqa: BLE001
             try:
-                await fail_job(job_id, scrub_secrets(str(exc)))
+                await mark_failed_terminal(job_id, scrub_secrets(str(exc)))
             except Exception as fail_exc:  # noqa: BLE001
                 logger.warning("Could not mark vault import job %s failed: %s", job_id, scrub_secrets(str(fail_exc)))
 

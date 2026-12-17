@@ -734,7 +734,7 @@ export function ProjectVaultDialog({
               </div>
             ) : (
               <div className="flex flex-col gap-4">
-                {(exportError || exportJob?.status === 'failed' || exportJob?.status === 'cancelled') && (
+                {(exportError || exportJob?.status === 'failed' || exportJob?.status === 'dead' || exportJob?.status === 'cancelled') && (
                   <div
                     role="alert"
                     className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
@@ -990,7 +990,7 @@ export function ProjectVaultDialog({
                   </div>
                 )}
 
-                {(importError || importJob?.status === 'failed' || importJob?.status === 'cancelled') && (
+                {(importError || importJob?.status === 'failed' || importJob?.status === 'dead' || importJob?.status === 'cancelled') && (
                   <div
                     role="alert"
                     className="flex items-start gap-2.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"

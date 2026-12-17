@@ -5,12 +5,13 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.kc.modules.graph.gateway import (
     ALLOWED_EDGE_TYPES,
     ALLOWED_NODE_TYPES,
     ALLOWED_STATUSES,
+    QUESTION_STATUSES,
 )
 
 VAULT_SCHEMA_VERSION = "kc.vault.v1"
@@ -134,6 +135,12 @@ class VaultNodeRecord(BaseModel):
             return "agreed"
         return norm
 
+    @model_validator(mode="after")
+    def _normalize_question_status(self) -> VaultNodeRecord:
+        if self.type == "Question" and self.status not in QUESTION_STATUSES:
+            self.status = "open"
+        return self
+
 
 class VaultEdgeRecord(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -150,6 +157,12 @@ class VaultEdgeRecord(BaseModel):
         if value not in ALLOWED_EDGE_TYPES:
             raise ValueError(f"Unsupported edge type: {value!r}")
         return value
+
+    @model_validator(mode="after")
+    def _normalize_supersedes_scope(self) -> VaultEdgeRecord:
+        if self.type == "SUPERSEDES" and self.scope not in ("full", "partial"):
+            self.scope = "full"
+        return self
 
 
 class VaultArtifactRecord(BaseModel):
@@ -218,7 +231,7 @@ Create a single directory `<project-slug>-vault/` containing:
    - `"schema": "kc.vault.v1"`
    - `"project": { "name": "...", "description": "..." }`
    - `"nodes"`: array of `{ "short_id", "type", "layer", "name", "status", "summary", "text", "aliases", "evidence": [{ "kind": "chunk", "ref": "path/to/file", "excerpt": "..." }] }`
-   - `"edges"`: array of `{ "src_short_id", "dst_short_id", "type", "scope": null | "full" | "partial", "aspects": [] }`
+   - `"edges"`: array of `{ "src_short_id", "dst_short_id", "type", "scope": "full" | "partial" | null, "aspects": [] }` (`SUPERSEDES` edges MUST set `scope` to `"full"` or `"partial"`)
    - `"artifacts"`: array of `{ "path": "artifacts/<slug>.md", "type": "architecture_plan|adr|prd|report|diagram|other", "title": "...", "status": "final|draft" }`
 
 ## Strict Schema Vocabulary

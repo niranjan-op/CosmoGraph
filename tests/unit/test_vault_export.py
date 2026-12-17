@@ -636,3 +636,148 @@ def test_vault_export_routes_prompt_enqueue_status_download_and_secret_hygiene(m
         assert client.get(f"/projects/{other_proj}/exports/vault/{job_id}/download").status_code == 404
     finally:
         main.app.dependency_overrides.clear()
+
+
+def test_render_vault_consumes_real_analytics_issues_detail_and_top_nodes_keys():
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+    )
+
+    state = VaultProjectState(
+        project_uuid="p1",
+        name="Orbit",
+        nodes=[
+            {
+                "node_uuid": "n3",
+                "type": "Module",
+                "layer": "What",
+                "role": "Structure",
+                "name": "Indexer Worker",
+                "status": "agreed",
+                "summary": "Indexes docs.",
+                "text": "",
+                "aliases": [],
+                "evidence": [],
+            }
+        ],
+    )
+    real_analytics = {
+        "lint": {
+            "issues": [
+                {
+                    "rule": "unjustified_decision",
+                    "severity": "high",
+                    "detail": "Decision lacks JUSTIFIES edge.",
+                }
+            ],
+            "summary": {"total": 1, "total_issues": 1},
+        },
+        "structure": {
+            "top_nodes": [
+                {
+                    "node_uuid": "n3",
+                    "pagerank": 0.612,
+                    "node": {"name": "Indexer Worker"},
+                }
+            ],
+            "clusters": [],
+        },
+    }
+    files, meta = render_deterministic_vault(state, real_analytics)
+    assert meta["lint_issue_count"] == 1
+    assert "Decision lacks JUSTIFIES edge." in files["graph/lint.md"]
+    assert "MOD-01 Indexer Worker" in files["graph/summary.md"]
+    assert "0.612" in files["graph/summary.md"]
+
+
+@pytest.mark.asyncio
+async def test_collect_project_vault_state_restricts_research_runs_to_shared_conversations():
+    from src.kc.modules.vault.exporter import collect_project_vault_state
+
+    executed_sql: list[str] = []
+
+    class _FakeMappings:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+        def all(self):
+            return self._rows
+
+    class _FakeExec:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return _FakeMappings(self._rows)
+
+    class _FakeSession:
+        async def execute(self, stmt, params=None):
+            sql = str(stmt)
+            executed_sql.append(sql)
+            if "FROM projects" in sql:
+                return _FakeExec([{"project_uuid": "p1", "name": "Demo", "description": ""}])
+            return _FakeExec([])
+
+    await collect_project_vault_state(_FakeSession(), "p1", include_research=True, include_conversations=False)  # type: ignore[arg-type]
+    rr_queries = [s for s in executed_sql if "FROM research_runs" in s]
+    assert len(rr_queries) == 1
+    assert "JOIN conversations" in rr_queries[0]
+    assert "visibility = 'shared'" in rr_queries[0]
+
+
+@pytest.mark.asyncio
+async def test_detached_vault_export_failure_marks_job_failed_terminally_not_queued():
+    from unittest.mock import AsyncMock
+
+    from src.kc.modules.vault import jobs as vault_jobs
+
+    with (
+        patch.object(vault_jobs, "_execute_vault_export", side_effect=RuntimeError("boom")),
+        patch.object(vault_jobs, "mark_failed_terminal", new=AsyncMock()) as term_fail,
+    ):
+        task = vault_jobs.launch_detached_vault_export_job(
+            job_id="j-fail-1",
+            project_uuid="p1",
+            user_uuid="u1",
+            mode="byok",
+            byok_api_key="sk-or-test",
+        )
+        await task
+        term_fail.assert_awaited_once()
+
+
+def test_serialize_job_row_strips_internal_storage_path():
+    from src.kc.modules.ingestion.parsers.parse import _serialize_job_row
+
+    row = {
+        "job_id": "j1",
+        "project_uuid": "p1",
+        "doc_uuid": None,
+        "type": "vault_import",
+        "status": "succeeded",
+        "stage": "ready",
+        "cancel_requested": False,
+        "attempts": 1,
+        "max_attempts": 3,
+        "error": None,
+        "payload": {
+            "storage_path": "imports/p1/u1/upload.zip",
+            "filename": "vault.zip",
+            "result": {
+                "storage_path": "exports/p1/j1/out.zip",
+                "files_ingested": 3,
+            },
+        },
+        "created_at": None,
+        "started_at": None,
+        "finished_at": None,
+    }
+    serialized = _serialize_job_row(row)
+    assert serialized["payload"] is not None
+    assert "storage_path" not in serialized["payload"]
+    assert "storage_path" not in serialized["payload"]["result"]
+    assert serialized["payload"]["result"]["files_ingested"] == 3

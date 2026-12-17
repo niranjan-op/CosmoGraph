@@ -330,12 +330,15 @@ async def collect_project_vault_state(
             await session.execute(
                 text(
                     """
-                    SELECT run_uuid, question, report, model_set, mode, finished_at
-                    FROM research_runs
-                    WHERE project_uuid = :p
-                      AND status = 'completed'
-                      AND report IS NOT NULL
-                    ORDER BY finished_at DESC NULLS LAST, updated_at DESC
+                    SELECT r.run_uuid, r.question, r.report, r.model_set, r.mode, r.finished_at
+                    FROM research_runs r
+                    JOIN conversations c ON c.convo_uuid = r.convo_uuid
+                    WHERE r.project_uuid = :p
+                      AND r.status = 'completed'
+                      AND r.report IS NOT NULL
+                      AND c.deleted_at IS NULL
+                      AND c.visibility = 'shared'
+                    ORDER BY r.finished_at DESC NULLS LAST, r.updated_at DESC
                     LIMIT 20
                     """
                 ),
@@ -804,7 +807,7 @@ def render_deterministic_vault(
 
     # 2. graph/summary.md (hubs, clusters, What-layer Mermaid diagram)
     struct = dict(analytics.get("structure") or {})
-    top_hubs = list(struct.get("top_hubs") or [])
+    top_hubs = list(struct.get("top_nodes") or struct.get("top_hubs") or [])
     mermaid_src = build_what_layer_mermaid(enriched_nodes, manifest_edges)
     summary_lines = [
         _frontmatter({"schema": VAULT_SCHEMA_VERSION, "kind": "graph_summary", "project": proj_name}),
@@ -821,7 +824,9 @@ def render_deterministic_vault(
         summary_lines.extend(["## Structural Hubs (PageRank)", ""])
         for hub in top_hubs[:10]:
             h_node = by_uuid.get(str(hub.get("node_uuid") or ""))
-            label = f"{h_node['short_id']} {scrub_secrets(h_node['name'])}" if h_node else scrub_secrets(str(hub.get("name") or "Node"))
+            nested_node = hub.get("node") if isinstance(hub.get("node"), dict) else {}
+            fallback_name = nested_node.get("name") or hub.get("name") or "Node"
+            label = f"{h_node['short_id']} {scrub_secrets(h_node['name'])}" if h_node else scrub_secrets(str(fallback_name))
             score = hub.get("pagerank")
             score_str = f" (`pagerank={score:.3f}`)" if isinstance(score, (int, float)) else ""
             summary_lines.append(f"- **{label}**{score_str}")
@@ -830,7 +835,7 @@ def render_deterministic_vault(
 
     # 3. graph/lint.md
     lint = dict(analytics.get("lint") or {})
-    findings = list(lint.get("findings") or [])
+    findings = list(lint.get("issues") or lint.get("findings") or [])
     lint_lines = [
         _frontmatter(
             {
@@ -850,7 +855,9 @@ def render_deterministic_vault(
         for idx, item in enumerate(findings, start=1):
             rule = scrub_secrets(str(item.get("rule") or "drift"))
             sev = scrub_secrets(str(item.get("severity") or "medium"))
-            msg = scrub_secrets(str(item.get("summary") or item.get("message") or json.dumps(item, default=str)))
+            msg = scrub_secrets(
+                str(item.get("detail") or item.get("summary") or item.get("message") or json.dumps(item, default=str))
+            )
             lint_lines.append(f"{idx}. **[{sev.upper()}] `{rule}`** — {msg}")
     files["graph/lint.md"] = "\n".join(lint_lines).strip() + "\n"
 

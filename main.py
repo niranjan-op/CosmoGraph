@@ -142,6 +142,7 @@ from src.kc.modules.usage.service import (
     refund_usage_event,
     upsert_search_limits,
 )
+from src.kc.modules.vault.importer import VaultArchiveError, validate_and_read_vault_zip
 from src.kc.modules.vault.jobs import (
     launch_detached_vault_export_job,
     launch_detached_vault_import_job,
@@ -3349,6 +3350,10 @@ async def start_project_vault_import(
         )
     if not zipfile.is_zipfile(io.BytesIO(data)):
         raise HTTPException(400, "Uploaded file is not a valid ZIP archive")
+    try:
+        validate_and_read_vault_zip(data)
+    except VaultArchiveError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     clean_byok = (x_llm_api_key or "").strip() or None
     upload_id = str(uuid.uuid4())
