@@ -151,6 +151,7 @@ import {
   SheetContent,
   SheetTitle,
 } from '../components/ui/sheet'
+import { GraphLoader } from '../components/shared/GraphLoader'
 import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
 import { useMediaQuery } from '../hooks/use-media-query'
@@ -1547,23 +1548,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
           projects: prev.projects.map((p) =>
             p.project_uuid === targetProjectId
               ? {
-                  ...p,
-                  summary_md:
-                    summary.summary_md !== undefined ? summary.summary_md : p.summary_md,
-                  summary_updated_at:
-                    summary.summary_updated_at !== undefined
-                      ? summary.summary_updated_at
-                      : p.summary_updated_at,
-                  summary_status: summary.summary_status ?? p.summary_status,
-                  summary_error:
-                    summary.summary_error !== undefined
-                      ? summary.summary_error
-                      : p.summary_error,
-                  summary_source_count:
-                    summary.summary_source_count !== undefined
-                      ? summary.summary_source_count
-                      : p.summary_source_count,
-                }
+                ...p,
+                summary_md:
+                  summary.summary_md !== undefined ? summary.summary_md : p.summary_md,
+                summary_updated_at:
+                  summary.summary_updated_at !== undefined
+                    ? summary.summary_updated_at
+                    : p.summary_updated_at,
+                summary_status: summary.summary_status ?? p.summary_status,
+                summary_error:
+                  summary.summary_error !== undefined
+                    ? summary.summary_error
+                    : p.summary_error,
+                summary_source_count:
+                  summary.summary_source_count !== undefined
+                    ? summary.summary_source_count
+                    : p.summary_source_count,
+              }
               : p,
           ),
         }
@@ -3593,12 +3594,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
       return (
         <div
           data-workspace-theme={store.theme}
-          className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background p-6 text-foreground"
+          className="relative flex min-h-dvh flex-col items-center justify-center bg-background p-6 text-foreground"
         >
-          <Spinner className="size-6 text-primary" />
-          <p className="text-xs font-medium text-muted-foreground">
-            Loading project workspace...
-          </p>
+          <GraphLoader
+            variant="bar"
+            label="Loading project workspace"
+            className="fixed inset-x-0 top-0 z-50"
+          />
+          <GraphLoader
+            variant="stage"
+            label="Opening project workspace…"
+            sublabel="Hydrating sources, conversations, and knowledge graph"
+          />
         </div>
       )
     }
@@ -3831,7 +3838,20 @@ export function ProjectWorkspacePage(): React.ReactElement {
       className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground"
     >
       {/* Top Workspace Header Bar */}
-      <header className="pt-safe flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-2.5 sm:gap-3 sm:px-4">
+      <header className="pt-safe relative flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/95 px-2.5 sm:gap-3 sm:px-4">
+        {(uploadingDoc || hasInFlightDocs || workspaceLoading) && (
+          <GraphLoader
+            variant="bar"
+            label={
+              uploadingDoc
+                ? 'Uploading document'
+                : hasInFlightDocs
+                  ? 'Indexing documents'
+                  : 'Syncing workspace'
+            }
+            className="absolute inset-x-0 bottom-0 z-30"
+          />
+        )}
         <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
           {activeWorkspaceView === 'workspace' && (
             <Button
@@ -6064,7 +6084,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       theme={store.theme}
                       refreshNonce={graphRefreshNonce}
                       expanded
-                      onExpandedChange={() => {}}
+                      onExpandedChange={() => { }}
                       onInspectDocument={handleInspectGraphDocument}
                       onStatsChange={setGraphStats}
                     />
@@ -6358,9 +6378,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
           <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-card/50 p-4">
             {loadingArtifactDetail ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-sm text-foreground/75">
-                <Spinner className="size-4 text-primary" />
-                <span>Loading artifact content...</span>
+              <div className="flex flex-col gap-3 py-6">
+                <GraphLoader variant="inline" label="Loading artifact content…" />
+                <Skeleton className="h-4 w-2/3" />
+                <Skeleton className="h-24 w-full rounded-lg" />
+                <Skeleton className="h-4 w-1/2" />
               </div>
             ) : selectedArtifactDetail &&
               selectedArtifactDetail.versions &&
@@ -6497,9 +6519,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
           <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border bg-card/40 p-3.5">
             {loadingInspectedChunks ? (
-              <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
-                <Spinner className="size-4 text-primary" />
-                <span>Loading indexed passages...</span>
+              <div className="flex flex-col gap-3 py-4">
+                <GraphLoader variant="inline" label="Loading indexed passages…" />
+                <Skeleton className="h-16 w-full rounded-lg" />
+                <Skeleton className="h-16 w-full rounded-lg" />
+                <Skeleton className="h-16 w-5/6 rounded-lg" />
               </div>
             ) : inspectedChunks.length === 0 ? (
               <p className="py-8 text-center text-xs text-muted-foreground">

@@ -1,4 +1,17 @@
 import { getDeviceId } from './device'
+import type {
+  CanvasBoardRecord,
+  CanvasCard,
+  CanvasDigest,
+  CanvasPhase,
+  CanvasSessionPayload,
+  CanvasTraceStep,
+  DiagramKind,
+  DiscoveryQuestion,
+  FeatureItem,
+  FeatureStatus,
+  SemanticBoardPatch,
+} from '../components/canvas/types'
 
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || 'http://127.0.0.1:8000'
@@ -2387,6 +2400,309 @@ export async function fetchProjectVaultImportStatusApi(
     },
   )
   return readApiResponse<VaultImportJobStatus>(res, 'Failed to check vault import status')
+}
+
+// ---------------------------------------------------------------------------
+// Interactive Discovery Canvas & Graph Node Inspector APIs
+// ---------------------------------------------------------------------------
+
+export async function bootstrapDiscoveryCanvasApi(
+  idToken: string,
+  payload: { initial_prompt: string; title?: string },
+): Promise<CanvasSessionPayload> {
+  const res = await fetch(`${API_BASE_URL}/canvas/bootstrap`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse<CanvasSessionPayload>(res, 'Failed to start discovery canvas')
+}
+
+export async function getProjectCanvasApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<CanvasSessionPayload> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas`, {
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<CanvasSessionPayload>(res, 'Failed to load discovery canvas')
+}
+
+export async function createCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  payload: { phase: CanvasPhase; title: string; diagram_kind: DiagramKind },
+): Promise<CanvasBoardRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse<CanvasBoardRecord>(res, 'Failed to create canvas board')
+}
+
+export async function saveCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  boardUuid: string,
+  payload: {
+    title?: string
+    scene_json?: Record<string, unknown>
+    semantic_index_json?: Record<string, unknown>
+    expected_revision?: number
+    force?: boolean
+  },
+): Promise<CanvasBoardRecord> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, {
+    method: 'PUT',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse<CanvasBoardRecord>(res, 'Failed to save canvas board')
+}
+
+export async function deleteCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  boardUuid: string,
+): Promise<{ deleted: boolean; board_uuid: string; active_board_uuid: string | null }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse<{ deleted: boolean; board_uuid: string; active_board_uuid: string | null }>(
+    res,
+    'Failed to delete canvas board',
+  )
+}
+
+export async function performCanvasActionApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    action:
+      | 'switch_phase'
+      | 'switch_board'
+      | 'adopt_card'
+      | 'skip_card'
+      | 'update_feature_status'
+      | 'dismiss_questions'
+    phase?: CanvasPhase
+    board_uuid?: string
+    card_id?: string
+    option_id?: string
+    feature_id?: string
+    feature_status?: FeatureStatus
+  },
+): Promise<{
+  session: CanvasSessionPayload
+  created_board?: CanvasBoardRecord | null
+  graph_sync?: { total_nodes?: number; synced_nodes?: unknown[] } | null
+}> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/actions`, {
+    method: 'POST',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse(res, 'Failed to apply canvas action')
+}
+
+export interface CanvasTurnDonePayload {
+  session_uuid: string
+  project_uuid: string
+  project_name: string
+  ai_message_uuid: string
+  answer: string
+  phase: CanvasPhase
+  active_board_uuid: string | null
+  state: CanvasSessionPayload['state']
+  cards: CanvasCard[]
+  patches: SemanticBoardPatch[]
+  questions?: DiscoveryQuestion[]
+  graph_sync: {
+    synced_nodes: Array<{ node_uuid: string; name: string; type: string; layer: string; status: string }>
+    synced_edges: Array<{ edge_uuid: string; type: string }>
+    total_nodes: number
+  }
+  metrics?: {
+    llm_calls: number
+    input_tokens: number
+    output_tokens: number
+  }
+}
+
+export interface CanvasStreamHandlers {
+  signal?: AbortSignal
+  onInit?: (payload: {
+    session_uuid: string
+    project_name: string
+    human_message_uuid: string
+    ai_message_uuid: string
+    phase: CanvasPhase
+    active_board_uuid: string | null
+  }) => void
+  onTrace?: (step: CanvasTraceStep) => void
+  onBoardCreated?: (board: CanvasBoardRecord) => void
+  onBoardSwitched?: (boardUuid: string) => void
+  onPatch?: (patch: SemanticBoardPatch) => void
+  onCard?: (card: CanvasCard) => void
+  onChecklistUpdated?: (features: FeatureItem[]) => void
+  onQuestions?: (questions: DiscoveryQuestion[]) => void
+  onGraphSynced?: (info: { total_nodes: number; synced_nodes: unknown[] }) => void
+  onToken?: (delta: string) => void
+}
+
+export async function streamCanvasTurnApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    query: string
+    board_uuid?: string | null
+    phase?: CanvasPhase
+    digest?: CanvasDigest | null
+    freehand_snapshot_data_url?: string | null
+    ephemeral_attachments?: Array<{
+      name: string
+      size_bytes?: number
+      content?: string
+      image_data_url?: string
+    }>
+    mode: 'managed' | 'byok'
+    model?: string
+    effort?: 'low' | 'medium' | 'high'
+    base_url?: string
+    search_limits?: Record<string, number>
+    byokKey?: string | null
+    serpKey?: string | null
+  },
+  handlers: CanvasStreamHandlers,
+): Promise<CanvasTurnDonePayload> {
+  const { byokKey, serpKey, ...bodyPayload } = payload
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/turns/stream`, {
+    method: 'POST',
+    signal: handlers.signal,
+    headers: {
+      ...buildRuntimeHeaders(idToken, { json: true, byokKey, serpKey }),
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify(bodyPayload),
+  })
+
+  if (!res.ok) {
+    await readApiResponse<never>(res, 'Failed to stream discovery canvas turn')
+  }
+  const reader = res.body?.getReader()
+  if (!reader) {
+    throw new ApiError('Browser did not return a readable stream for canvas turn', 502)
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let donePayload: CanvasTurnDonePayload | null = null
+
+  const processFrame = (rawFrame: string): void => {
+    const trimmed = rawFrame.trim()
+    if (!trimmed) return
+    let eventName = 'message'
+    const dataLines: string[] = []
+    for (const line of trimmed.split('\n')) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim()
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim())
+      }
+    }
+    if (dataLines.length === 0) return
+    const rawData = dataLines.join('\n')
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(rawData) as Record<string, unknown>
+    } catch {
+      return
+    }
+
+    if (eventName === 'init') {
+      handlers.onInit?.(parsed as Parameters<NonNullable<CanvasStreamHandlers['onInit']>>[0])
+    } else if (eventName === 'trace') {
+      handlers.onTrace?.(parsed as unknown as CanvasTraceStep)
+    } else if (eventName === 'board_created' && parsed.board) {
+      handlers.onBoardCreated?.(parsed.board as CanvasBoardRecord)
+    } else if (eventName === 'board_switched' && typeof parsed.board_uuid === 'string') {
+      handlers.onBoardSwitched?.(parsed.board_uuid)
+    } else if (eventName === 'canvas_patch') {
+      handlers.onPatch?.(parsed as unknown as SemanticBoardPatch)
+    } else if (eventName === 'card' && parsed.card) {
+      handlers.onCard?.(parsed.card as CanvasCard)
+    } else if (eventName === 'checklist_updated' && Array.isArray(parsed.features)) {
+      handlers.onChecklistUpdated?.(parsed.features as FeatureItem[])
+    } else if (eventName === 'questions' && Array.isArray(parsed.questions)) {
+      handlers.onQuestions?.(parsed.questions as DiscoveryQuestion[])
+    } else if (eventName === 'graph_synced') {
+      handlers.onGraphSynced?.(parsed as { total_nodes: number; synced_nodes: unknown[] })
+    } else if (eventName === 'token' && typeof parsed.delta === 'string') {
+      handlers.onToken?.(parsed.delta)
+    } else if (eventName === 'done') {
+      donePayload = parsed as unknown as CanvasTurnDonePayload
+    } else if (eventName === 'error') {
+      const status = typeof parsed.status === 'number' ? parsed.status : 500
+      const detail = parsed.detail
+      const message =
+        typeof detail === 'string'
+          ? detail
+          : detail && typeof detail === 'object' && 'message' in detail
+            ? String((detail as { message?: string }).message || 'Canvas turn failed')
+            : `Canvas turn failed (${status})`
+      throw new ApiError(message, status, detail)
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary !== -1) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      processFrame(frame)
+      boundary = buffer.indexOf('\n\n')
+    }
+  }
+  buffer += decoder.decode().replace(/\r\n/g, '\n')
+  if (buffer.trim()) {
+    processFrame(buffer)
+  }
+
+  if (!donePayload) {
+    throw new ApiError('Discovery stream ended before completion', 502)
+  }
+  return donePayload
+}
+
+export async function updateGraphNodeApi(
+  idToken: string,
+  projectUuid: string,
+  nodeUuid: string,
+  payload: { name?: string; summary?: string; status?: string },
+): Promise<{ node_uuid: string; name: string; summary: string; status: string }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/graph/nodes/${nodeUuid}`, {
+    method: 'PATCH',
+    headers: buildRuntimeHeaders(idToken, { json: true }),
+    body: JSON.stringify(payload),
+  })
+  return readApiResponse(res, 'Failed to update graph node')
+}
+
+export async function deleteGraphNodeApi(
+  idToken: string,
+  projectUuid: string,
+  nodeUuid: string,
+): Promise<{ deleted: boolean; node_uuid: string; deleted_edges: number }> {
+  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/graph/nodes/${nodeUuid}`, {
+    method: 'DELETE',
+    headers: buildRuntimeHeaders(idToken),
+  })
+  return readApiResponse(res, 'Failed to delete graph node')
 }
 
 

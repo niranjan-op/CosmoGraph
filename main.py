@@ -49,6 +49,28 @@ from src.kc.modules.artifacts.service import (
     list_project_artifacts,
     normalize_artifact_format,
 )
+from src.kc.modules.canvas.agent import run_canvas_turn
+from src.kc.modules.canvas.graph_sync import (
+    delete_project_graph_node,
+    update_project_graph_node,
+)
+from src.kc.modules.canvas.schemas import (
+    CanvasActionRequest,
+    CanvasBootstrapRequest,
+    CanvasTurnRequest,
+    CreateBoardRequest,
+    SaveBoardRequest,
+    UpdateGraphNodeRequest,
+)
+from src.kc.modules.canvas.service import (
+    CanvasRevisionConflictError,
+    apply_canvas_action,
+    bootstrap_canvas_project,
+    create_board as create_canvas_board,
+    delete_board as delete_canvas_board,
+    get_or_create_canvas_session,
+    save_board_scene,
+)
 from src.kc.modules.chat.agent import (
     _finalize_ai_message,
     _insert_turn_messages,
@@ -360,6 +382,8 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, ConversationWindowFullError):
         return HTTPException(status_code=409, detail=exc.to_dict())
+    if isinstance(exc, CanvasRevisionConflictError):
+        return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, ResearchConflictError):
         return HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, InvalidInterruptPayloadError):
@@ -3483,3 +3507,292 @@ async def get_project_vault_import_status(
     if row is None:
         raise HTTPException(404, "Vault import job not found")
     return _serialize_vault_job(dict(row), "vault_import")
+
+
+# ---------------------------------------------------------------------------
+# Interactive Discovery Canvas & Captured Knowledge Inspector
+# ---------------------------------------------------------------------------
+
+
+@app.post("/canvas/bootstrap")
+async def bootstrap_discovery_canvas_route(
+    body: CanvasBootstrapRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    try:
+        return await bootstrap_canvas_project(
+            session,
+            user_uuid=str(user["user_uuid"]),
+            initial_prompt=body.initial_prompt,
+            title=body.title,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/canvas")
+async def get_project_canvas_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await get_or_create_canvas_session(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/boards", status_code=201)
+async def create_canvas_board_route(
+    project_uuid: uuid.UUID,
+    body: CreateBoardRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await create_canvas_board(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            phase=body.phase,
+            title=body.title,
+            diagram_kind=body.diagram_kind,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.put("/projects/{project_uuid}/canvas/boards/{board_uuid}")
+async def save_canvas_board_route(
+    project_uuid: uuid.UUID,
+    board_uuid: uuid.UUID,
+    body: SaveBoardRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await save_board_scene(
+            session,
+            project_uuid=str(project_uuid),
+            board_uuid=str(board_uuid),
+            body=body,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/canvas/boards/{board_uuid}")
+async def delete_canvas_board_route(
+    project_uuid: uuid.UUID,
+    board_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await delete_canvas_board(
+            session,
+            project_uuid=str(project_uuid),
+            board_uuid=str(board_uuid),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/actions")
+async def perform_canvas_action_route(
+    project_uuid: uuid.UUID,
+    body: CanvasActionRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await apply_canvas_action(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            req=body,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/turns/stream")
+async def stream_canvas_turn_route(
+    project_uuid: uuid.UUID,
+    body: CanvasTurnRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+    x_serp_api_key: SerpApiKeyHeader = None,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    if not query_rate_limiter.allow(str(user["user_uuid"])):
+        raise HTTPException(429, "Rate limit exceeded for canvas discovery turns")
+
+    use_detached_db = get_session not in app.dependency_overrides and hasattr(session, "execute")
+    if use_detached_db and hasattr(session, "close"):
+        await session.close()
+
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+    async def _on_event(kind: str, payload: dict[str, Any]) -> None:
+        await queue.put((kind, payload))
+
+    async def _runner() -> None:
+        async def _execute_with_session(active_session: AsyncSession) -> None:
+            try:
+                await run_canvas_turn(
+                    session=active_session,
+                    project_uuid=str(project_uuid),
+                    user_uuid=str(user["user_uuid"]),
+                    query=body.query,
+                    board_uuid=body.board_uuid,
+                    phase=body.phase,
+                    digest=body.digest,
+                    freehand_snapshot_data_url=body.freehand_snapshot_data_url,
+                    ephemeral_attachments=[a.model_dump() for a in body.ephemeral_attachments],
+                    mode=body.mode,
+                    model=body.model,
+                    effort=body.effort,
+                    byok_api_key=x_llm_api_key,
+                    serp_api_key=x_serp_api_key,
+                    base_url=body.base_url,
+                    search_limits_override=body.search_limits,
+                    on_event=_on_event,
+                )
+            except Exception as exc:  # noqa: BLE001
+                http_exc = _http_error_for_domain_exc(exc)
+                if http_exc is not None:
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "status": http_exc.status_code,
+                                "detail": http_exc.detail,
+                            },
+                        )
+                    )
+                else:
+                    logging.getLogger(__name__).exception("Unhandled error in canvas turn stream")
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "status": 500,
+                                "detail": {
+                                    "code": "INTERNAL_ERROR",
+                                    "message": "Unexpected error running discovery canvas turn.",
+                                },
+                            },
+                        )
+                    )
+            finally:
+                await queue.put(None)
+
+        if use_detached_db:
+            async with SessionLocal() as bg_session:
+                await _execute_with_session(bg_session)
+        else:
+            await _execute_with_session(session)
+
+    asyncio.create_task(_runner())
+
+    async def _event_stream():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            kind, payload = item
+            yield _format_sse_frame(kind, payload)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.patch("/projects/{project_uuid}/graph/nodes/{node_uuid}")
+async def update_graph_node_route(
+    project_uuid: uuid.UUID,
+    node_uuid: uuid.UUID,
+    body: UpdateGraphNodeRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await update_project_graph_node(
+            session,
+            project_uuid=str(project_uuid),
+            node_uuid=str(node_uuid),
+            user_uuid=str(user["user_uuid"]),
+            name=body.name,
+            summary=body.summary,
+            status=body.status,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/graph/nodes/{node_uuid}")
+async def delete_graph_node_route(
+    project_uuid: uuid.UUID,
+    node_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await delete_project_graph_node(
+            session,
+            project_uuid=str(project_uuid),
+            node_uuid=str(node_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)

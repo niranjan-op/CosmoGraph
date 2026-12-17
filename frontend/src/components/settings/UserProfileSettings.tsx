@@ -11,7 +11,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../ui/select'
-import { Spinner } from '../ui/spinner'
+import { GraphLoader } from '../shared/GraphLoader'
+import { Skeleton } from '../ui/skeleton'
 import {
   clearProfileApi,
   fetchProfileApi,
@@ -232,9 +233,10 @@ export function UserProfileSettings({
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
-        <Spinner className="size-4" />
-        <span>Loading profile...</span>
+      <div className="flex flex-col gap-3 py-4">
+        <GraphLoader variant="inline" label="Loading profile…" />
+        <Skeleton className="h-12 w-full rounded-lg" />
+        <Skeleton className="h-24 w-full rounded-lg" />
       </div>
     )
   }

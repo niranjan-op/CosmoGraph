@@ -10,7 +10,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '../ui/select'
-import { Spinner } from '../ui/spinner'
+import { GraphLoader } from '../shared/GraphLoader'
+import { Skeleton } from '../ui/skeleton'
 import {
   fetchModelCatalogApi,
   fetchModelSetsApi,
@@ -184,9 +185,10 @@ export function ModelTiersSettings({
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
-        <Spinner className="size-4" />
-        <span>Loading model catalog and tier preferences...</span>
+      <div className="flex flex-col gap-3 py-4">
+        <GraphLoader variant="inline" label="Loading model catalog and tier preferences…" />
+        <Skeleton className="h-20 w-full rounded-xl" />
+        <Skeleton className="h-20 w-full rounded-xl" />
       </div>
     )
   }

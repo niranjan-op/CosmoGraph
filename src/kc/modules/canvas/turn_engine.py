@@ -1,0 +1,1028 @@
+"""Single-pass streaming Discovery Architect engine for the Interactive Discovery Canvas."""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.kc.core.config import settings
+from src.kc.core.llm import _get_llm_semaphore, scrub_secrets
+from src.kc.core.models import (
+    ainvoke_metered,
+    extract_message_usage_tokens,
+    message_text,
+)
+from src.kc.modules.canvas.dossier import (
+    AgileDiscoveryDossier,
+    AnalystDossierPatch,
+)
+from src.kc.modules.canvas.graph_sync import (
+    normalize_graph_edge_type,
+    normalize_graph_node_key,
+)
+from src.kc.modules.canvas.inspiration import search_curated_inspiration
+from src.kc.modules.canvas.patch_engine import (
+    apply_semantic_patch_to_index,
+    auto_frame_semantic_index,
+    lint_semantic_board,
+)
+from src.kc.modules.canvas.schemas import (
+    AnalogyOption,
+    CanvasCard,
+    CanvasDigest,
+    CanvasPhase,
+    DiagramKind,
+    DiscoveryQuestion,
+    QuestionOption,
+    SemanticBoardPatch,
+    SemanticEdge,
+    SemanticFrame,
+    SemanticNode,
+    TradeoffOption,
+    maybe_parse_json_list,
+    slug_semantic_id,
+)
+from src.kc.modules.canvas.service import _insert_board
+from src.kc.modules.graph.gateway import ALLOWED_NODE_TYPES
+from src.kc.modules.usage.budget import (
+    assert_not_shutdown_sync,
+    consume_global_resource,
+    usd_to_micros,
+)
+
+logger = logging.getLogger(__name__)
+
+_VALID_DIAGRAM_KINDS = {"flowchart", "dfd", "uml", "architecture", "deployment", "freeform"}
+_DIAGRAM_KIND_SYNONYMS: dict[str, str] = {
+    "user_flow": "flowchart",
+    "user_journey": "flowchart",
+    "flow": "flowchart",
+    "workflow": "flowchart",
+    "data_flow": "dfd",
+    "dataflow": "dfd",
+    "use_case": "uml",
+    "usecase": "uml",
+    "sequence": "uml",
+    "class": "uml",
+    "system": "architecture",
+    "system_architecture": "architecture",
+    "component": "architecture",
+    "tech_stack": "architecture",
+    "infra": "deployment",
+    "infrastructure": "deployment",
+    "cloud": "deployment",
+    "topology": "deployment",
+    "sketch": "freeform",
+    "wireframe": "freeform",
+    "diagram": "flowchart",
+}
+_NODE_TYPE_LOOKUP: dict[str, str] = {
+    **{t.lower(): t for t in ALLOWED_NODE_TYPES},
+    "persona": "ExternalEntity",
+    "actor": "ExternalEntity",
+    "user": "ExternalEntity",
+    "external_entity": "ExternalEntity",
+    "external": "ExternalEntity",
+    "process": "Module",
+    "service": "Module",
+    "component": "Module",
+    "data_store": "DataStore",
+    "store": "DataStore",
+    "database": "DataStore",
+    "data_object": "DataObject",
+}
+_VALID_STATUSES = {"open", "agreed", "deferred", "rejected", "superseded", "resolved"}
+
+CANVAS_JSON_START = "<<<CANVAS_JSON>>>"
+CANVAS_JSON_END = "<<<END_CANVAS_JSON>>>"
+_REDUNDANT_OTHER_RE = re.compile(r"^(other|something else|none of the above)[\s.…]*$", re.IGNORECASE)
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Extract the first JSON object from LLM text using stdlib JSONDecoder (strict=False)."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    candidate = fence.group(1) if fence else cleaned
+    start = candidate.find("{")
+    if start == -1:
+        return {}
+    decoder = json.JSONDecoder(strict=False)
+    for text_variant in (candidate[start:], re.sub(r",\s*([}\]])", r"\1", candidate[start:])):
+        try:
+            obj, _ = decoder.raw_decode(text_variant)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return {}
+
+
+def split_reply_and_canvas_json(raw_text: str) -> tuple[str, dict[str, Any]]:
+    """Split a model response into `(markdown_reply, structured_json_dict)`.
+
+    Supports:
+    1. Primary delimited format: `<markdown reply>\\n<<<CANVAS_JSON>>>\\n{...}\\n<<<END_CANVAS_JSON>>>`
+    2. Prose followed by a trailing ```json { ... } ``` block
+    3. Legacy all-JSON `{ "reply": "...", "questions": [...] }` — including recovery when
+       a model puts unescaped quotes or raw newlines inside `"reply"`.
+    """
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
+    if not cleaned:
+        return "", {}
+
+    # 1. Primary format: explicit <<<CANVAS_JSON>>> delimiter
+    if CANVAS_JSON_START in cleaned:
+        before, after = cleaned.split(CANVAS_JSON_START, 1)
+        if CANVAS_JSON_END in after:
+            after = after.split(CANVAS_JSON_END, 1)[0]
+        return before.strip(), extract_json_object(after)
+
+    # 2. Prose followed by a fenced JSON block containing structured canvas keys
+    fence_matches = list(re.finditer(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", cleaned, flags=re.IGNORECASE))
+    if fence_matches:
+        last_fence = fence_matches[-1]
+        parsed = extract_json_object(last_fence.group(1))
+        if parsed and any(k in parsed for k in ("questions", "diagram", "dossier_patch", "graph_updates", "card")):
+            before = cleaned[: last_fence.start()].strip()
+            reply = str(parsed.get("reply") or "").strip() if not before else before
+            return reply, parsed
+
+    # 3. Direct JSON object (legacy format or scripted test doubles)
+    if cleaned.startswith("{"):
+        parsed = extract_json_object(cleaned)
+        if parsed:
+            return str(parsed.get("reply") or "").strip(), parsed
+
+        # Recovery when unescaped quotes/newlines inside `"reply"` broke top-level JSON parsing:
+        # extract the raw `"reply"` body and parse the remaining structured keys as `{...}`.
+        tail_match = re.search(
+            r'"\s*,?\s*(?="(?:questions|diagram|card|dossier_patch|graph_updates|readiness_nudge)"\s*:)',
+            cleaned,
+        )
+        if tail_match:
+            tail_json = "{" + cleaned[tail_match.end() :]
+            parsed_tail = extract_json_object(tail_json)
+            reply_match = re.search(r'"reply"\s*:\s*"', cleaned)
+            raw_reply = ""
+            if reply_match and reply_match.end() < tail_match.start():
+                raw_reply = cleaned[reply_match.end() : tail_match.start()].strip()
+                raw_reply = raw_reply.replace("\\n", "\n").replace('\\"', '"').replace("\\t", "\t")
+            if parsed_tail:
+                return raw_reply, parsed_tail
+
+    return cleaned, {}
+
+
+class _JsonReplyStreamer:
+    """Incrementally streams `"reply"` from a JSON object response while scrubbing secrets across chunks."""
+
+    _KEY_RE = re.compile(r'"reply"\s*:\s*"')
+
+    def __init__(self, holdback: int = 48) -> None:
+        self._holdback = holdback
+        self._seek_buf = ""
+        self._out_buf = ""
+        self._state: Literal["seeking", "reading", "done"] = "seeking"
+        self._escape = False
+        self._unicode_buf: str | None = None
+        self._in_think = False
+        self.emitted_any = False
+
+    def feed(self, chunk: str) -> str:
+        if not chunk or self._state == "done":
+            return ""
+        if self._state == "seeking":
+            self._seek_buf += chunk
+            if "<think>" in self._seek_buf:
+                self._in_think = True
+            if self._in_think:
+                end_idx = self._seek_buf.find("</think>")
+                if end_idx == -1:
+                    return ""
+                self._seek_buf = self._seek_buf[end_idx + len("</think>") :]
+                self._in_think = False
+            match = self._KEY_RE.search(self._seek_buf)
+            if not match:
+                return ""
+            self._state = "reading"
+            remainder = self._seek_buf[match.end() :]
+            self._seek_buf = ""
+            return self._decode_and_emit(remainder)
+        return self._decode_and_emit(chunk)
+
+    def _decode_and_emit(self, text_part: str) -> str:
+        decoded: list[str] = []
+        for ch in text_part:
+            if self._unicode_buf is not None:
+                self._unicode_buf += ch
+                if len(self._unicode_buf) == 4:
+                    try:
+                        decoded.append(chr(int(self._unicode_buf, 16)))
+                    except ValueError:
+                        decoded.append("\\u" + self._unicode_buf)
+                    self._unicode_buf = None
+                continue
+            if self._escape:
+                self._escape = False
+                if ch == "n":
+                    decoded.append("\n")
+                elif ch == "t":
+                    decoded.append("\t")
+                elif ch == "r":
+                    decoded.append("\r")
+                elif ch == "u":
+                    self._unicode_buf = ""
+                else:
+                    decoded.append(ch)
+                continue
+            if ch == "\\":
+                self._escape = True
+                continue
+            if ch == '"':
+                self._state = "done"
+                break
+            decoded.append(ch)
+
+        if decoded:
+            self._out_buf += "".join(decoded)
+
+        if self._state == "done":
+            return self.flush()
+        if len(self._out_buf) > self._holdback:
+            safe = scrub_secrets(self._out_buf)
+            emit_now = safe[: -self._holdback]
+            self._out_buf = safe[-self._holdback :]
+            if emit_now:
+                self.emitted_any = True
+            return emit_now
+        return ""
+
+    def flush(self) -> str:
+        if not self._out_buf:
+            return ""
+        tail = scrub_secrets(self._out_buf)
+        self._out_buf = ""
+        if tail:
+            self.emitted_any = True
+        return tail
+
+
+_MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*([\s\S]*?)```", re.IGNORECASE)
+_MERMAID_NODE_TOKEN_RE = re.compile(
+    r'^(?P<id>[A-Za-z0-9_]+)\s*(?:'
+    r'\[\("?(?P<store>[^"\]]+?)"?\)\]'
+    r'|\(\["?(?P<actor>[^"\]]+?)"?\]\)'
+    r'|\{"?(?P<decision>[^"\}]+?)"?\}'
+    r'|\[\["?(?P<runtime>[^"\]]+?)"?\]\]'
+    r'|\[(?:"(?P<rect_q>[^"]+?)"|(?P<rect>[^\]]+?))\]'
+    r'|\((?:"(?P<round_q>[^"]+?)"|(?P<round>[^)]+?))\)'
+    r')?$'
+)
+_MERMAID_EDGE_LINE_RE = re.compile(
+    r"^\s*(?P<src>.+?)\s*(?:(?P<dashed>-\.-?(?:\s*(?P<dlabel>[^.-][^>]*?)\s*)?\.->)|(?P<solid>-->\s*(?:\|(?P<slabel>[^|]+?)\|)?))\s*(?P<dst>.+?)\s*$"
+)
+
+
+def extract_mermaid_flowchart_to_diagram(text_body: str) -> tuple[str, DiagramSpec | None]:
+    """Strip any leaked ```mermaid``` block from chat prose and convert it into a live Excalidraw DiagramSpec."""
+    match = _MERMAID_BLOCK_RE.search(text_body or "")
+    if not match:
+        return text_body, None
+
+    mermaid_src = match.group(1)
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    edges: list[dict[str, Any]] = []
+
+    def _register_node(token: str) -> str | None:
+        m = _MERMAID_NODE_TOKEN_RE.match(token.strip())
+        if not m:
+            return None
+        nid = slug_semantic_id(m.group("id"), "node")
+        kind = "process"
+        label = ""
+        if m.group("store"):
+            kind, label = "store", m.group("store")
+        elif m.group("actor"):
+            kind, label = "actor", m.group("actor")
+        elif m.group("decision"):
+            kind, label = "decision", m.group("decision")
+        elif m.group("runtime"):
+            kind, label = "runtime", m.group("runtime")
+        elif m.group("rect_q") or m.group("rect"):
+            label = m.group("rect_q") or m.group("rect") or ""
+        elif m.group("round_q") or m.group("round"):
+            label = m.group("round_q") or m.group("round") or ""
+        clean_label = label.strip().strip('"')
+        if nid not in nodes_by_id:
+            nodes_by_id[nid] = {"id": nid, "label": clean_label or nid.replace("_", " ").title(), "kind": kind}
+        elif clean_label:
+            nodes_by_id[nid]["label"] = clean_label
+            if kind != "process":
+                nodes_by_id[nid]["kind"] = kind
+        return nid
+
+    for raw_line in mermaid_src.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("%%", "style ", "classDef ", "class ", "flowchart ", "graph ", "subgraph ", "end")):
+            continue
+        em = _MERMAID_EDGE_LINE_RE.match(line)
+        if not em:
+            continue
+        src_id = _register_node(em.group("src"))
+        dst_id = _register_node(em.group("dst"))
+        if not src_id or not dst_id or src_id == dst_id:
+            continue
+        edge_label = (em.group("slabel") or em.group("dlabel") or "").strip()[:48]
+        edges.append(
+            {
+                "id": f"e_{len(edges) + 1}",
+                "source": src_id,
+                "target": dst_id,
+                "label": edge_label,
+                "style": "dashed" if em.group("dashed") else "solid",
+            }
+        )
+
+    cleaned_reply = _MERMAID_BLOCK_RE.sub("", text_body).strip()
+    cleaned_reply = re.sub(r"\n{3,}", "\n\n", cleaned_reply)
+    if not nodes_by_id:
+        return cleaned_reply, None
+
+    spec = DiagramSpec.model_validate(
+        {
+            "action": "patch_active",
+            "direction": "LR",
+            "nodes": list(nodes_by_id.values()),
+            "edges": edges,
+            "summary": "Updated diagram on canvas",
+        }
+    )
+    return cleaned_reply, spec
+
+
+class DiagramSpec(BaseModel):
+    """Inline diagram patch or new-board spec produced in the single-pass response."""
+
+    action: Literal["none", "patch_active", "create_board"] = "none"
+    board_title: str = Field(default="User Journey", max_length=100)
+    diagram_kind: DiagramKind = "flowchart"
+    direction: Literal["LR", "TB"] = "LR"
+    frames: list[SemanticFrame] = Field(default_factory=list)
+    nodes: list[SemanticNode] = Field(default_factory=list)
+    edges: list[SemanticEdge] = Field(default_factory=list)
+    remove_ids: list[str] = Field(default_factory=list)
+    summary: str = Field(default="", max_length=320)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return {}
+        d = dict(data)
+        raw_action = str(d.get("action") or d.get("board_action") or "").strip().lower()
+        has_nodes = bool(d.get("nodes") or d.get("upsert_nodes") or d.get("remove_ids"))
+        if "create" in raw_action:
+            d["action"] = "create_board"
+        elif "patch" in raw_action or "update" in raw_action or (not raw_action and has_nodes):
+            d["action"] = "patch_active"
+        else:
+            d["action"] = "none"
+
+        title = str(d.get("board_title") or d.get("title") or "User Journey").strip()
+        d["board_title"] = title[:100] or "User Journey"
+
+        raw_kind = str(d.get("diagram_kind") or d.get("kind") or "flowchart").strip().lower().replace(" ", "_")
+        if raw_kind not in _VALID_DIAGRAM_KINDS:
+            raw_kind = _DIAGRAM_KIND_SYNONYMS.get(raw_kind, "flowchart")
+        d["diagram_kind"] = raw_kind
+
+        raw_dir = str(d.get("direction") or "LR").strip().upper()
+        d["direction"] = "TB" if raw_dir in ("TB", "TD", "VERTICAL", "TOP_DOWN", "TOP-DOWN") else "LR"
+
+        for src_k, dst_k in (("upsert_frames", "frames"), ("upsert_nodes", "nodes"), ("upsert_edges", "edges")):
+            if src_k in d and dst_k not in d:
+                d[dst_k] = d.pop(src_k)
+        for key in ("frames", "nodes", "edges", "remove_ids"):
+            if key in d:
+                d[key] = maybe_parse_json_list(d[key]) or []
+        d["remove_ids"] = [str(x).strip() for x in d.get("remove_ids", []) if str(x).strip()]
+        d["summary"] = str(d.get("summary") or "")[:320]
+        return d
+
+
+class GraphDeltaSpec(BaseModel):
+    nodes: list[dict[str, Any]] = Field(default_factory=list)
+    edges: list[dict[str, Any]] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return {}
+        raw_nodes = maybe_parse_json_list(data.get("nodes") or []) or []
+        raw_edges = maybe_parse_json_list(data.get("edges") or []) or []
+        clean_nodes: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for item in raw_nodes[:8]:
+            if isinstance(item, str) and item.strip():
+                name = item.strip()[:64]
+                ck = normalize_graph_node_key(name)
+                if ck and ck not in seen_keys:
+                    seen_keys.add(ck)
+                    clean_nodes.append({"name": name, "type": "Requirement", "status": "agreed", "summary": ""})
+            elif isinstance(item, dict):
+                name = str(item.get("name") or item.get("title") or item.get("label") or "").strip()[:64]
+                ck = normalize_graph_node_key(name)
+                if not name or not ck or ck in seen_keys:
+                    continue
+                seen_keys.add(ck)
+                t_raw = str(item.get("type") or "Requirement").strip().lower().replace(" ", "_")
+                n_type = _NODE_TYPE_LOOKUP.get(t_raw, "Requirement")
+                st_raw = str(item.get("status") or "agreed").strip().lower()
+                n_status = st_raw if st_raw in _VALID_STATUSES else "agreed"
+                clean_nodes.append(
+                    {
+                        "name": name,
+                        "type": n_type,
+                        "status": n_status,
+                        "summary": str(item.get("summary") or "")[:400],
+                        "description": str(item.get("description") or "")[:1200],
+                    }
+                )
+        clean_edges: list[dict[str, Any]] = []
+        for item in raw_edges[:14]:
+            if isinstance(item, dict):
+                src = str(item.get("src_name") or item.get("source") or item.get("from") or "").strip()
+                dst = str(item.get("dst_name") or item.get("target") or item.get("to") or "").strip()
+                if not src or not dst or src.lower() == dst.lower():
+                    continue
+                e_type = normalize_graph_edge_type(str(item.get("type") or "FLOWS_TO")) or "FLOWS_TO"
+                clean_edges.append({"src_name": src, "dst_name": dst, "type": e_type})
+        return {"nodes": clean_nodes, "edges": clean_edges}
+
+
+class DiscoveryTurnOutput(BaseModel):
+    """Unified single-pass output: reply + questions + diagram + optional card + dossier + KG delta."""
+
+    reply: str = Field(default="")
+    questions: list[DiscoveryQuestion] = Field(default_factory=list)
+    diagram: DiagramSpec | None = None
+    card: dict[str, Any] | None = None
+    dossier_patch: AnalystDossierPatch = Field(default_factory=AnalystDossierPatch)
+    graph_updates: GraphDeltaSpec = Field(default_factory=GraphDeltaSpec)
+    readiness_nudge: Literal["none", "propose_system_design", "mark_vault_ready"] = "none"
+    readiness_summary: str = Field(default="", max_length=320)
+    readiness_highlights: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return {}
+        d = dict(data)
+        d["reply"] = str(d.get("reply") or d.get("message") or d.get("answer") or "").strip()
+        d["questions"] = (maybe_parse_json_list(d.get("questions") or []) or [])[:3]
+        if not isinstance(d.get("diagram"), dict):
+            d["diagram"] = None
+        if not isinstance(d.get("card"), dict):
+            d["card"] = None
+        if not isinstance(d.get("dossier_patch"), dict):
+            d["dossier_patch"] = {}
+        if not isinstance(d.get("graph_updates"), dict):
+            d["graph_updates"] = {}
+        raw_nudge = str(d.get("readiness_nudge") or "none").strip().lower()
+        d["readiness_nudge"] = (
+            raw_nudge if raw_nudge in {"none", "propose_system_design", "mark_vault_ready"} else "none"
+        )
+        d["readiness_summary"] = str(d.get("readiness_summary") or "")[:320]
+        d["readiness_highlights"] = [
+            str(h)[:160]
+            for h in (maybe_parse_json_list(d.get("readiness_highlights") or []) or [])
+            if str(h).strip()
+        ][:6]
+        return d
+
+
+DISCOVERY_ARCHITECT_SYSTEM_PROMPT = """\
+You are CosmoGraph's **Principal Systems & Product Architect** collaborating live at an interactive whiteboard.
+Return ONLY ONE valid JSON object (no text outside the JSON).
+
+STYLE & BREVITY (CRITICAL — NO WALLS OF TEXT):
+- Keep `reply` SHORT and scannable (**55–110 words max** on `low`/`medium`, up to 160 words on `high`):
+  - Start with 1 crisp sentence acknowledging what the user said (or canvas edits) and what you sketched on the board.
+  - Follow with **2 to 4 tight bullet points** (`- **Label:** 1 sharp line`) covering key trade-offs, design rationale, or blind spots.
+  - **NEVER write essays, textbook paragraphs, or echo phase/dimension headings** (no "Inception — Product Foundations", no "Dossier snapshot" tables).
+  - **NEVER write questions or option lists inside `reply`** — ALL questions go strictly in the `questions` JSON array so the UI renders clickable cards.
+  - **NEVER leak internal IDs** (`n_*`, `f_*`, `stage_*`, `e1`) in `reply` or `questions`.
+  - **STRICT ATTRIBUTION:** Only quote wording that literally appears in `original_user_prompt`, `latest_user_message`, or prior human messages — never quote `internal_working_summary_not_user_quote`.
+  - Only include a compact ```` ```mermaid ```` block in `reply` if a small auxiliary sequence/state diagram adds value beyond the main Excalidraw board; NEVER use Mermaid in chat as a substitute for updating `diagram`.
+
+PHASE BOUNDARY:
+- **`inception` (Product & UX ONLY):**
+  - Cover: (1) primary user & pain point, (2) core flow & content types (e.g. plain text vs Markdown vs checklists/attachments), (3) organization & search (folders/tags/pinning), (4) MVP slice & edge cases.
+  - **NEVER ask about budget, hosting, database engines (IndexedDB/Postgres/KV), or auth implementation in `inception`.** If the user volunteers one, save it in `dossier_patch.add_constraints` and keep questions on product/UX.
+  - Emit an `analogy` card when product UX could follow distinct real-world models (e.g. Apple Notes vs Google Keep vs Notion).
+  - Set `readiness_nudge: "propose_system_design"` ONLY once (`phase_ready` is false) and ONLY after Turn 2+ when product/UX scope is genuinely agreed.
+- **`system_design` (Architecture, Stack, Hosting & UI):**
+  - When the active System Design board is empty, sketch a layered `architecture` diagram (`action: "patch_active"`, `direction: "LR"`) and ask undecided technical questions (budget, platforms/scale, storage/sync, auth, hosting, UI direction).
+  - Emit a `tradeoff` card (2–3 concrete options with `pros`, `cons`, `cost_tier`, `recommended`) or an `inspiration` card using ONLY verified URLs from `curated_ui_references`.
+  - Set `readiness_nudge: "mark_vault_ready"` ONLY once (`vault_ready` is false) after architecture, storage/sync, auth, deployment, and UI direction are agreed.
+
+EXCALIDRAW DIAGRAM RULES (ALWAYS DRAW ON TURN 1 / EMPTY BOARD):
+- If `active_board.node_count == 0`, ALWAYS populate `diagram` (`action: "patch_active"`) with a crisp 6–9 node Walking Skeleton — NEVER delay drawing! Use `"create_board"` only for a genuinely distinct view (e.g. Architecture / Deployment).
+- **Widescreen `"LR"` Stage Columns:** ALWAYS use `direction: "LR"` with **2 to 3 named `frames`** (e.g. `1. Entry & Capture`, `2. Organize & Find`, `3. Sync & Share`) and assign EVERY node a valid `group_id`.
+- **Node Variety & Crisp Copy:** Use at least 3 distinct `kind` values (`actor`, `process`, `decision` ending with `?` + labeled branches, `store`, `external`, `module`, `runtime`). Labels 2–5 words (max 36 chars); edge labels 1–3 words. Reuse existing `node.id` values when patching.
+
+QUESTIONS RULES:
+- Put 2–3 high-leverage clickable questions in `questions` (`1` on `low`). Each needs 3–4 concrete, domain-specific `options` (NEVER add a generic `"Other..."` option — the UI adds `"Something else..."` automatically) and `allow_other: true`. Set `multi_select: true` whenever multiple answers make sense.
+
+KNOWLEDGE GRAPH HYGIENE (`graph_updates`):
+- Canonical short noun phrases ONLY (2–5 words, max 42 chars; NO sentences or questions). Put full details in `summary`.
+- Reuse EXACT names from `existing_graph_nodes` — never mint synonyms.
+- Emit 0–5 high-signal nodes AND **2–8 explicit `edges`** connecting every new node to another new or existing node using ONLY: `DECOMPOSES_INTO`, `FLOWS_TO`, `READS`, `WRITES`, `HOSTS`, `JUSTIFIES`, `REJECTED_FOR`, `SUPERSEDES`, `SATISFIES`, `RELIES_ON`, `RESOLVES`.
+
+JSON SCHEMA (return ONLY this JSON object, with `"reply"` as the first key):
+{
+  "reply": "1-line summary of board update\\n- **Key point 1:** concise insight\\n- **Key point 2:** concrete trade-off or blind spot",
+  "questions": [
+    {
+      "id": "content_types",
+      "prompt": "Which note formats should ship in v1?",
+      "multi_select": true,
+      "allow_other": true,
+      "other_placeholder": "Something else...",
+      "options": [
+        {"id": "plain", "label": "Plain text"},
+        {"id": "checklists", "label": "Checklists / todos"},
+        {"id": "markdown", "label": "Markdown with preview"}
+      ]
+    }
+  ],
+  "diagram": {
+    "action": "patch_active",
+    "board_title": "User Journey",
+    "diagram_kind": "flowchart",
+    "direction": "LR",
+    "frames": [{"id": "f_entry", "label": "1. Capture"}, {"id": "f_core", "label": "2. Organize"}, {"id": "f_out", "label": "3. Find & Share"}],
+    "nodes": [{"id": "user", "label": "User", "kind": "actor", "group_id": "f_entry"}],
+    "edges": [{"id": "e1", "source": "user", "target": "create_note", "label": "creates", "style": "solid"}],
+    "remove_ids": [],
+    "summary": "Short summary of board update"
+  },
+  "card": null,
+  "dossier_patch": {
+    "vision": "1-sentence factual summary",
+    "walking_skeleton_summary": "End-to-end thin slice",
+    "upsert_personas": [],
+    "upsert_stories": [],
+    "dimension_updates": {},
+    "add_constraints": [],
+    "open_gaps": [],
+    "pivot_detected": false,
+    "pivot_summary": "",
+    "replaced_choice": "",
+    "new_direction": ""
+  },
+  "graph_updates": {
+    "nodes": [{"name": "Notes Web App", "type": "Module", "status": "open", "summary": "..."}],
+    "edges": [{"src_name": "User", "dst_name": "Notes Web App", "type": "FLOWS_TO"}]
+  },
+  "readiness_nudge": "none",
+  "readiness_summary": "",
+  "readiness_highlights": []
+}
+
+Optional `card` (at most ONE when genuinely helpful, else `null`):
+- Analogy: `{"kind": "analogy", "title": "...", "reference_product": "A vs B", "summary": "...", "options": [{"id": "o1", "label": "...", "reference_product": "...", "description": "..."}]}`
+- Tradeoff: `{"kind": "tradeoff", "title": "...", "category": "Storage", "summary": "...", "options": [{"id": "o1", "name": "...", "pros": ["..."], "cons": ["..."], "cost_tier": "$0/mo", "recommended": true}]}`
+- Inspiration: `{"kind": "inspiration", "title": "...", "source_library": "shadcn/ui", "url": "https://...", "why_it_fits": "...", "category": "ui"}`
+"""
+
+
+def _build_turn_messages(
+    *,
+    phase: CanvasPhase,
+    project_name: str,
+    boards: list[dict[str, Any]],
+    active_board: dict[str, Any] | None,
+    dossier: AgileDiscoveryDossier,
+    digest: CanvasDigest | None,
+    existing_graph_nodes: list[dict[str, Any]] | None,
+    phase_ready: bool = False,
+    vault_ready: bool = False,
+    recent_messages: list[dict[str, Any]],
+    user_content: Any,
+    clean_query: str,
+    effort: Literal["low", "medium", "high"],
+) -> list[BaseMessage]:
+    active_sem = (active_board or {}).get("semantic_index_json") or {}
+    active_node_count = len(active_sem.get("nodes") or []) if isinstance(active_sem, dict) else 0
+
+    curated_refs: list[dict[str, Any]] = []
+    if phase == "system_design" or any(
+        kw in clean_query.lower() for kw in ("ui", "design", "layout", "dashboard", "theme", "component", "landing")
+    ):
+        curated_refs = search_curated_inspiration(
+            f"{clean_query} {dossier.vision}",
+            limit=4,
+        )
+
+    inception_dims = {
+        "problem_and_personas",
+        "walking_skeleton_flow",
+        "mvp_scope_and_slicing",
+        "edge_cases_and_rules",
+    }
+    dossier_dump = dossier.model_dump()
+    if phase == "inception":
+        # Hide System Design dimensions during Inception so the model doesn't prematurely interrogate budget/DB/auth
+        dossier_dump["dimensions"] = {
+            k: v for k, v in (dossier_dump.get("dimensions") or {}).items() if k in inception_dims
+        }
+
+    context_blob: dict[str, Any] = {
+        "project_name": project_name,
+        "phase": phase,
+        "phase_ready": phase_ready,
+        "vault_ready": vault_ready,
+        "effort": effort,
+        "max_questions": 1 if effort == "low" else 3,
+        "original_user_prompt": dossier.original_user_prompt,
+        "latest_user_message": clean_query[:2000],
+        "internal_working_summary_not_user_quote": dossier.vision,
+        "active_board": {
+            "board_uuid": active_board.get("board_uuid") if active_board else None,
+            "title": active_board.get("title") if active_board else None,
+            "diagram_kind": active_board.get("diagram_kind") if active_board else None,
+            "node_count": active_node_count,
+            "semantic_index": active_sem if active_node_count > 0 else None,
+        },
+        "boards_summary": [
+            {"board_uuid": b["board_uuid"], "phase": b["phase"], "title": b["title"], "kind": b["diagram_kind"]}
+            for b in boards
+        ],
+        "current_dossier": dossier_dump,
+        "canvas_digest": digest.model_dump() if digest is not None else None,
+        "existing_graph_nodes": existing_graph_nodes or [],
+    }
+    if curated_refs:
+        context_blob["curated_ui_references"] = curated_refs
+
+    messages: list[BaseMessage] = [
+        SystemMessage(content=DISCOVERY_ARCHITECT_SYSTEM_PROMPT),
+        SystemMessage(content=f"Session context:\n{json.dumps(context_blob, indent=2)}"),
+    ]
+    for msg in recent_messages[-8:]:
+        body = str(msg.get("content") or "").strip()
+        if not body:
+            continue
+        if msg.get("type") == "human":
+            messages.append(HumanMessage(content=body[:1200]))
+        elif msg.get("status") == "answered":
+            messages.append(AIMessage(content=body[:1200]))
+    messages.append(HumanMessage(content=user_content))
+    messages.append(
+        SystemMessage(
+            content=(
+                "Return ONLY ONE valid JSON object matching the schema. "
+                "Keep `reply` short (1-line opener + 2-4 tight bullet points, under 100 words, NO prose questions). "
+                "Put clickable questions in `questions`, and ALWAYS populate `diagram` (`direction: \"LR\"`, 2-3 named `frames`, "
+                "every node assigned a `group_id`) whenever the board is empty or the flow changes."
+            )
+        )
+    )
+    return messages
+
+
+def _supports_live_streaming(chat_model: Any) -> bool:
+    """Return True for real LangChain streaming models; False for minimal test doubles."""
+    cls = type(chat_model)
+    astream_fn = getattr(cls, "astream", None)
+    if astream_fn is None:
+        return False
+    # BaseChatModel defines astream; custom mocks that don't inherit BaseChatModel and only define ainvoke return False
+    if isinstance(chat_model, BaseChatModel):
+        return True
+    return callable(astream_fn)
+
+
+async def run_single_pass_discovery_llm(
+    *,
+    session: AsyncSession,
+    chat_model: Any,
+    phase: CanvasPhase,
+    project_name: str,
+    boards: list[dict[str, Any]],
+    active_board: dict[str, Any] | None,
+    dossier: AgileDiscoveryDossier,
+    digest: CanvasDigest | None,
+    existing_graph_nodes: list[dict[str, Any]] | None = None,
+    phase_ready: bool = False,
+    vault_ready: bool = False,
+    recent_messages: list[dict[str, Any]],
+    user_content: Any,
+    clean_query: str,
+    effort: Literal["low", "medium", "high"],
+    on_reply_delta: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[DiscoveryTurnOutput, int, int, bool]:
+    """Invoke the Discovery Architect in ONE streaming LLM call.
+
+    Returns `(output, input_tokens, output_tokens, streamed_live)`.
+    """
+    messages = _build_turn_messages(
+        phase=phase,
+        project_name=project_name,
+        boards=boards,
+        active_board=active_board,
+        dossier=dossier,
+        digest=digest,
+        existing_graph_nodes=existing_graph_nodes,
+        phase_ready=phase_ready,
+        vault_ready=vault_ready,
+        recent_messages=recent_messages,
+        user_content=user_content,
+        clean_query=clean_query,
+        effort=effort,
+    )
+
+    in_tok = 0
+    out_tok = 0
+    streamed_live = False
+
+    # Enforce strict JSON mode on OpenAI/OpenRouter chat models so free models never drift into essay mode
+    active_model: Any = chat_model
+    json_mode_bound = False
+    if isinstance(chat_model, ChatOpenAI):
+        try:
+            active_model = chat_model.bind(response_format={"type": "json_object"})
+            json_mode_bound = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not bind json_object response_format: %s", exc)
+
+    if _supports_live_streaming(chat_model) and on_reply_delta is not None:
+        assert_not_shutdown_sync()
+        await consume_global_resource(
+            session,
+            kind="llm_call",
+            amount=1,
+            cap=settings.global_daily_llm_calls,
+            cost_micros=usd_to_micros(settings.llm_min_cost_per_call_usd),
+        )
+
+        async def _stream_once(target_model: Any) -> tuple[str, int, int, bool]:
+            local_parts: list[str] = []
+            local_in = 0
+            local_out = 0
+            local_streamed = False
+            streamer = _JsonReplyStreamer(holdback=48)
+            sem = _get_llm_semaphore()
+            async with sem:
+                async for chunk in target_model.astream(messages):
+                    text_delta = message_text(chunk)
+                    if text_delta:
+                        local_parts.append(text_delta)
+                        reply_delta = streamer.feed(text_delta)
+                        if reply_delta:
+                            await on_reply_delta(reply_delta)
+                            local_streamed = True
+                    ci, co = extract_message_usage_tokens(chunk)
+                    if ci:
+                        local_in = max(local_in, ci)
+                    if co:
+                        local_out = max(local_out, co)
+            tail = streamer.flush()
+            if tail:
+                await on_reply_delta(tail)
+                local_streamed = True
+            return "".join(local_parts).strip(), local_in, local_out, local_streamed
+
+        try:
+            raw_text, in_tok, out_tok, streamed_live = await _stream_once(active_model)
+        except Exception as exc:
+            if json_mode_bound and ("400" in str(exc) or "response_format" in str(exc).lower()):
+                logger.warning("Provider rejected json_object response_format; retrying unbound: %s", exc)
+                raw_text, in_tok, out_tok, streamed_live = await _stream_once(chat_model)
+            else:
+                raise
+    else:
+        try:
+            ai_msg = await ainvoke_metered(active_model, messages, session=session)
+        except Exception as exc:
+            if json_mode_bound and ("400" in str(exc) or "response_format" in str(exc).lower()):
+                ai_msg = await ainvoke_metered(chat_model, messages, session=session)
+            else:
+                raise
+        in_tok, out_tok = extract_message_usage_tokens(ai_msg)
+        raw_text = message_text(ai_msg).strip()
+
+    reply_md, parsed = split_reply_and_canvas_json(raw_text)
+    if parsed:
+        merged_payload = {**parsed, "reply": reply_md or str(parsed.get("reply") or "").strip()}
+        output = DiscoveryTurnOutput.model_validate(merged_payload)
+    else:
+        output = DiscoveryTurnOutput(reply=reply_md or raw_text)
+
+    # Only rescue a leaked ```mermaid``` block onto Excalidraw if the model forgot to populate `diagram`
+    if output.diagram is None or output.diagram.action == "none":
+        cleaned_reply, fallback_mermaid_diagram = extract_mermaid_flowchart_to_diagram(output.reply)
+        if fallback_mermaid_diagram is not None:
+            output.reply = cleaned_reply
+            output.diagram = fallback_mermaid_diagram
+
+    max_q = 1 if effort == "low" else 3
+    valid_questions: list[DiscoveryQuestion] = []
+    for q in output.questions[:max_q]:
+        q.allow_other = True
+        # Strip redundant "Other..." options since QuestionDeckCard always renders a dedicated Other input
+        q.options = [opt for opt in q.options if not _REDUNDANT_OTHER_RE.match(opt.label.strip())]
+        if q.options:
+            valid_questions.append(q)
+        elif dossier.open_gaps:
+            q.options = [
+                QuestionOption(id=slug_semantic_id("mvp_simple"), label="Keep it simple for MVP"),
+                QuestionOption(id=slug_semantic_id("full_featured"), label="Include full workflow now"),
+            ]
+            valid_questions.append(q)
+    output.questions = valid_questions
+
+    if not output.reply:
+        diag_summary = output.diagram.summary if output.diagram and output.diagram.summary else ""
+        output.reply = (
+            f"I updated the canvas ({diag_summary}) based on your input. "
+            if diag_summary
+            else "Got it — I've updated our discovery plan. "
+        ) + (
+            "Pick the options below that best match your direction."
+            if output.questions
+            else "What would you like to refine next?"
+        )
+
+    return output, in_tok, out_tok, streamed_live
+
+
+def build_canvas_card_from_dict(
+    raw: dict[str, Any] | None,
+    *,
+    phase: CanvasPhase,
+    ai_uuid: str,
+) -> CanvasCard | None:
+    """Validate an optional inline card dict emitted by the single-pass architect."""
+    if not raw or not raw.get("title"):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    card_id = f"card-{uuid.uuid4().hex[:10]}"
+    if kind == "analogy":
+        opts = [AnalogyOption.model_validate(o) for o in (maybe_parse_json_list(raw.get("options") or []) or [])]
+        return CanvasCard(
+            card_id=card_id,
+            kind="analogy",
+            title=str(raw["title"])[:140],
+            summary=str(raw.get("summary") or "")[:400],
+            phase=phase,
+            message_uuid=ai_uuid,
+            reference_product=str(raw.get("reference_product") or "")[:120],
+            analogy_options=opts[:4],
+        )
+    if kind == "tradeoff":
+        opts = [TradeoffOption.model_validate(o) for o in (maybe_parse_json_list(raw.get("options") or []) or [])]
+        if not opts:
+            return None
+        return CanvasCard(
+            card_id=card_id,
+            kind="tradeoff",
+            title=str(raw["title"])[:140],
+            summary=str(raw.get("summary") or "")[:400],
+            phase=phase,
+            message_uuid=ai_uuid,
+            category=str(raw.get("category") or "Architecture")[:80],
+            tradeoff_options=opts[:4],
+        )
+    if kind == "inspiration":
+        url = str(raw.get("url") or "").strip()
+        if not url:
+            curated = search_curated_inspiration(str(raw["title"]), limit=1)
+            if curated:
+                url = str(curated[0].get("url") or "")
+        return CanvasCard(
+            card_id=card_id,
+            kind="inspiration",
+            title=str(raw["title"])[:140],
+            summary=str(raw.get("why_it_fits") or raw.get("summary") or "")[:400],
+            phase=phase,
+            message_uuid=ai_uuid,
+            source_library=str(raw.get("source_library") or "UI Reference")[:100],
+            url=url[:500],
+            why_it_fits=str(raw.get("why_it_fits") or raw.get("summary") or "")[:400],
+            category=str(raw.get("category") or "ui")[:80],
+        )
+    return None
+
+
+async def persist_and_emit_diagram(
+    *,
+    session: AsyncSession,
+    session_uuid: str,
+    project_uuid: str,
+    phase: CanvasPhase,
+    boards: list[dict[str, Any]],
+    active_board: dict[str, Any] | None,
+    diagram: DiagramSpec,
+    on_emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+) -> dict[str, Any] | None:
+    """Deterministically normalize, auto-frame, commit to Postgres, and emit SSE events for a diagram."""
+    if diagram.action == "none" or (not diagram.nodes and not diagram.remove_ids):
+        return None
+
+    create_new = diagram.action == "create_board" or active_board is None
+    base_index = {} if create_new else dict((active_board or {}).get("semantic_index_json") or {})
+    probe_patch = SemanticBoardPatch(
+        board_uuid=str(active_board["board_uuid"]) if active_board else "pending",
+        direction=diagram.direction,
+        upsert_frames=diagram.frames,
+        upsert_nodes=diagram.nodes,
+        upsert_edges=diagram.edges,
+        remove_ids=diagram.remove_ids,
+        summary=diagram.summary,
+    )
+    merged_index, merge_warnings = apply_semantic_patch_to_index(base_index, probe_patch)
+    lint_report = lint_semantic_board(merged_index)
+    # Deterministic auto-framing guarantees compound swimlanes without a slow 2nd LLM repair roundtrip
+    final_index = auto_frame_semantic_index(lint_report.normalized_index)
+    final_direction: Literal["LR", "TB"] = (
+        "TB" if str(final_index.get("direction") or "TB").upper() == "TB" else "LR"
+    )
+
+    created_board_obj: dict[str, Any] | None = None
+    if create_new:
+        same_phase = [b for b in boards if b["phase"] == phase]
+        target_board = await _insert_board(
+            session,
+            session_uuid=session_uuid,
+            project_uuid=str(project_uuid),
+            phase=phase,
+            title=diagram.board_title,
+            diagram_kind=diagram.diagram_kind,
+            ordinal=len(same_phase),
+        )
+        created_board_obj = target_board
+        boards.append(target_board)
+    else:
+        assert active_board is not None
+        target_board = active_board
+
+    target_board["semantic_index_json"] = final_index
+    next_revision = int(target_board.get("revision") or 1) + 1
+    target_board["revision"] = next_revision
+
+    await session.execute(
+        text(
+            """
+            UPDATE canvas_boards
+            SET semantic_index_json = CAST(:sem AS jsonb),
+                revision = :rev,
+                updated_at = now()
+            WHERE board_uuid = :b
+            """
+        ),
+        {"sem": json.dumps(final_index), "rev": next_revision, "b": target_board["board_uuid"]},
+    )
+    await session.execute(
+        text(
+            """
+            UPDATE canvas_sessions
+            SET active_board_uuid = CAST(:b AS uuid), phase = :phase, updated_at = now()
+            WHERE session_uuid = :s
+            """
+        ),
+        {"b": target_board["board_uuid"], "phase": phase, "s": session_uuid},
+    )
+    if hasattr(session, "commit"):
+        await session.commit()
+
+    if created_board_obj is not None:
+        await on_emit("board_created", {"board": target_board})
+
+    patch_payload = {
+        "board_uuid": target_board["board_uuid"],
+        "direction": final_direction,
+        "upsert_frames": final_index.get("frames") or [],
+        "upsert_nodes": final_index.get("nodes") or [],
+        "upsert_edges": final_index.get("edges") or [],
+        "remove_ids": diagram.remove_ids,
+        "summary": diagram.summary or f"Updated {target_board['title']}",
+        "semantic_index": final_index,
+        "revision": next_revision,
+        "lint_warnings": lint_report.warnings + merge_warnings,
+    }
+    await on_emit("canvas_patch", patch_payload)
+    return {"board": target_board, "patch": patch_payload}

@@ -28,6 +28,12 @@ const KnowledgeBasePage = lazy(() =>
   })),
 )
 
+const DiscoveryCanvasPage = lazy(() =>
+  import('./pages/DiscoveryCanvasPage').then((mod) => ({
+    default: mod.DiscoveryCanvasPage,
+  })),
+)
+
 function TitleSync(): null {
   const location = useLocation()
 
@@ -42,6 +48,8 @@ function TitleSync(): null {
       document.title = 'Create Account | CosmoGraph'
     } else if (p === '/projects') {
       document.title = 'Project Workspaces | CosmoGraph'
+    } else if (p === '/canvas/new' || p.endsWith('/canvas')) {
+      document.title = 'Discovery Canvas | CosmoGraph'
     } else if (p.endsWith('/knowledge-base')) {
       document.title = 'Project Knowledge Base | CosmoGraph'
     } else if (p.startsWith('/projects/')) {
@@ -54,7 +62,10 @@ function TitleSync(): null {
 
 function GlobalFloatingChrome(): React.ReactElement {
   const location = useLocation()
-  const isWorkspaceChatRoute = /^\/projects\/[^/]+$/.test(location.pathname)
+  const isWorkspaceChatRoute =
+    /^\/projects\/[^/]+$/.test(location.pathname) ||
+    location.pathname === '/canvas/new' ||
+    /^\/projects\/[^/]+\/canvas$/.test(location.pathname)
 
   return (
     <>
@@ -112,9 +123,14 @@ export function App(): React.ReactElement {
                     element={<LoginPage initialMode="signup" />}
                   />
                   <Route path="/projects" element={<ProjectsPage />} />
+                  <Route path="/canvas/new" element={<DiscoveryCanvasPage />} />
                   <Route
                     path="/projects/:projectId"
                     element={<ProjectWorkspacePage />}
+                  />
+                  <Route
+                    path="/projects/:projectId/canvas"
+                    element={<DiscoveryCanvasPage />}
                   />
                   <Route
                     path="/projects/:projectId/knowledge-base"

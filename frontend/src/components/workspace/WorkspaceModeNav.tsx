@@ -1,9 +1,9 @@
 import React from 'react'
 import { Link } from 'react-router'
-import { DatabaseIcon, MessageSquareIcon, NetworkIcon } from 'lucide-react'
+import { DatabaseIcon, MessageSquareIcon, NetworkIcon, PenToolIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-export type WorkspaceViewMode = 'workspace' | 'graph' | 'knowledge-base'
+export type WorkspaceViewMode = 'workspace' | 'canvas' | 'graph' | 'knowledge-base'
 
 export interface WorkspaceModeNavProps {
   projectId: string
@@ -30,6 +30,7 @@ export function WorkspaceModeNav({
     'text-muted-foreground hover:text-foreground'
 
   const workspaceHref = `/projects/${projectId}`
+  const canvasHref = `/projects/${projectId}/canvas`
   const graphHref = `/projects/${projectId}?view=graph`
   const kbHref = `/projects/${projectId}/knowledge-base`
 
@@ -70,6 +71,19 @@ export function WorkspaceModeNav({
           <span className="hidden sm:inline">Workspace</span>
         </Link>
       )}
+
+      <Link
+        to={canvasHref}
+        aria-current={activeView === 'canvas' ? 'page' : undefined}
+        data-testid="kc-nav-canvas"
+        className={cn(
+          itemBase,
+          activeView === 'canvas' ? itemActive : itemIdle,
+        )}
+      >
+        <PenToolIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Canvas</span>
+      </Link>
 
       {onSelectWorkspaceView ? (
         <button

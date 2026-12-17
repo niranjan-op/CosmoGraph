@@ -1,0 +1,556 @@
+import React, { useRef, useState } from 'react'
+import {
+  ArrowUpIcon,
+  CheckCircle2Icon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CircleDashedIcon,
+  CpuIcon,
+  FileTextIcon,
+  HelpCircleIcon,
+  ListChecksIcon,
+  PaperclipIcon,
+  SlidersHorizontalIcon,
+  SquareIcon,
+  WrenchIcon,
+  XIcon,
+} from 'lucide-react'
+import { AgentMarkdown } from '../chat/AgentMarkdown'
+import { GraphLoader } from '../shared/GraphLoader'
+import type { StagedAttachment } from '../chat/ChatComposer'
+import {
+  Attachment,
+  AttachmentAction,
+  AttachmentActions,
+  AttachmentContent,
+  AttachmentGroup,
+  AttachmentMedia,
+  AttachmentTitle,
+} from '../ui/attachment'
+import { Badge } from '../ui/badge'
+import { Bubble, BubbleContent } from '../ui/bubble'
+import { Button } from '../ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '../ui/collapsible'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../ui/dropdown-menu'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupTextarea,
+} from '../ui/input-group'
+import { Message, MessageContent } from '../ui/message'
+import {
+  MessageScroller,
+  MessageScrollerButton,
+  MessageScrollerContent,
+  MessageScrollerItem,
+  MessageScrollerProvider,
+  MessageScrollerViewport,
+} from '../ui/message-scroller'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '../ui/select'
+import { Spinner } from '../ui/spinner'
+import { Trace, TraceIcon, TraceLine, TraceTitle } from '../ui/trace'
+import { EFFORTS, MODELS } from '@/lib/modelCatalog'
+import type { EffortLevel } from '@/lib/workspaceStore'
+import { CanvasCardView } from './CanvasCards'
+import { QuestionDeckCard } from './QuestionDeckCard'
+import type {
+  CanvasCard,
+  CanvasMessageRecord,
+  CanvasPhase,
+  CanvasTraceStep,
+  DiscoveryQuestion,
+  FeatureItem,
+  FeatureStatus,
+} from './types'
+
+export interface CanvasDiscoveryChatProps {
+  theme: 'light' | 'dark'
+  phase: CanvasPhase
+  messages: CanvasMessageRecord[]
+  cards: CanvasCard[]
+  features: FeatureItem[]
+  pendingQuestions: DiscoveryQuestion[]
+  streamingText: string
+  streamingTraces: CanvasTraceStep[]
+  sending: boolean
+  promptInput: string
+  onPromptInputChange: (val: string) => void
+  stagedAttachments: StagedAttachment[]
+  onUploadFiles: (files: FileList | null) => void
+  onRemoveAttachment: (id: string) => void
+  extractingAttachment: boolean
+  selectedModel: string
+  onSelectModel: (modelId: string) => void
+  selectedEffort: EffortLevel
+  onSelectEffort: (effort: EffortLevel) => void
+  onSend: () => void
+  onStop: () => void
+  onSubmitQuestionAnswers: (formattedAnswer: string) => void
+  onSkipQuestions: () => void
+  onDismissQuestions: () => void
+  busyCardAction: boolean
+  onAdoptCard: (cardId: string, optionId?: string) => void
+  onSkipCard: (cardId: string) => void
+  onSwitchPhase: (phase: CanvasPhase) => void
+  onUpdateFeatureStatus: (featureId: string, status: FeatureStatus) => void
+  onOpenVault: () => void
+}
+
+export function CanvasDiscoveryChat({
+  theme,
+  phase,
+  messages,
+  cards,
+  features,
+  pendingQuestions,
+  streamingText,
+  streamingTraces,
+  sending,
+  promptInput,
+  onPromptInputChange,
+  stagedAttachments,
+  onUploadFiles,
+  onRemoveAttachment,
+  extractingAttachment,
+  selectedModel,
+  onSelectModel,
+  selectedEffort,
+  onSelectEffort,
+  onSend,
+  onStop,
+  onSubmitQuestionAnswers,
+  onSkipQuestions,
+  onDismissQuestions,
+  busyCardAction,
+  onAdoptCard,
+  onSkipCard,
+  onSwitchPhase,
+  onUpdateFeatureStatus,
+  onOpenVault,
+}: CanvasDiscoveryChatProps): React.ReactElement {
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const [checklistOpen, setChecklistOpen] = useState(false)
+
+  const agreedCount = features.filter((f) => f.status === 'agreed').length
+  const openCount = features.filter((f) => f.status === 'open').length
+
+  const cardsByMessage = new Map<string, CanvasCard[]>()
+  const unattachedCards: CanvasCard[] = []
+  for (const c of cards) {
+    if (c.message_uuid) {
+      const list = cardsByMessage.get(c.message_uuid) || []
+      list.push(c)
+      cardsByMessage.set(c.message_uuid, list)
+    } else {
+      unattachedCards.push(c)
+    }
+  }
+
+  const currentModelLabel =
+    MODELS.find((m) => m.id === selectedModel)?.label || selectedModel || 'Auto'
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      if (!sending && (promptInput.trim() || stagedAttachments.length > 0)) {
+        onSend()
+      }
+    }
+  }
+
+  const hasPendingQuestions = pendingQuestions.length > 0 && !sending
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-card/95 text-foreground">
+      {/* Phase & Collapsible Feature Checklist Header */}
+      <Collapsible
+        open={checklistOpen}
+        onOpenChange={setChecklistOpen}
+        className="shrink-0 border-b border-border/80 bg-sidebar px-3.5 py-2 text-sidebar-foreground"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Badge variant="outline">
+              {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
+            </Badge>
+            <span className="truncate text-xs text-muted-foreground">
+              {phase === 'inception'
+                ? 'Features & flows'
+                : 'Architecture & UI inspiration'}
+            </span>
+          </div>
+
+          {features.length > 0 && (
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" size="xs">
+                <ListChecksIcon data-icon="inline-start" />
+                <span>
+                  {agreedCount}/{features.length} agreed
+                  {openCount > 0 ? ` · ${openCount} open` : ''}
+                </span>
+                {checklistOpen ? (
+                  <ChevronDownIcon data-icon="inline-end" />
+                ) : (
+                  <ChevronRightIcon data-icon="inline-end" />
+                )}
+              </Button>
+            </CollapsibleTrigger>
+          )}
+        </div>
+
+        <CollapsibleContent>
+          <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-y-auto border-t border-border/70 pt-2">
+            {features.map((feat) => (
+              <div
+                key={feat.id}
+                className="flex items-start justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-xs"
+              >
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex items-center gap-1.5 font-medium text-foreground">
+                    {feat.status === 'agreed' ? (
+                      <CheckCircle2Icon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    ) : (
+                      <CircleDashedIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{feat.title}</span>
+                  </div>
+                  {feat.description && (
+                    <p className="pl-5 text-[11px] text-muted-foreground">{feat.description}</p>
+                  )}
+                </div>
+
+                <Select
+                  value={feat.status}
+                  onValueChange={(val) => onUpdateFeatureStatus(feat.id, val as FeatureStatus)}
+                >
+                  <SelectTrigger size="sm" aria-label={`Status for ${feat.title}`} className="w-24 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent data-workspace-theme={theme}>
+                    <SelectGroup>
+                      <SelectItem value="open">Open</SelectItem>
+                      <SelectItem value="agreed">Agreed</SelectItem>
+                      <SelectItem value="deferred">Deferred</SelectItem>
+                      <SelectItem value="rejected">Rejected</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </div>
+            ))}
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
+
+      {/* Scrollable Thread via MessageScroller + Message + Bubble + Trace */}
+      <MessageScrollerProvider autoScroll>
+        <MessageScroller className="min-h-0 flex-1">
+          <MessageScrollerViewport className="px-3.5 py-3">
+            <MessageScrollerContent className="gap-4">
+              {messages.map((msg) => {
+                const isHuman = msg.type === 'human'
+                const attachedCards = cardsByMessage.get(msg.message_uuid) || []
+                if (!isHuman && msg.status === 'streaming' && !msg.content) {
+                  return null
+                }
+                return (
+                  <MessageScrollerItem
+                    key={msg.message_uuid}
+                    messageId={msg.message_uuid}
+                    scrollAnchor={isHuman}
+                    className="flex flex-col gap-2"
+                  >
+                    <Message align={isHuman ? 'end' : 'start'}>
+                      <MessageContent>
+                        <Bubble
+                          variant={isHuman ? 'secondary' : 'ghost'}
+                          align={isHuman ? 'end' : 'start'}
+                        >
+                          <BubbleContent className="text-sm">
+                            {isHuman ? (
+                              <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+                            ) : (
+                              <AgentMarkdown content={msg.content || msg.error || ''} />
+                            )}
+                          </BubbleContent>
+                        </Bubble>
+                      </MessageContent>
+                    </Message>
+
+                    {attachedCards.length > 0 && (
+                      <div className="flex flex-col gap-2">
+                        {attachedCards.map((card) => (
+                          <CanvasCardView
+                            key={card.card_id}
+                            card={card}
+                            busy={busyCardAction}
+                            onAdopt={onAdoptCard}
+                            onSkip={onSkipCard}
+                            onSwitchPhase={onSwitchPhase}
+                            onOpenVault={onOpenVault}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </MessageScrollerItem>
+                )
+              })}
+
+              {unattachedCards.map((card) => (
+                <MessageScrollerItem key={card.card_id} messageId={card.card_id}>
+                  <CanvasCardView
+                    card={card}
+                    busy={busyCardAction}
+                    onAdopt={onAdoptCard}
+                    onSkip={onSkipCard}
+                    onSwitchPhase={onSwitchPhase}
+                    onOpenVault={onOpenVault}
+                  />
+                </MessageScrollerItem>
+              ))}
+
+              {sending && (
+                <MessageScrollerItem messageId="canvas-streaming-turn">
+                  <Message align="start">
+                    <MessageContent>
+                      {streamingTraces.length > 0 ? (
+                        <Trace>
+                          {streamingTraces.map((tr) => (
+                            <TraceLine
+                              key={tr.id}
+                              status={
+                                tr.status === 'running'
+                                  ? 'running'
+                                  : tr.status === 'error'
+                                    ? 'error'
+                                    : undefined
+                              }
+                            >
+                              <TraceIcon>
+                                <WrenchIcon />
+                              </TraceIcon>
+                              <TraceTitle className="capitalize">{tr.title}</TraceTitle>
+                            </TraceLine>
+                          ))}
+                        </Trace>
+                      ) : (
+                        !streamingText && (
+                          <div className="kc-fade-in-smooth rounded-lg border border-border/70 bg-card/60 px-3 py-2">
+                            <GraphLoader variant="inline" label="Thinking and sketching…" />
+                          </div>
+                        )
+                      )}
+
+                      {streamingText && (
+                        <Bubble variant="ghost" align="start">
+                          <BubbleContent className="text-sm">
+                            <AgentMarkdown content={streamingText} />
+                          </BubbleContent>
+                        </Bubble>
+                      )}
+                    </MessageContent>
+                  </Message>
+                </MessageScrollerItem>
+              )}
+              {hasPendingQuestions && (
+                <MessageScrollerItem messageId="canvas-waiting-for-answers">
+                  <div className="kc-fade-in-smooth flex items-center pt-1">
+                    <Badge
+                      variant="secondary"
+                      className="gap-1.5 rounded-full border border-border/80 bg-muted/80 px-2.5 py-1 text-xs font-medium text-muted-foreground"
+                    >
+                      <HelpCircleIcon className="size-3.5 text-primary" aria-hidden="true" />
+                      <span>Waiting for answers</span>
+                    </Badge>
+                  </div>
+                </MessageScrollerItem>
+              )}
+            </MessageScrollerContent>
+          </MessageScrollerViewport>
+          <MessageScrollerButton />
+        </MessageScroller>
+      </MessageScrollerProvider>
+
+      {/* Interactive Question Deck (docked in place of composer while waiting for answers) */}
+      {hasPendingQuestions ? (
+        <div className="shrink-0 p-3 pt-1">
+          <QuestionDeckCard
+            key={pendingQuestions.map((q) => q.id).join('|')}
+            questions={pendingQuestions}
+            disabled={sending}
+            onSubmitAnswers={onSubmitQuestionAnswers}
+            onSkipAll={onSkipQuestions}
+            onDismiss={onDismissQuestions}
+          />
+        </div>
+      ) : (
+        /* Bottom Prompt Composer */
+        <div className="shrink-0 border-t border-border/80 bg-card/80 p-3">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          tabIndex={-1}
+          aria-hidden="true"
+          className="sr-only"
+          onChange={(e) => {
+            onUploadFiles(e.target.files)
+            e.target.value = ''
+          }}
+        />
+
+        {stagedAttachments.length > 0 && (
+          <AttachmentGroup className="mb-2">
+            {stagedAttachments.map((att) => (
+              <Attachment
+                key={att.id}
+                size="xs"
+                state={extractingAttachment ? 'processing' : 'done'}
+              >
+                <AttachmentMedia variant={att.image_data_url ? 'image' : 'icon'}>
+                  {att.image_data_url ? (
+                    <img src={att.image_data_url} alt={att.name} />
+                  ) : (
+                    <FileTextIcon />
+                  )}
+                </AttachmentMedia>
+                <AttachmentContent>
+                  <AttachmentTitle className="max-w-36 truncate">{att.name}</AttachmentTitle>
+                </AttachmentContent>
+                <AttachmentActions>
+                  <AttachmentAction
+                    aria-label={`Remove ${att.name}`}
+                    onClick={() => onRemoveAttachment(att.id)}
+                  >
+                    <XIcon />
+                  </AttachmentAction>
+                </AttachmentActions>
+              </Attachment>
+            ))}
+          </AttachmentGroup>
+        )}
+
+        <InputGroup className="bg-background">
+          <InputGroupTextarea
+            value={promptInput}
+            onChange={(e) => onPromptInputChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={
+              phase === 'inception'
+                ? 'Describe a feature, answer a question, or ask to edit the diagram…'
+                : 'Share budget/scale constraints, paste a UI link, or refine architecture…'
+            }
+            rows={2}
+            disabled={sending}
+          />
+          <InputGroupAddon align="block-end" className="justify-between">
+            <div className="flex items-center gap-1">
+              <InputGroupButton
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={sending || extractingAttachment}
+                title="Attach screenshots, docs, or wireframes"
+                aria-label="Attach files"
+              >
+                {extractingAttachment ? <Spinner /> : <PaperclipIcon />}
+              </InputGroupButton>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" size="xs" className="text-muted-foreground">
+                    <CpuIcon data-icon="inline-start" />
+                    <span className="max-w-24 truncate">{currentModelLabel}</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-56">
+                  <DropdownMenuLabel>Model</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuRadioGroup value={selectedModel} onValueChange={onSelectModel}>
+                      {MODELS.filter((m) => m.family === 'nvidia').map((m) => (
+                        <DropdownMenuRadioItem key={m.id} value={m.id}>
+                          {m.label}
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" size="xs" className="text-muted-foreground">
+                    <SlidersHorizontalIcon data-icon="inline-start" />
+                    <span className="capitalize">{selectedEffort}</span>
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-40">
+                  <DropdownMenuLabel>Depth</DropdownMenuLabel>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuRadioGroup
+                      value={selectedEffort}
+                      onValueChange={(v) => onSelectEffort(v as EffortLevel)}
+                    >
+                      {EFFORTS.map((ef) => (
+                        <DropdownMenuRadioItem key={ef.id} value={ef.id}>
+                          {ef.label}
+                        </DropdownMenuRadioItem>
+                      ))}
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuGroup>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+
+            {sending ? (
+              <Button
+                type="button"
+                variant="destructive"
+                size="icon-sm"
+                onClick={onStop}
+                aria-label="Stop response"
+              >
+                <SquareIcon />
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="icon-sm"
+                disabled={!promptInput.trim() && stagedAttachments.length === 0}
+                onClick={onSend}
+                aria-label="Send message"
+                data-testid="kc-canvas-send-btn"
+              >
+                <ArrowUpIcon />
+              </Button>
+            )}
+          </InputGroupAddon>
+        </InputGroup>
+        </div>
+      )}
+    </div>
+  )
+}

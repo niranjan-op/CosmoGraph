@@ -13,6 +13,7 @@ import {
   XIcon,
 } from 'lucide-react'
 import { CopyButton } from '@/components/shared/CopyButton'
+import { GraphLoader } from '@/components/shared/GraphLoader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -590,6 +591,13 @@ export function ProjectVaultDialog({
         data-workspace-theme={theme}
         className="max-h-[88vh] overflow-y-auto overscroll-contain border-border bg-card text-foreground sm:max-w-xl"
       >
+        {(isExportRunning || isImportRunning) && (
+          <GraphLoader
+            variant="bar"
+            label={isExportRunning ? 'Exporting project vault' : 'Importing project vault'}
+            className="absolute inset-x-0 top-0"
+          />
+        )}
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold">
             <ArchiveIcon className="size-4 shrink-0 text-aurora-cyan" aria-hidden="true" />

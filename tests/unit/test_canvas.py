@@ -1,0 +1,1240 @@
+"""Unit tests for the Interactive Discovery Canvas backend module, routes, and Vault export."""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from langchain_core.messages import AIMessage
+
+import main
+from src.kc.core.auth import get_current_user
+from src.kc.core.db import get_session
+from src.kc.modules.canvas import agent as canvas_agent
+from src.kc.modules.canvas import graph_sync as canvas_graph_sync
+from src.kc.modules.canvas import service as canvas_service
+from src.kc.modules.canvas.dossier import (
+    AnalystDossierPatch,
+    apply_analyst_update,
+    load_dossier_from_state,
+    project_dossier_to_features,
+)
+from src.kc.modules.canvas.inspiration import (
+    search_curated_inspiration,
+    search_inspiration_and_examples,
+)
+from src.kc.modules.canvas.patch_engine import (
+    apply_semantic_patch_to_index,
+    auto_frame_semantic_index,
+    lint_semantic_board,
+    semantic_index_to_mermaid,
+)
+from src.kc.modules.canvas.schemas import (
+    CanvasCard,
+    SemanticBoardPatch,
+    SemanticEdge,
+    SemanticFrame,
+    SemanticNode,
+    TradeoffOption,
+)
+from src.kc.modules.canvas.turn_engine import (
+    DiagramSpec,
+    GraphDeltaSpec,
+    _JsonReplyStreamer,
+    extract_mermaid_flowchart_to_diagram,
+    split_reply_and_canvas_json,
+)
+from src.kc.modules.graph.aura import AuraUnavailableError
+from src.kc.modules.vault.exporter import VaultProjectState, render_deterministic_vault
+from src.kc.modules.websearch.service import WebSearchRestrictedError
+
+
+class _FakeResult:
+    def __init__(self, rows=None, scalar=None):
+        self._rows = rows or []
+        self._scalar = scalar
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self._rows
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def one(self):
+        return self._rows[0]
+
+    def scalar_one(self):
+        if self._scalar is not None:
+            return self._scalar
+        if self._rows:
+            first = self._rows[0]
+            if isinstance(first, dict):
+                return next(iter(first.values()))
+        return 0
+
+    def scalar_one_or_none(self):
+        if self._scalar is not None:
+            return self._scalar
+        if self._rows:
+            first = self._rows[0]
+            if isinstance(first, dict):
+                return next(iter(first.values()))
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 1. Patch Engine & Mermaid Mirroring
+# ---------------------------------------------------------------------------
+
+
+def test_patch_engine_upserts_drops_dangling_edges_and_renders_mermaid():
+    patch = SemanticBoardPatch(
+        board_uuid="b-1",
+        direction="TB",
+        upsert_frames=[SemanticFrame(id="f1", label="Core Flow")],
+        upsert_nodes=[
+            SemanticNode(id="u1", label="Customer", kind="actor", group_id="f1"),
+            SemanticNode(id="p1", label="Book Ride", kind="process", group_id="f1"),
+            SemanticNode(id="d1", label="Driver Available?", kind="decision"),
+            SemanticNode(id="db1", label="Trips Store", kind="store"),
+        ],
+        upsert_edges=[
+            SemanticEdge(id="e1", source="u1", target="p1", label="requests"),
+            SemanticEdge(id="e2", source="p1", target="d1", label="checks"),
+            SemanticEdge(id="e3", source="d1", target="db1", label="logs", style="dashed"),
+            SemanticEdge(id="bad", source="p1", target="missing_node", label="broken"),
+        ],
+    )
+    updated, warnings = apply_semantic_patch_to_index(None, patch)
+
+    assert len(updated["nodes"]) == 4
+    assert len(updated["edges"]) == 3
+    assert any("missing_node" in w for w in warnings)
+    mermaid = updated["mermaid"]
+    assert mermaid.startswith("flowchart TB")
+    assert 'subgraph f1["Core Flow"]' in mermaid
+    assert 'db1[("Trips Store")]' in mermaid
+    assert 'd1{"Driver Available?"}' in mermaid
+    assert "d1 -. logs .-> db1" in mermaid
+
+    # Remove node p1 and ensure edges connected to p1 are cleaned up safely
+    patch2 = SemanticBoardPatch(
+        board_uuid="b-1",
+        direction="LR",
+        remove_ids=["p1"],
+    )
+    updated2, warnings2 = apply_semantic_patch_to_index(updated, patch2)
+    assert [n["id"] for n in updated2["nodes"]] == ["u1", "d1", "db1"]
+    assert [e["id"] for e in updated2["edges"]] == ["e3"]
+    assert len(warnings2) == 2
+
+
+def test_semantic_index_to_mermaid_empty_returns_empty_string():
+    assert semantic_index_to_mermaid({"nodes": [], "edges": []}) == ""
+
+
+# ---------------------------------------------------------------------------
+# 2. Curated & Web Inspiration Search
+# ---------------------------------------------------------------------------
+
+
+def test_curated_inspiration_ranks_dashboard_and_shadcn_matches():
+    results = search_curated_inspiration("analytics dashboard with charts and sidebar", tags=["dashboard"], limit=3)
+    assert len(results) == 3
+    urls = [r["url"] for r in results]
+    assert any("shadcn.com" in u for u in urls)
+
+
+@pytest.mark.asyncio
+async def test_search_inspiration_falls_back_gracefully_when_websearch_restricted():
+    class DummySess:
+        pass
+
+    with patch(
+        "src.kc.modules.canvas.inspiration.route_and_execute_web_search",
+        side_effect=WebSearchRestrictedError("BYOK SerpApi missing"),
+    ):
+        res = await search_inspiration_and_examples(
+            session=DummySess(),  # type: ignore[arg-type]
+            user_uuid="u-1",
+            project_uuid="p-1",
+            query="saas booking dashboard",
+            include_web=True,
+            mode="byok",
+        )
+    assert len(res["curated"]) >= 1
+    assert res["web_results"] == []
+    assert "unavailable" in res["web_status"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Background Graph Sync & Card Actions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sync_card_action_writes_decision_and_rejected_alternative_without_aura():
+    created_nodes: list[dict[str, Any]] = []
+    created_edges: list[dict[str, Any]] = []
+
+    async def fake_create_node(**kwargs):
+        nid = str(uuid.uuid4())
+        created_nodes.append({**kwargs, "node_uuid": nid})
+        return {"status": "created", "node_uuid": nid}
+
+    async def fake_create_edge(**kwargs):
+        created_edges.append(kwargs)
+        return {"status": "created", "edge_uuid": str(uuid.uuid4())}
+
+    class GraphSess:
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM nodes" in sql and "count(*)" not in sql:
+                return _FakeResult(rows=[])
+            if "SELECT count(*) FROM nodes" in sql:
+                return _FakeResult(scalar=len(created_nodes))
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+    card = CanvasCard(
+        card_id="card-1",
+        kind="tradeoff",
+        title="Backend Hosting",
+        category="Deployment",
+        phase="system_design",
+        tradeoff_options=[
+            TradeoffOption(
+                id="opt-cr",
+                name="Cloud Run",
+                pros=["Scale to zero"],
+                cons=["Cold starts"],
+                cost_tier="$0-20/mo",
+                recommended=True,
+            ),
+            TradeoffOption(
+                id="opt-vm",
+                name="Dedicated VM",
+                pros=["Predictable"],
+                cons=["Ops overhead"],
+                cost_tier="$25+/mo",
+            ),
+        ],
+    )
+
+    with (
+        patch("src.kc.modules.canvas.graph_sync.create_or_merge_node", side_effect=fake_create_node),
+        patch("src.kc.modules.canvas.graph_sync.create_edge", side_effect=fake_create_edge),
+        patch("src.kc.modules.canvas.graph_sync.invalidate_allowed_nodes_cache"),
+        patch("src.kc.modules.canvas.graph_sync.sync_project_to_aura", side_effect=AuraUnavailableError("offline")),
+    ):
+        res = await canvas_graph_sync.sync_card_action_to_graph(
+            GraphSess(),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            user_uuid="user-1",
+            convo_uuid="convo-1",
+            card=card,
+            action="adopt",
+            option_id="opt-cr",
+        )
+
+    assert len(res["synced_nodes"]) == 2
+    assert res["synced_nodes"][0]["type"] == "Decision"
+    assert res["synced_nodes"][0]["status"] == "agreed"
+    assert res["synced_nodes"][1]["type"] == "Alternative"
+    assert res["synced_nodes"][1]["status"] == "rejected"
+    assert created_nodes[0]["action"] == "check"
+    assert len(res["synced_edges"]) == 1
+    assert created_edges[0]["edge_type"] == "REJECTED_FOR"
+    assert created_nodes[0]["evidence"][0]["kind"] == "chat"
+    assert created_nodes[0]["evidence"][0]["ref"].startswith("canvas:sess-1:")
+
+
+@pytest.mark.asyncio
+async def test_sync_canvas_graph_updates_deduplicates_canonical_and_similar_nodes_and_maps_edges():
+    node_calls: list[dict[str, Any]] = []
+    edge_calls: list[dict[str, Any]] = []
+
+    async def fake_create_node(**kwargs):
+        node_calls.append(kwargs)
+        if kwargs["action"] == "merge_into":
+            return {"status": "merged", "node_uuid": kwargs["merge_into_uuid"]}
+        if kwargs["name"] == "Zero Budget":
+            # Simulate gateway vector-similarity hit on an existing constraint
+            return {
+                "status": "duplicate_candidates",
+                "match_kind": "similarity",
+                "candidates": [{"node_uuid": "existing-budget"}],
+            }
+        return {"status": "created", "node_uuid": f"new-{len(node_calls)}"}
+
+    async def fake_create_edge(**kwargs):
+        edge_calls.append(kwargs)
+        return {"status": "created", "edge_uuid": f"edge-{len(edge_calls)}"}
+
+    class ExistingNodeSess:
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM nodes" in sql and "count(*)" not in sql:
+                return _FakeResult(
+                    rows=[
+                        {"node_uuid": "existing-app", "name": "Notes App", "aliases": []},
+                        {"node_uuid": "existing-store", "name": "Notes data store", "aliases": []},
+                    ]
+                )
+            if "SELECT count(*) FROM nodes" in sql:
+                return _FakeResult(scalar=3)
+            return _FakeResult()
+
+    with (
+        patch("src.kc.modules.canvas.graph_sync.create_or_merge_node", side_effect=fake_create_node),
+        patch("src.kc.modules.canvas.graph_sync.create_edge", side_effect=fake_create_edge),
+        patch("src.kc.modules.canvas.graph_sync.invalidate_allowed_nodes_cache"),
+        patch("src.kc.modules.canvas.graph_sync.sync_project_to_aura", AsyncMock()),
+    ):
+        res = await canvas_graph_sync.sync_canvas_graph_updates(
+            ExistingNodeSess(),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            message_uuid="msg-1",
+            user_uuid="user-1",
+            convo_uuid="convo-1",
+            nodes=[
+                # Canonical duplicate of "Notes App"
+                {"name": "Notes Application", "type": "Module", "status": "agreed", "summary": "Web UI"},
+                # In-batch duplicate of the same canonical key
+                {"name": "Notes App", "type": "Module", "status": "agreed", "summary": "Duplicate in same turn"},
+                # Canonical duplicate of "Notes data store"
+                {"name": "Notes Database", "type": "DataStore", "status": "agreed", "summary": "Browser storage"},
+                # Semantic similarity duplicate caught via gateway action="check"
+                {"name": "Zero Budget", "type": "Constraint", "status": "agreed", "summary": "$0/mo cap"},
+            ],
+            edges=[
+                # Uses alias "STORES" -> WRITES and canonical endpoint names
+                {"src_name": "Notes Application", "dst_name": "Notes Database", "type": "STORES"},
+                # Uses alias "CONSTRAINS" -> JUSTIFIES and semantic-merged node
+                {"src_name": "Zero Budget", "dst_name": "Notes App", "type": "CONSTRAINS"},
+            ],
+        )
+
+    # 3 distinct logical nodes (in-batch duplicate dropped)
+    assert len(res["synced_nodes"]) == 3
+    by_name = {n["name"]: n["node_uuid"] for n in res["synced_nodes"]}
+    assert by_name["Notes Application"] == "existing-app"
+    assert by_name["Notes Database"] == "existing-store"
+    assert by_name["Zero Budget"] == "existing-budget"
+
+    # Both edges resolved through canonical + semantic merges with normalized edge types
+    assert len(res["synced_edges"]) == 2
+    edge_pairs = {(e["src_node"], e["dst_node"], e["edge_type"]) for e in edge_calls}
+    assert ("existing-app", "existing-store", "WRITES") in edge_pairs
+    assert ("existing-budget", "existing-app", "JUSTIFIES") in edge_pairs
+
+
+# ---------------------------------------------------------------------------
+# 4. ScriptedChatModel Discovery Agent Turn + Secret Scrubbing + Quota Refund
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_canvas_turn_executes_tools_emits_sse_events_and_scrubs_secrets():
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Untitled Discovery",
+        "convo_uuid": convo_id,
+        "phase": "inception",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    class SinglePassCanvasModel:
+        """Single-pass streaming model verifying live reply streaming + 1 LLM call per turn."""
+
+        calls = 0
+
+        async def astream(self, messages):
+            self.calls += 1
+            payload = json.dumps(
+                {
+                    "reply": (
+                        "I sketched the tutoring booking flow on the board.\n"
+                        "- **Core risk:** Double-booking tutors without a live slot lock (secret sk-or-testsecret1234567890 should scrub).\n"
+                        '- **Key decision:** "Instant booking" vs tutor approval.'
+                    ),
+                    "questions": [
+                        {
+                            "id": "q_match",
+                            "prompt": "How should students match with tutors?",
+                            "multi_select": False,
+                            "allow_other": True,
+                            "options": [
+                                {"id": "instant", "label": "Instant booking (Uber-style)"},
+                                {"id": "request", "label": "Tutor approves request (Airbnb-style)"},
+                                {"id": "other", "label": "Other…"},
+                            ],
+                        }
+                    ],
+                    "diagram": {
+                        "action": "patch_active",
+                        "board_title": "User Journey",
+                        "diagram_kind": "flowchart",
+                        "direction": "LR",
+                        "frames": [
+                            {"id": "f_discover", "label": "1. Discovery"},
+                            {"id": "f_book", "label": "2. Booking"},
+                        ],
+                        "nodes": [
+                            {"id": "student", "label": "Student", "kind": "actor", "group_id": "f_discover"},
+                            {"id": "browse", "label": "Browse Tutors", "kind": "process", "group_id": "f_discover"},
+                            {"id": "avail", "label": "Slot Available?", "kind": "decision", "group_id": "f_book"},
+                            {"id": "book", "label": "Confirm Booking", "kind": "process", "group_id": "f_book"},
+                            {"id": "trips_db", "label": "Bookings Store", "kind": "store", "group_id": "f_book"},
+                        ],
+                        "edges": [
+                            {"id": "e1", "source": "student", "target": "browse", "label": "searches"},
+                            {"id": "e2", "source": "browse", "target": "avail", "label": "picks slot"},
+                            {"id": "e3", "source": "avail", "target": "book", "label": "Yes"},
+                            {"id": "e4", "source": "book", "target": "trips_db", "label": "saves"},
+                        ],
+                        "summary": "Initial tutoring booking flow",
+                    },
+                    "card": {
+                        "kind": "analogy",
+                        "title": "How should matching work?",
+                        "reference_product": "Uber vs Airbnb",
+                        "summary": "Choose instant dispatch or request-to-book",
+                        "options": [
+                            {"id": "uber", "label": "Instant Match", "reference_product": "Uber", "description": "Fastest"},
+                            {"id": "airbnb", "label": "Request & Approve", "reference_product": "Airbnb", "description": "Higher trust"},
+                        ],
+                    },
+                    "dossier_patch": {
+                        "vision": "Local 1-on-1 tutoring marketplace connecting students and verified tutors.",
+                        "walking_skeleton_summary": "Student searches tutor, checks availability, books session.",
+                        "upsert_personas": [{"id": "student", "name": "Student", "goal": "Book trusted tutor"}],
+                        "upsert_stories": [
+                            {
+                                "id": "feat-1",
+                                "epic": "Booking",
+                                "title": "1-on-1 Session Booking",
+                                "description": "Core booking flow",
+                                "priority": "mvp_now",
+                                "status": "agreed",
+                            }
+                        ],
+                        "dimension_updates": {"problem_and_personas": "partial", "walking_skeleton_flow": "partial"},
+                    },
+                    "graph_updates": {
+                        "nodes": [
+                            {
+                                "name": "1-on-1 Session Booking",
+                                "type": "Requirement",
+                                "status": "agreed",
+                                "summary": "Students book tutoring slots",
+                            }
+                        ],
+                        "edges": [],
+                    },
+                }
+            )
+            # Emit in small chunks so the JSON reply streamer + boundary secret scrubber are exercised
+            for idx in range(0, len(payload), 17):
+                yield AIMessage(content=payload[idx : idx + 17])
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+
+    async def fake_sync_graph(*args, **kwargs):
+        return {
+            "synced_nodes": [{"node_uuid": "n-1", "name": "1-on-1 Session Booking", "type": "Requirement", "layer": "Why", "status": "agreed"}],
+            "synced_edges": [],
+            "total_nodes": 1,
+            "warnings": [],
+        }
+
+    model_stub = SinglePassCanvasModel()
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value="q-ev-1")),
+        patch("src.kc.modules.canvas.agent.reconcile_llm_token_cost", autospec=True),
+        patch("src.kc.modules.canvas.agent.sync_canvas_graph_updates", side_effect=fake_sync_graph),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.modules.canvas.turn_engine.assert_not_shutdown_sync"),
+        patch("src.kc.modules.canvas.turn_engine.consume_global_resource", AsyncMock()),
+    ):
+        res = await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="I want to build a local tutoring marketplace",
+            byok_api_key="sk-or-testsecret1234567890",
+            mode="managed",
+            chat_model_override=model_stub,
+            on_event=on_event,
+        )
+
+    assert model_stub.calls == 1
+    assert res["metrics"]["llm_calls"] == 1
+    event_kinds = [k for k, _ in events]
+    assert "init" in event_kinds
+    assert "token" in event_kinds
+    assert "canvas_patch" in event_kinds
+    assert "card" in event_kinds
+    assert "checklist_updated" in event_kinds
+    assert "graph_synced" in event_kinds
+    assert "questions" in event_kinds
+    assert event_kinds[-1] == "done"
+    # Live tokens must arrive BEFORE canvas_patch/questions/done
+    assert event_kinds.index("token") < event_kinds.index("canvas_patch")
+
+    assert len(res["patches"]) == 1
+    assert len(res["cards"]) == 1
+    assert len(res["questions"]) == 1
+    assert res["questions"][0]["allow_other"] is True
+    # Redundant "Other…" option must be stripped automatically
+    assert len(res["questions"][0]["options"]) == 2
+    assert res["graph_sync"]["total_nodes"] == 1
+    assert "dossier" in res["state"]
+    assert "sk-or-testsecret1234567890" not in res["answer"]
+    assert "[REDACTED" in res["answer"]
+    streamed_text = "".join(p["delta"] for k, p in events if k == "token")
+    assert "sk-or-testsecret1234567890" not in streamed_text
+    assert "[REDACTED" in streamed_text
+
+
+@pytest.mark.asyncio
+async def test_run_canvas_turn_refunds_quota_on_model_failure():
+    proj_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    fake_session_payload = {
+        "session_uuid": str(uuid.uuid4()),
+        "project_uuid": proj_id,
+        "project_name": "Demo",
+        "convo_uuid": str(uuid.uuid4()),
+        "phase": "inception",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": "s1",
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    class FailingModel:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RuntimeError("Upstream failure")
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    refund_mock = AsyncMock()
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value="q-refund-1")),
+        patch("src.kc.modules.canvas.agent.refund_usage_event", refund_mock),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+        pytest.raises(RuntimeError, match="Upstream failure"),
+    ):
+        await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Start idea",
+            mode="managed",
+            chat_model_override=FailingModel(),
+        )
+
+    refund_mock.assert_awaited_once()
+    assert refund_mock.call_args.args[1] == "q-refund-1"
+
+
+# ---------------------------------------------------------------------------
+# 5. FastAPI Routes (Bootstrap, Revision Conflict 409, Graph Inspector RBAC)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_canvas_routes_bootstrap_conflict_and_rbac():
+    proj_id = uuid.uuid4()
+    board_id = uuid.uuid4()
+    user_id = str(uuid.uuid4())
+
+    class RouteSess:
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM project_members" in sql:
+                return _FakeResult(scalar="view")
+            if "FROM canvas_boards" in sql:
+                return _FakeResult(
+                    rows=[
+                        {
+                            "board_uuid": board_id,
+                            "session_uuid": uuid.uuid4(),
+                            "project_uuid": proj_id,
+                            "phase": "inception",
+                            "title": "User Journey",
+                            "diagram_kind": "flowchart",
+                            "ordinal": 0,
+                            "scene_json": {"elements": [], "appState": {}},
+                            "semantic_index_json": {"nodes": [], "edges": [], "frames": [], "direction": "LR", "mermaid": ""},
+                            "revision": 5,
+                            "created_at": datetime.now(UTC),
+                            "updated_at": datetime.now(UTC),
+                        }
+                    ]
+                )
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    async def fake_user():
+        return {"user_uuid": user_id, "email": "dev@example.com"}
+
+    async def fake_sess():
+        yield RouteSess()
+
+    main.app.dependency_overrides[get_current_user] = fake_user
+    main.app.dependency_overrides[get_session] = fake_sess
+    try:
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Bootstrap route
+            with patch(
+                "main.bootstrap_canvas_project",
+                AsyncMock(return_value={"session_uuid": "s1", "project_uuid": str(proj_id), "project_name": "Ride App"}),
+            ):
+                resp = await client.post("/canvas/bootstrap", json={"initial_prompt": "Build a ride booking app"})
+                assert resp.status_code == 200
+                assert resp.json()["project_name"] == "Ride App"
+
+            # 2. View-only member blocked from writing board or deleting graph nodes (403)
+            resp_view = await client.delete(f"/projects/{proj_id}/graph/nodes/{uuid.uuid4()}")
+            assert resp_view.status_code == 403
+
+            # 3. Optimistic revision conflict returns 409 when service raises CanvasRevisionConflictError
+            with (
+                patch("main._ensure_member", AsyncMock(return_value="owner")),
+                patch(
+                    "main.save_board_scene",
+                    AsyncMock(side_effect=canvas_service.CanvasRevisionConflictError("stale revision")),
+                ),
+            ):
+                resp_conflict = await client.put(
+                    f"/projects/{proj_id}/canvas/boards/{board_id}",
+                    json={"expected_revision": 2, "scene_json": {"elements": [], "appState": {}}},
+                )
+                assert resp_conflict.status_code == 409
+    finally:
+        main.app.dependency_overrides.clear()
+
+
+# ---------------------------------------------------------------------------
+# 6. Vault Export Canvas Board Integration
+# ---------------------------------------------------------------------------
+
+
+def test_vault_export_renders_canvas_boards_without_breaking_empty_projects():
+    # Empty canvas_boards preserves standard output without canvas/ files
+    empty_state = VaultProjectState(project_uuid="p-empty", name="Empty Proj")
+    empty_files, _ = render_deterministic_vault(empty_state, {})
+    assert not any(k.startswith("canvas/") for k in empty_files)
+    assert "## Discovery Canvas Blueprints" not in empty_files["INDEX.md"]
+
+    # Populated canvas_boards emits canvas/*.md with Mermaid mirror and INDEX link
+    pop_state = VaultProjectState(
+        project_uuid="p-canvas",
+        name="Tutor Market",
+        canvas_boards=[
+            {
+                "board_uuid": "b-1",
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "nodes": [{"id": "s1", "label": "Student", "kind": "actor", "description": "Books sessions"}],
+                "edges": [],
+                "mermaid": 'flowchart LR\n    s1(["Student"])',
+                "element_count": 1,
+            }
+        ],
+    )
+    files, stats = render_deterministic_vault(pop_state, {})
+    assert stats["canvas_board_count"] == 1
+    assert "canvas/inception-user-journey.md" in files
+    board_md = files["canvas/inception-user-journey.md"]
+    assert "```mermaid" in board_md
+    assert 's1(["Student"])' in board_md
+    assert "## Discovery Canvas Blueprints" in files["INDEX.md"]
+    manifest = json.loads(files["vault.json"])
+    assert any(f["kind"] == "canvas" for f in manifest["files"])
+
+
+def test_canvas_turn_specs_coerce_free_llm_shorthand_strings_and_aliases():
+    # Free-tier LLMs often emit shorthand string lists and synonym names
+    diag_spec = DiagramSpec.model_validate(
+        {
+            "action": "create_board",
+            "title": "Student Booking Journey",
+            "diagram_kind": "user_flow",
+            "direction": "vertical",
+            "nodes": [
+                "student_login",
+                "student_search",
+                "tutor_browse",
+                "tutor_select",
+                "session_book",
+                "learning_session",
+                "feedback",
+            ],
+            "edges": [
+                "student_login -> student_search",
+                "student_search -> tutor_browse : filters",
+                ["tutor_browse", "tutor_select", "picks tutor"],
+                {"from": "tutor_select", "to": "session_book"},
+            ],
+            "frames": ["Core Booking"],
+        }
+    )
+    assert diag_spec.action == "create_board"
+    assert diag_spec.diagram_kind == "flowchart"
+    assert diag_spec.direction == "TB"
+    assert len(diag_spec.nodes) == 7
+    assert diag_spec.nodes[0].id == "student_login"
+    assert diag_spec.nodes[0].label == "Student Login"
+    assert len(diag_spec.edges) == 4
+    assert diag_spec.edges[1].label == "filters"
+    assert diag_spec.edges[3].source == "tutor_select"
+    assert diag_spec.edges[3].target == "session_book"
+
+    patch_spec = DiagramSpec.model_validate(
+        {
+            "upsert_nodes": [{"name": "PostgreSQL", "type": "database"}],
+            "upsert_edges": [{"source": "session_book", "target": "postgresql"}],
+        }
+    )
+    assert patch_spec.action == "patch_active"
+    assert patch_spec.nodes[0].kind == "store"
+    assert patch_spec.nodes[0].label == "PostgreSQL"
+    assert patch_spec.edges[0].target == "postgresql"
+
+    graph_spec = GraphDeltaSpec.model_validate(
+        {
+            "nodes": ["Instant booking", {"label": "Cloud Run", "type": "runtime"}],
+            "edges": [{"from": "Instant booking", "to": "Cloud Run", "type": "satisfies"}],
+        }
+    )
+    assert graph_spec.nodes[0]["name"] == "Instant booking"
+    assert graph_spec.nodes[1]["type"] == "Runtime"
+    assert graph_spec.edges[0]["type"] == "SATISFIES"
+
+    # Verify JSON streaming reply extractor handles <think> blocks and JSON escapes cleanly
+    streamer = _JsonReplyStreamer(holdback=8)
+    chunks = [
+        '<think>internal plan</think>{"rep',
+        'ly": "Line 1\\nLine \\"2\\"", "questions": []}',
+    ]
+    extracted = "".join(streamer.feed(c) for c in chunks) + streamer.flush()
+    assert extracted == 'Line 1\nLine "2"'
+
+    # Exact regression: Nemotron legacy JSON with unescaped newlines and unescaped quotes inside "reply"
+    broken_nemotron = (
+        '{\n  "reply": "Each step ends with a "Project Archive" state.\n\n'
+        'Is it a quick "start new project" CTA?"\n\n,\n'
+        '  "questions": [{"id": "q1", "prompt": "First screen?", "options": [{"id": "a", "label": "Start"}]}],\n'
+        '  "diagram": {"action": "patch_active", "nodes": [{"id": "u", "label": "User", "kind": "actor"}]}\n}'
+    )
+    recovered_reply, recovered_json = split_reply_and_canvas_json(broken_nemotron)
+    assert 'Each step ends with a "Project Archive" state.' in recovered_reply
+    assert len(recovered_json["questions"]) == 1
+    assert recovered_json["diagram"]["nodes"][0]["id"] == "u"
+
+    # Leaked Mermaid flowchart in chat prose is stripped from chat and converted into a live LR Excalidraw DiagramSpec
+    leaked_mermaid_reply = (
+        "Got it. Here is the flow:\n\n"
+        "```mermaid\n"
+        "flowchart TB\n"
+        "    A[User opens app] --> B[Create new note]\n"
+        "    B -->|Plain text| C[Edit text]\n"
+        "    B -->|Checklist| C[Edit checkboxes]\n"
+        "    C --> D[(Notes Store)]\n"
+        "    style A fill:#f9f9f9\n"
+        "```\n\n"
+        "Let me know what to tweak."
+    )
+    cleaned_chat, rescued_diag = extract_mermaid_flowchart_to_diagram(leaked_mermaid_reply)
+    assert "```mermaid" not in cleaned_chat
+    assert "Got it." in cleaned_chat
+    assert rescued_diag is not None
+    assert rescued_diag.direction == "LR"
+    assert len(rescued_diag.nodes) == 4
+    assert any(n.kind == "store" for n in rescued_diag.nodes)
+    assert len(rescued_diag.edges) == 4
+
+
+@pytest.mark.asyncio
+async def test_create_board_commits_before_emitting_sse_events():
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    initial_board_id = str(uuid.uuid4())
+    created_board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Tutor App",
+        "convo_uuid": convo_id,
+        "phase": "inception",
+        "active_board_uuid": initial_board_id,
+        "state": {"features": [], "cards": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": initial_board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    timeline: list[str] = []
+
+    class TrackingSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            timeline.append("commit")
+
+        async def rollback(self):
+            timeline.append("rollback")
+
+    async def fake_insert_board(session, **kwargs):
+        timeline.append("insert_board")
+        return {
+            "board_uuid": created_board_id,
+            "session_uuid": sess_id,
+            "project_uuid": proj_id,
+            "phase": kwargs["phase"],
+            "title": kwargs["title"],
+            "diagram_kind": kwargs["diagram_kind"],
+            "ordinal": kwargs["ordinal"],
+            "scene_json": {"elements": [], "appState": {}},
+            "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+            "revision": 1,
+        }
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        timeline.append(f"event:{kind}")
+        emitted.append((kind, payload))
+
+    llm_calls = {"count": 0}
+
+    class SinglePassBoardModel:
+        async def ainvoke(self, messages):
+            llm_calls["count"] += 1
+            # Even if the model returns a flat 6-node ungrouped chain, deterministic auto-framing fixes it in 1 call
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "I created the Booking Flow diagram for you.",
+                        "questions": [],
+                        "diagram": {
+                            "action": "create_board",
+                            "board_title": "Booking Flow",
+                            "diagram_kind": "flowchart",
+                            "direction": "LR",
+                            "frames": [],
+                            "nodes": [
+                                {"id": "student", "label": "Student", "kind": "actor"},
+                                {"id": "search", "label": "Search Tutors", "kind": "process"},
+                                {"id": "slot_ok", "label": "Slot Free?", "kind": "decision"},
+                                {"id": "confirm", "label": "Confirm Slot", "kind": "process"},
+                                {"id": "notify", "label": "Send Invite", "kind": "process"},
+                                {"id": "bookings_db", "label": "Bookings DB", "kind": "store"},
+                            ],
+                            "edges": [
+                                {"id": "e1", "source": "student", "target": "search"},
+                                {"id": "e2", "source": "search", "target": "slot_ok"},
+                                {"id": "e3", "source": "slot_ok", "target": "confirm", "label": "Yes"},
+                                {"id": "e4", "source": "confirm", "target": "notify"},
+                                {"id": "e5", "source": "notify", "target": "bookings_db"},
+                            ],
+                            "summary": "Created layered Booking Flow",
+                        },
+                    }
+                )
+            )
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.turn_engine._insert_board", side_effect=fake_insert_board),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+    ):
+        await canvas_agent.run_canvas_turn(
+            session=TrackingSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Draw the student booking flow",
+            mode="managed",
+            effort="medium",
+            consume_quota=False,
+            chat_model_override=SinglePassBoardModel(),
+            on_event=on_event,
+        )
+
+    assert llm_calls["count"] == 1  # Zero 2nd LLM repair roundtrip
+    insert_idx = timeline.index("insert_board")
+    board_created_idx = timeline.index("event:board_created")
+    patch_idx = timeline.index("event:canvas_patch")
+    # Must commit after insert_board and BEFORE board_created / canvas_patch SSE events
+    assert "commit" in timeline[insert_idx:board_created_idx]
+    assert board_created_idx < patch_idx
+
+    board_payload = dict(emitted)["board_created"]["board"]
+    assert board_payload["board_uuid"] == created_board_id
+    # Deterministic auto-framing added compound swimlane frames in widescreen LR direction
+    assert len(board_payload["semantic_index_json"]["frames"]) >= 2
+    assert board_payload["semantic_index_json"]["direction"] == "LR"
+    assert len(board_payload["semantic_index_json"]["nodes"]) == 6
+
+
+def test_agile_dossier_non_linear_capture_pivots_and_topology_linter():
+    # Non-linear capture: budget mentioned during Inception is stored immediately
+    dossier = load_dossier_from_state({"features": []})
+    patch_1 = AnalystDossierPatch.model_validate(
+        {
+            "vision": "Plant care tracker with watering logs",
+            "upsert_stories": [
+                {"id": "water_log", "epic": "Care", "title": "Watering schedule", "priority": "mvp_now", "status": "agreed"},
+                {"id": "graveyard", "epic": "Journal", "title": "Plant graveyard", "priority": "later", "status": "open"},
+            ],
+            "dimension_updates": {"problem_and_personas": "agreed", "budget_and_constraints": "partial"},
+            "add_constraints": ["Must stay free-tier / under $10/mo"],
+            "pivot_detected": True,
+            "pivot_summary": "Switched from web-only to mobile-first PWA",
+            "replaced_choice": "Desktop web app",
+            "new_direction": "Mobile-first PWA",
+        }
+    )
+    updated = apply_analyst_update(dossier, patch_1)
+    assert updated.dimensions["budget_and_constraints"] == "partial"
+    assert len(updated.pivots) == 1
+    projected = project_dossier_to_features(updated)
+    assert len(projected) == 2
+    assert projected[1]["status"] == "deferred"
+
+    # Topology linter flags a flat 6-node monotone LR chain and auto-flips direction to TB
+    sausage_report = lint_semantic_board(
+        {
+            "direction": "LR",
+            "frames": [],
+            "nodes": [{"id": f"n{i}", "label": f"Step {i}", "kind": "process"} for i in range(1, 7)],
+            "edges": [{"id": f"e{i}", "source": f"n{i}", "target": f"n{i+1}"} for i in range(1, 6)],
+        }
+    )
+    assert not sausage_report.passed
+    assert len(sausage_report.errors) >= 2
+    assert sausage_report.normalized_index["direction"] == "TB"
+
+    framed = auto_frame_semantic_index(sausage_report.normalized_index)
+    assert len(framed["frames"]) == 3
+    assert all(n.get("group_id") for n in framed["nodes"])
+
+
+@pytest.mark.asyncio
+async def test_single_pass_architect_receives_verbatim_original_user_prompt():
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    original_prompt = "An app to manage personal finance"
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Personal Finance",
+        "convo_uuid": convo_id,
+        "phase": "inception",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "TB", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    captured_prompts: list[str] = []
+
+    class InspectingModel:
+        async def ainvoke(self, messages):
+            full_text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            captured_prompts.append(full_text)
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "Got it — a personal finance app. Key risk to design for early is bank-sync privacy vs manual entry friction.",
+                        "questions": [],
+                        "dossier_patch": {"vision": "Internal paraphrase only"},
+                        "diagram": {
+                            "action": "patch_active",
+                            "direction": "TB",
+                            "frames": [{"id": "f1", "label": "1. Tracking"}, {"id": "f2", "label": "2. Insights"}],
+                            "nodes": [
+                                {"id": "u1", "label": "User", "kind": "actor", "group_id": "f1"},
+                                {"id": "p1", "label": "Log Expense", "kind": "process", "group_id": "f1"},
+                                {"id": "d1", "label": "Over Budget?", "kind": "decision", "group_id": "f2"},
+                                {"id": "s1", "label": "Ledger Store", "kind": "store", "group_id": "f2"},
+                            ],
+                            "edges": [
+                                {"id": "e1", "source": "u1", "target": "p1", "label": "enters"},
+                                {"id": "e2", "source": "p1", "target": "d1", "label": "checks"},
+                                {"id": "e3", "source": "d1", "target": "s1", "label": "saves"},
+                            ],
+                        },
+                        "card": {
+                            "kind": "analogy",
+                            "title": "Budgeting style",
+                            "options": ["Auto-track", "Zero-based"],
+                        },
+                        "graph_updates": {"nodes": [], "edges": []},
+                    }
+                )
+            )
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+    ):
+        res = await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query=original_prompt,
+            mode="managed",
+            effort="high",
+            consume_quota=False,
+            chat_model_override=InspectingModel(),
+        )
+
+    assert len(captured_prompts) == 1
+    assert res["metrics"]["llm_calls"] == 1
+    assert res["state"]["dossier"]["original_user_prompt"] == original_prompt
+    assert original_prompt in captured_prompts[0]
+    assert "internal_working_summary_not_user_quote" in captured_prompts[0]
+    # Inception prompt context must hide System Design dimensions so budget/DB/auth aren't prematurely interrogated
+    assert "problem_and_personas" in captured_prompts[0]
+    assert "budget_and_constraints" not in captured_prompts[0]
+    assert "stack_and_hosting" not in captured_prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_phase_transition_card_not_duplicated_once_phase_ready():
+    proj_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+    convo_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+
+    fake_session_payload = {
+        "session_uuid": sess_id,
+        "project_uuid": proj_id,
+        "project_name": "Notes App",
+        "convo_uuid": convo_id,
+        "phase": "inception",
+        "active_board_uuid": board_id,
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": True, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": board_id,
+                "session_uuid": sess_id,
+                "project_uuid": proj_id,
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "TB", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "graph_node_count": 0,
+    }
+
+    class ReadyNudgeModel:
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "Updated the note flow with tag filtering.",
+                        "questions": [],
+                        "readiness_nudge": "propose_system_design",
+                        "readiness_summary": "Ready again",
+                    }
+                )
+            )
+
+    class TurnSess:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
+        patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value=None)),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.consume_global_resource", AsyncMock()),
+    ):
+        res = await canvas_agent.run_canvas_turn(
+            session=TurnSess(),  # type: ignore[arg-type]
+            project_uuid=proj_id,
+            user_uuid=user_id,
+            query="Add tag filtering",
+            mode="managed",
+            consume_quota=False,
+            chat_model_override=ReadyNudgeModel(),
+        )
+
+    assert res["cards"] == []
+
+
+def test_sanitize_scene_json_strips_collaborators_and_transient_app_state():
+    """Saved Excalidraw appState must never retain JSON-serialized `collaborators: {}`."""
+    from src.kc.modules.canvas.service import _sanitize_scene_json
+
+    corrupt = {
+        "elements": [{"id": "el-1", "type": "rectangle"}],
+        "appState": {
+            "collaborators": {},
+            "viewBackgroundColor": "#000000",
+            "gridSize": 20,
+            "zoom": {"value": 1},
+            "isLoading": False,
+            "selectedElementIds": {"el-1": True},
+            "width": 1440,
+            "height": 900,
+        },
+    }
+    cleaned = _sanitize_scene_json(corrupt)
+    assert cleaned["elements"] == [{"id": "el-1", "type": "rectangle"}]
+    assert "collaborators" not in cleaned["appState"]
+    assert "isLoading" not in cleaned["appState"]
+    assert "selectedElementIds" not in cleaned["appState"]
+    assert cleaned["appState"]["viewBackgroundColor"] == "#000000"
+    assert cleaned["appState"]["gridSize"] == 20
+    assert cleaned["appState"]["zoom"] == {"value": 1}

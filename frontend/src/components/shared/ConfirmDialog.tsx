@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { AlertTriangleIcon } from 'lucide-react'
+import { GraphLoader } from '@/components/shared/GraphLoader'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -49,8 +50,15 @@ export function ConfirmDialog({
     >
       <DialogContent
         data-workspace-theme={theme}
-        className="sm:max-w-md"
+        className="overflow-hidden sm:max-w-md"
       >
+        {loading && (
+          <GraphLoader
+            variant="bar"
+            label="Processing action"
+            className="absolute inset-x-0 top-0"
+          />
+        )}
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold">
             {variant === 'destructive' && (

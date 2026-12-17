@@ -26,6 +26,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from '@/components/ui/input-group'
+import { GraphLoader } from '@/components/shared/GraphLoader'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
@@ -1179,8 +1180,11 @@ export function KnowledgeGraphSection({
             </div>
             <Skeleton className="h-6 w-20 rounded-md" />
           </div>
-          <div className="flex min-h-[210px] flex-[52_1_0%] items-center justify-center p-4">
+          <div className="relative flex min-h-[210px] flex-[52_1_0%] items-center justify-center p-4">
             <Skeleton className="size-full rounded-lg" />
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <GraphLoader variant="stage" size="sm" label="Mapping knowledge graph…" />
+            </div>
           </div>
           <div className="flex flex-[48_1_0%] flex-col gap-2 border-t border-border p-3">
             <Skeleton className="h-8 w-full rounded-md" />
@@ -1211,8 +1215,15 @@ export function KnowledgeGraphSection({
           </div>
         </div>
         {expanded && (
-          <div className="p-4">
+          <div className="relative p-4">
             <Skeleton className="h-[480px] w-full rounded-lg" />
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <GraphLoader
+                variant="stage"
+                label="Mapping knowledge graph…"
+                sublabel="Resolving entities, decisions, and citations"
+              />
+            </div>
           </div>
         )}
         <span className="sr-only">Loading Knowledge Graph…</span>

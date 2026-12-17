@@ -50,6 +50,7 @@ import {
   EmptyTitle,
 } from '../components/ui/empty'
 import { Input } from '../components/ui/input'
+import { GraphLoader } from '../components/shared/GraphLoader'
 import { Progress } from '../components/ui/progress'
 import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
@@ -659,8 +660,13 @@ export function KnowledgeBasePage(): React.ReactElement {
           data-workspace-theme={store.theme}
           role="status"
           aria-label="Loading Knowledge Base"
-          className="flex min-h-screen flex-col bg-background text-foreground"
+          className="relative flex min-h-screen flex-col bg-background text-foreground"
         >
+          <GraphLoader
+            variant="bar"
+            label="Loading Knowledge Base"
+            className="fixed inset-x-0 top-0 z-50"
+          />
           <div className="border-b border-border bg-card/90 px-4 py-3 sm:px-6">
             <div className="mx-auto flex max-w-6xl items-center justify-between">
               <Skeleton className="h-5 w-60" />
@@ -672,7 +678,10 @@ export function KnowledgeBasePage(): React.ReactElement {
             tabIndex={-1}
             className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 outline-none sm:px-6 sm:py-8"
           >
-            <Skeleton className="h-10 w-72" />
+            <div className="flex items-center justify-between gap-4">
+              <Skeleton className="h-10 w-72" />
+              <GraphLoader variant="inline" label="Loading Knowledge Base…" />
+            </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Skeleton className="h-28 rounded-lg" />
               <Skeleton className="h-28 rounded-lg" />
@@ -776,6 +785,13 @@ export function KnowledgeBasePage(): React.ReactElement {
             {store.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
           </Button>
         </div>
+        {(uploading || hasInFlightDocs || loading) && (
+          <GraphLoader
+            variant="bar"
+            label={uploading ? 'Uploading documents' : 'Indexing documents'}
+            className="absolute inset-x-0 bottom-0"
+          />
+        )}
       </header>
 
       {/* Main Content */}

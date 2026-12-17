@@ -60,6 +60,7 @@ class VaultProjectState:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     research_reports: list[dict[str, Any]] = field(default_factory=list)
     shared_conversations: list[dict[str, Any]] = field(default_factory=list)
+    canvas_boards: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _truncate(value: str | None, limit: int) -> str:
@@ -429,6 +430,55 @@ async def collect_project_vault_state(
                     }
                 )
 
+    canvas_boards: list[dict[str, Any]] = []
+    try:
+        board_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT board_uuid, phase, title, diagram_kind, semantic_index_json, scene_json
+                    FROM canvas_boards
+                    WHERE project_uuid = :p
+                    ORDER BY phase ASC, ordinal ASC, created_at ASC
+                    LIMIT 40
+                    """
+                ),
+                {"p": p_str},
+            )
+        ).mappings().all()
+        for r in board_rows:
+            sem = r.get("semantic_index_json") or {}
+            if isinstance(sem, str):
+                try:
+                    sem = json.loads(sem)
+                except ValueError:
+                    sem = {}
+            scene = r.get("scene_json") or {}
+            if isinstance(scene, str):
+                try:
+                    scene = json.loads(scene)
+                except ValueError:
+                    scene = {}
+            nodes_list = list(sem.get("nodes") or []) if isinstance(sem, dict) else []
+            edges_list = list(sem.get("edges") or []) if isinstance(sem, dict) else []
+            mermaid = str(sem.get("mermaid") or "").strip() if isinstance(sem, dict) else ""
+            elements_list = list(scene.get("elements") or []) if isinstance(scene, dict) else []
+            if nodes_list or mermaid or elements_list:
+                canvas_boards.append(
+                    {
+                        "board_uuid": str(r["board_uuid"]),
+                        "phase": str(r.get("phase") or "inception"),
+                        "title": str(r.get("title") or "Discovery Board"),
+                        "diagram_kind": str(r.get("diagram_kind") or "flowchart"),
+                        "nodes": nodes_list,
+                        "edges": edges_list,
+                        "mermaid": mermaid,
+                        "element_count": len(elements_list),
+                    }
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping canvas_boards collection for project %s: %s", p_str, exc)
+
     return VaultProjectState(
         project_uuid=p_str,
         name=str(proj.get("name") or "Project"),
@@ -440,6 +490,7 @@ async def collect_project_vault_state(
         artifacts=artifacts,
         research_reports=research_reports,
         shared_conversations=shared_conversations,
+        canvas_boards=canvas_boards,
     )
 
 
@@ -689,6 +740,12 @@ def build_index_markdown(
         cnt = node_counts_by_type.get(ntype, 0)
         file_col = f"[{spec.rel_path}]({spec.rel_path})" if spec.rel_path in files else "*(none)*"
         lines.append(f"| {spec.plural_title} | {spec.layer} | {cnt} | {file_col} |")
+
+    canvas_paths = [p for p in sorted(files.keys()) if p.startswith("canvas/")]
+    if canvas_paths:
+        lines.extend(["", "## Discovery Canvas Blueprints", ""])
+        for cpath in canvas_paths:
+            lines.append(f"- [{cpath}]({cpath})")
 
     lines.extend(
         [
@@ -975,6 +1032,56 @@ def render_deterministic_vault(
                 c_lines.append("")
         files[rel_path] = "\n".join(c_lines).strip() + "\n"
 
+    # 7b. Optional canvas/*.md (Discovery Canvas boards)
+    rendered_canvas_count = 0
+    for board in state.canvas_boards:
+        b_title = scrub_secrets(str(board.get("title") or "Discovery Board"))
+        b_phase = str(board.get("phase") or "inception")
+        b_kind = str(board.get("diagram_kind") or "flowchart")
+        rel_path = _unique_slug_path("canvas", f"{b_phase}-{b_title}", used_paths)
+        b_nodes = list(board.get("nodes") or [])
+        b_edges = list(board.get("edges") or [])
+        b_mermaid = scrub_secrets(str(board.get("mermaid") or "").strip())
+        if not b_nodes and not b_mermaid and not int(board.get("element_count") or 0):
+            continue
+        rendered_canvas_count += 1
+        b_lines = [
+            _frontmatter(
+                {
+                    "schema": VAULT_SCHEMA_VERSION,
+                    "kind": "canvas_board",
+                    "phase": b_phase,
+                    "diagram_kind": b_kind,
+                    "title": b_title,
+                    "board_uuid": str(board.get("board_uuid") or ""),
+                }
+            ),
+            "",
+            f"# {b_title} ({b_phase.replace('_', ' ').title()} · {b_kind})",
+            "",
+        ]
+        if b_mermaid:
+            b_lines.extend(["## Diagram", "", "```mermaid", b_mermaid, "```", ""])
+        if b_nodes:
+            b_lines.extend(["## Elements", ""])
+            for bn in b_nodes[:60]:
+                lbl = scrub_secrets(str(bn.get("label") or bn.get("id") or "Item"))
+                nkind = scrub_secrets(str(bn.get("kind") or "process"))
+                desc = _truncate(bn.get("description"), 240)
+                b_lines.append(f"- **{lbl}** (`{nkind}`)" + (f" — {desc}" if desc else ""))
+            b_lines.append("")
+        if b_edges:
+            node_labels = {str(bn.get("id")): scrub_secrets(str(bn.get("label") or bn.get("id"))) for bn in b_nodes if isinstance(bn, dict)}
+            b_lines.extend(["## Flows & Relationships", ""])
+            for be in b_edges[:80]:
+                s_lbl = node_labels.get(str(be.get("source") or ""), str(be.get("source") or ""))
+                t_lbl = node_labels.get(str(be.get("target") or ""), str(be.get("target") or ""))
+                e_lbl = scrub_secrets(str(be.get("label") or "").strip())
+                rel_txt = f" — *{e_lbl}*" if e_lbl else ""
+                b_lines.append(f"- {s_lbl} -> {t_lbl}{rel_txt}")
+            b_lines.append("")
+        files[rel_path] = "\n".join(b_lines).strip() + "\n"
+
     stats: dict[str, Any] = {
         "node_count": len(enriched_nodes),
         "edge_count": len(manifest_edges),
@@ -984,6 +1091,7 @@ def render_deterministic_vault(
         "artifact_count": len(manifest_artifacts),
         "research_count": len(state.research_reports),
         "conversation_count": len(state.shared_conversations),
+        "canvas_board_count": rendered_canvas_count,
     }
 
     # 8. Deterministic AGENTS.md, INDEX.md, and vault.json
@@ -1094,6 +1202,8 @@ def _file_kind(rel_path: str) -> str:
         return "research"
     if rel_path.startswith("conversations/"):
         return "conversation"
+    if rel_path.startswith("canvas/"):
+        return "canvas"
     return "markdown"
 
 
@@ -1196,7 +1306,7 @@ def _build_brief_synthesis_context(files: dict[str, str], state: VaultProjectSta
             remaining = _append_section_within_budget(chunks, remaining, path, files[path])
 
     for path in sorted(files.keys()):
-        if path.startswith(("artifacts/", "research/", "conversations/")):
+        if path.startswith(("canvas/", "artifacts/", "research/", "conversations/")):
             remaining = _append_section_within_budget(chunks, remaining, path, files[path][:3_500])
             if remaining <= 400:
                 break

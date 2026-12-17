@@ -8,6 +8,7 @@ import {
   LogOutIcon,
   MessageSquareIcon,
   MoonIcon,
+  PenToolIcon,
   PlusIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -21,7 +22,9 @@ import {
   PatternDotGrid,
   ScrollProgressIndicator,
 } from '../components/patterns/GraphPatterns'
+import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
+import { GraphLoader } from '../components/shared/GraphLoader'
 import { Avatar, AvatarFallback } from '../components/ui/avatar'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -75,6 +78,7 @@ import { Separator } from '../components/ui/separator'
 import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
 import { Textarea } from '../components/ui/textarea'
+import { ApiError, deleteProjectApi, getEffectiveIdToken } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import {
   focusFirstInvalidField,
@@ -83,6 +87,7 @@ import {
 import {
   createWorkspaceProject,
   loadWorkspaceState,
+  removeProjectFromState,
   runThemeViewTransition,
   saveWorkspaceState,
   setAppTheme,
@@ -108,7 +113,12 @@ export function ProjectsPage(): React.ReactElement {
   const [syncing, setSyncing] = useState(false)
   const [hasInitialSynced, setHasInitialSynced] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
-  const [createSuccessMsg, setCreateSuccessMsg] = useState<string | null>(null)
+  const [statusMessage, setStatusMessage] = useState<string | null>(null)
+
+  // Delete Project Confirmation state
+  const [projectToDelete, setProjectToDelete] = useState<WorkspaceProject | null>(null)
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
 
   // New Project Workspace Dialog state
   const [createDialogOpen, setCreateDialogOpen] = useState(false)
@@ -254,7 +264,7 @@ export function ProjectsPage(): React.ReactElement {
       saveWorkspaceState(nextState)
       setCreateDialogOpen(false)
       resetCreateForm()
-      setCreateSuccessMsg(`Workspace "${createdProject.name}" created.`)
+      setStatusMessage(`Workspace "${createdProject.name}" created.`)
       window.setTimeout(() => {
         navigate(`/projects/${createdProject.project_uuid}`)
       }, 450)
@@ -266,6 +276,50 @@ export function ProjectsPage(): React.ReactElement {
       )
     } finally {
       setCreating(false)
+    }
+  }
+
+  const handleConfirmDeleteProject = async (): Promise<void> => {
+    if (!projectToDelete) return
+    const target = projectToDelete
+    setDeletingProjectId(target.project_uuid)
+    setDeleteError(null)
+    setStatusMessage(null)
+    try {
+      const token = getEffectiveIdToken(user?.idToken)
+      if (token && backendOnline) {
+        try {
+          await deleteProjectApi(token, target.project_uuid)
+        } catch (err) {
+          // If already deleted on backend (404), proceed to clean up local cache
+          if (!(err instanceof ApiError && err.status === 404)) {
+            throw err
+          }
+        }
+      } else if (token) {
+        // Attempt backend delete even if health flag is stale; fall back only if strictly offline local preview
+        try {
+          await deleteProjectApi(token, target.project_uuid)
+        } catch (err) {
+          if (err instanceof ApiError && err.status !== 404) {
+            throw err
+          }
+        }
+      }
+
+      setStore((prev) => {
+        const nextState = removeProjectFromState(prev, target.project_uuid)
+        saveWorkspaceState(nextState)
+        return nextState
+      })
+      setProjectToDelete(null)
+      setStatusMessage(`Workspace "${target.name}" deleted.`)
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : 'Unable to delete project workspace.',
+      )
+    } finally {
+      setDeletingProjectId(null)
     }
   }
 
@@ -298,6 +352,19 @@ export function ProjectsPage(): React.ReactElement {
 
       {/* Top Navigation Header */}
       <header className="pt-safe sticky top-0 z-30 border-b border-border bg-sidebar/95 backdrop-blur-md">
+        {(syncing || Boolean(deletingProjectId) || creating) && (
+          <GraphLoader
+            variant="bar"
+            label={
+              deletingProjectId
+                ? 'Deleting workspace'
+                : creating
+                  ? 'Creating workspace'
+                  : 'Syncing workspaces'
+            }
+            className="absolute inset-x-0 bottom-0 z-40"
+          />
+        )}
         <ScrollProgressIndicator />
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6 lg:px-8">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
@@ -412,19 +479,33 @@ export function ProjectsPage(): React.ReactElement {
             </p>
           </div>
 
-          <Dialog
-            open={createDialogOpen}
-            onOpenChange={(open) => {
-              setCreateDialogOpen(open)
-              if (!open) resetCreateForm()
-            }}
-          >
-            <DialogTrigger asChild>
-              <Button size="default" className="h-10 w-full gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-xs hover:bg-primary/90 sm:w-auto">
-                <PlusIcon data-icon="inline-start" className="size-4" />
-                New Project Workspace
-              </Button>
-            </DialogTrigger>
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+            <Button
+              asChild
+              variant="outline"
+              size="default"
+              className="h-10 w-full gap-2 rounded-lg border-border bg-card px-4 text-sm font-semibold text-foreground hover:bg-muted sm:w-auto"
+              data-testid="kc-start-discovery-canvas-btn"
+            >
+              <Link to="/canvas/new">
+                <PenToolIcon data-icon="inline-start" />
+                Discovery Canvas
+              </Link>
+            </Button>
+
+            <Dialog
+              open={createDialogOpen}
+              onOpenChange={(open) => {
+                setCreateDialogOpen(open)
+                if (!open) resetCreateForm()
+              }}
+            >
+              <DialogTrigger asChild>
+                <Button size="default" className="h-10 w-full gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground shadow-xs hover:bg-primary/90 sm:w-auto">
+                  <PlusIcon data-icon="inline-start" className="size-4" />
+                  New Project Workspace
+                </Button>
+              </DialogTrigger>
 
             <DialogContent
               data-workspace-theme={store.theme}
@@ -651,15 +732,45 @@ export function ProjectsPage(): React.ReactElement {
               </form>
             </DialogContent>
           </Dialog>
+          </div>
         </div>
 
-        {createSuccessMsg && (
+        {statusMessage && (
           <div
             role="status"
-            className="flex items-center gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm font-medium text-foreground"
+            className="kc-fade-in-smooth flex items-center justify-between gap-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-3 text-sm font-medium text-foreground"
           >
-            <CheckCircle2Icon className="size-4 shrink-0 text-emerald-400" aria-hidden="true" />
-            <span>{createSuccessMsg}</span>
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2Icon className="size-4 shrink-0 text-emerald-400" aria-hidden="true" />
+              <span>{statusMessage}</span>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setStatusMessage(null)}
+              className="text-xs text-muted-foreground hover:text-foreground"
+            >
+              Dismiss
+            </Button>
+          </div>
+        )}
+
+        {deleteError && (
+          <div
+            role="alert"
+            className="kc-fade-in-smooth flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm font-medium text-destructive"
+          >
+            <span>{deleteError}</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => setDeleteError(null)}
+              className="text-xs text-destructive hover:bg-destructive/15"
+            >
+              Dismiss
+            </Button>
           </div>
         )}
 
@@ -758,24 +869,33 @@ export function ProjectsPage(): React.ReactElement {
           <div
             role="status"
             aria-label="Loading project workspaces"
-            className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3"
+            className="flex flex-col gap-5"
           >
-            {[0, 1, 2].map((idx) => (
-              <div
-                key={idx}
-                className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5"
-              >
-                <div className="flex items-center justify-between">
-                  <Skeleton className="h-5 w-16" />
-                  <Skeleton className="h-4 w-24" />
+            <div className="flex items-center justify-between">
+              <GraphLoader variant="inline" label="Syncing your project workspaces…" />
+            </div>
+            <div className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5"
+                >
+                  <div className="flex items-center justify-between">
+                    <Skeleton className="h-5 w-16" />
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <Skeleton className="h-5 w-44" />
+                    <Skeleton className="h-9 w-full" />
+                  </div>
+                  <Skeleton className="h-10 w-full rounded-lg" />
+                  <div className="flex items-center justify-between border-t border-border/60 pt-3">
+                    <Skeleton className="h-4 w-28" />
+                    <Skeleton className="h-4 w-24" />
+                  </div>
                 </div>
-                <div className="flex flex-col gap-2">
-                  <Skeleton className="h-5 w-44" />
-                  <Skeleton className="h-8 w-full" />
-                </div>
-                <Skeleton className="h-10 w-full rounded-lg" />
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
         ) : filteredProjects.length === 0 ? (
           <Empty className="my-8 rounded-xl border border-dashed border-border bg-card/80 py-16 shadow-xs">
@@ -790,7 +910,13 @@ export function ProjectsPage(): React.ReactElement {
                   : 'Create a new project workspace to upload documents, invite collaborators, and start querying with source-scoped citations.'}
               </EmptyDescription>
             </EmptyHeader>
-            <EmptyContent className="mt-3">
+            <EmptyContent className="mt-3 flex flex-wrap items-center justify-center gap-2.5">
+              <Button asChild variant="outline" className="h-10 px-4 text-sm font-semibold">
+                <Link to="/canvas/new">
+                  <PenToolIcon data-icon="inline-start" />
+                  Start Discovery Canvas
+                </Link>
+              </Button>
               <Button onClick={() => setCreateDialogOpen(true)} className="h-10 bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
                 <PlusIcon data-icon="inline-start" />
                 New Project Workspace
@@ -901,6 +1027,30 @@ export function ProjectsPage(): React.ReactElement {
                         }
                         ariaLabel={`Copy link to ${project.name}`}
                       />
+                      {project.role === 'owner' && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={deletingProjectId === project.project_uuid}
+                          aria-label={`Delete workspace ${project.name}`}
+                          title="Delete workspace"
+                          data-testid={`kc-delete-project-${project.project_uuid}`}
+                          onClick={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setDeleteError(null)
+                            setProjectToDelete(project)
+                          }}
+                          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                        >
+                          {deletingProjectId === project.project_uuid ? (
+                            <Spinner className="size-3.5 text-destructive" />
+                          ) : (
+                            <Trash2Icon className="size-3.5" />
+                          )}
+                        </Button>
+                      )}
                     </div>
                     <span className="inline-flex items-center gap-1 text-[13px] font-semibold text-primary transition-transform group-hover:translate-x-0.5">
                       Open Workspace
@@ -913,6 +1063,41 @@ export function ProjectsPage(): React.ReactElement {
           </div>
         )}
       </main>
+
+      <ConfirmDialog
+        open={Boolean(projectToDelete)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setProjectToDelete(null)
+          }
+        }}
+        title={
+          projectToDelete
+            ? `Delete "${projectToDelete.name}"?`
+            : 'Delete workspace?'
+        }
+        description={
+          projectToDelete ? (
+            <span>
+              This will permanently remove{' '}
+              <strong className="font-semibold text-foreground">
+                {projectToDelete.name}
+              </strong>{' '}
+              along with its uploaded documents, conversations, discovery canvases, and
+              knowledge graph. This action cannot be undone.
+            </span>
+          ) : (
+            'This action cannot be undone.'
+          )
+        }
+        confirmLabel="Delete Workspace"
+        cancelLabel="Cancel"
+        variant="destructive"
+        loading={Boolean(deletingProjectId)}
+        theme={store.theme}
+        confirmTestId="kc-confirm-delete-project-btn"
+        onConfirm={handleConfirmDeleteProject}
+      />
     </div>
   )
 }
