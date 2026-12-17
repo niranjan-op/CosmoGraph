@@ -177,6 +177,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
     )
     const saveTimerRef = useRef<number | null>(null)
     const suppressChangeRef = useRef(false)
+    const hydratingRef = useRef(false)
     const undoStackRef = useRef<ExcalidrawLikeElement[][]>([])
     const pendingPatchesRef = useRef<SemanticBoardPatch[]>([])
     const patchSeqRef = useRef(0)
@@ -270,42 +271,50 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
       const sem = board.semantic_index_json
       if (!sem || !Array.isArray(sem.nodes) || sem.nodes.length === 0) return
       let cancelled = false
+      hydratingRef.current = true
       const seq = ++patchSeqRef.current
       void (async () => {
-        const rawSynthesized = await applySemanticPatchToElements(
-          [],
-          {
-            board_uuid: board.board_uuid,
-            direction: sem.direction || 'LR',
-            upsert_frames: sem.frames || [],
-            upsert_nodes: sem.nodes || [],
-            upsert_edges: sem.edges || [],
-            remove_ids: [],
-            semantic_index: sem,
-          },
-          theme,
-        )
-        if (cancelled || seq !== patchSeqRef.current) return
-        const normalized = normalizeForExcalidraw(rawSynthesized)
-        elementsRef.current = normalized
-        lastSceneVersionRef.current = getSceneVersion(normalized as never)
-        lastDigestRef.current = buildCanvasDigest(
-          normalized,
-          board.board_uuid,
-          null,
-          sem.direction || 'LR',
-        )
-        if (apiRef.current) {
-          suppressChangeRef.current = true
-          apiRef.current.updateScene({ elements: normalized as never })
-          window.setTimeout(() => {
-            suppressChangeRef.current = false
-            apiRef.current?.scrollToContent(normalized as never, { fitToContent: true })
-          }, 80)
+        try {
+          const rawSynthesized = await applySemanticPatchToElements(
+            [],
+            {
+              board_uuid: board.board_uuid,
+              direction: sem.direction || 'LR',
+              upsert_frames: sem.frames || [],
+              upsert_nodes: sem.nodes || [],
+              upsert_edges: sem.edges || [],
+              remove_ids: [],
+              semantic_index: sem,
+            },
+            theme,
+          )
+          if (cancelled || seq !== patchSeqRef.current) return
+          const normalized = normalizeForExcalidraw(rawSynthesized)
+          elementsRef.current = normalized
+          lastSceneVersionRef.current = getSceneVersion(normalized as never)
+          lastDigestRef.current = buildCanvasDigest(
+            normalized,
+            board.board_uuid,
+            null,
+            sem.direction || 'LR',
+          )
+          if (apiRef.current) {
+            suppressChangeRef.current = true
+            apiRef.current.updateScene({ elements: normalized as never })
+            window.setTimeout(() => {
+              suppressChangeRef.current = false
+              apiRef.current?.scrollToContent(normalized as never, { fitToContent: true })
+            }, 80)
+          }
+        } finally {
+          if (!cancelled) {
+            hydratingRef.current = false
+          }
         }
       })()
       return () => {
         cancelled = true
+        hydratingRef.current = false
       }
       // Run once per mounted board
       // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -422,7 +431,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
 
     const handleExcalidrawChange = useCallback(
       (rawElements: readonly unknown[], appState: unknown) => {
-        if (suppressChangeRef.current) return
+        if (suppressChangeRef.current || hydratingRef.current) return
         const nextEls = rawElements as ExcalidrawLikeElement[]
         const nextVersion = getSceneVersion(nextEls as never)
         if (nextVersion === lastSceneVersionRef.current) return

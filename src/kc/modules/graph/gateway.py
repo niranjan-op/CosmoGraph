@@ -120,6 +120,7 @@ async def create_or_merge_node(
     evidence: list[dict[str, Any]] | None = None,
     action: Literal["check", "create_new", "merge_into"] = "check",
     merge_into_uuid: str | None = None,
+    skip_embedding: bool = False,
 ) -> dict[str, Any]:
     if node_type not in ALLOWED_NODE_TYPES:
         raise ValueError(f"Unsupported node_type: {node_type}")
@@ -264,7 +265,10 @@ async def create_or_merge_node(
                 }
 
     # 3. Compute embedding OUTSIDE the DB session so a slow/failing embed call never holds a DB connection
-    embedding, embed_model, dims = await _try_embed_node(clean_name, resolved_summary)
+    if skip_embedding:
+        embedding, embed_model, dims = None, None, None
+    else:
+        embedding, embed_model, dims = await _try_embed_node(clean_name, resolved_summary)
     vec_str = str(embedding) if embedding is not None else None
 
     async with SessionLocal() as session:

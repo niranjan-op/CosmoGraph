@@ -228,7 +228,16 @@ export function AuthProvider({
           mode: hasProductionFirebaseConfig() ? 'firebase' : 'emulator',
           idToken: token,
         }
-        setUser(nextUser)
+        setUser((prev) =>
+          prev &&
+          prev.uid === nextUser.uid &&
+          prev.email === nextUser.email &&
+          prev.displayName === nextUser.displayName &&
+          prev.mode === nextUser.mode &&
+          prev.idToken === nextUser.idToken
+            ? prev
+            : nextUser,
+        )
         window.localStorage.setItem(
           DEMO_SESSION_KEY,
           JSON.stringify(nextUser),

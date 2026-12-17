@@ -250,7 +250,9 @@ async def sync_canvas_graph_updates(
             }
         )
 
-    sem = asyncio.Semaphore(4)
+    # Keep concurrency bounded below Cloud Run's DB pool size (5) and skip synchronous local Torch
+    # embeddings during live canvas SSE turns so CPU/GIL starvation never stalls concurrent requests.
+    sem = asyncio.Semaphore(2)
 
     async def _upsert_one_node(item: dict[str, Any]) -> dict[str, Any] | None:
         evidence = [
@@ -291,6 +293,7 @@ async def sync_canvas_graph_updates(
                         convo_uuid=convo_uuid,
                         evidence=evidence,
                         action="check",
+                        skip_embedding=True,
                     )
                     if res.get("status") == "duplicate_candidates" and res.get("candidates"):
                         top_uuid = str(res["candidates"][0]["node_uuid"])

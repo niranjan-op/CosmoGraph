@@ -1521,3 +1521,112 @@ async def test_recommended_options_coercion_and_promotion_to_first():
     assert out.questions[0].options[0].recommended is True
     assert out.questions[0].options[1].id == "custom"
     assert out.questions[0].options[1].recommended is False
+
+
+@pytest.mark.asyncio
+async def test_sync_canvas_graph_updates_skips_synchronous_local_embeddings():
+    """Live canvas SSE turns must pass skip_embedding=True so Cloud Run CPU/GIL is never stalled."""
+    seen_kwargs: list[dict[str, Any]] = []
+
+    async def fake_create_node(**kwargs):
+        seen_kwargs.append(kwargs)
+        return {"status": "created", "node_uuid": f"n-{len(seen_kwargs)}"}
+
+    class EmptyNodeSess:
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "SELECT count(*) FROM nodes" in sql:
+                return _FakeResult(scalar=1)
+            return _FakeResult(rows=[])
+
+    with (
+        patch("src.kc.modules.canvas.graph_sync.create_or_merge_node", side_effect=fake_create_node),
+        patch("src.kc.modules.canvas.graph_sync.invalidate_allowed_nodes_cache"),
+        patch("src.kc.modules.canvas.graph_sync.sync_project_to_aura", AsyncMock()),
+    ):
+        await canvas_graph_sync.sync_canvas_graph_updates(
+            EmptyNodeSess(),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            message_uuid="msg-1",
+            user_uuid="user-1",
+            convo_uuid="convo-1",
+            nodes=[{"name": "Canvas UI", "type": "Module", "status": "agreed", "summary": "Excalidraw board"}],
+            edges=[],
+        )
+
+    assert len(seen_kwargs) == 1
+    assert seen_kwargs[0].get("skip_embedding") is True
+
+
+@pytest.mark.asyncio
+async def test_get_or_create_canvas_session_loads_existing_session_in_single_query():
+    """Existing canvas sessions hydrate project, session, boards, messages, and graph count in 1 round-trip."""
+    from src.kc.modules.canvas.service import get_or_create_canvas_session
+
+    query_count = 0
+
+    class SingleRoundTripSess:
+        async def execute(self, stmt, params=None):
+            nonlocal query_count
+            query_count += 1
+            return _FakeResult(
+                rows=[
+                    {
+                        "project_name": "Coding Agent",
+                        "session_uuid": "sess-1",
+                        "project_uuid": "proj-1",
+                        "convo_uuid": "convo-1",
+                        "phase": "inception",
+                        "active_board_uuid": "board-1",
+                        "state_json": {"features": [], "cards": [], "phase_ready": False, "vault_ready": False},
+                        "created_at": "2026-12-17T13:00:00Z",
+                        "updated_at": "2026-12-17T13:00:00Z",
+                        "graph_node_count": 7,
+                        "boards_json": [
+                            {
+                                "board_uuid": "board-1",
+                                "session_uuid": "sess-1",
+                                "project_uuid": "proj-1",
+                                "phase": "inception",
+                                "title": "User Journey",
+                                "diagram_kind": "flowchart",
+                                "ordinal": 0,
+                                "scene_json": {"elements": [], "appState": {}},
+                                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                                "revision": 2,
+                                "created_at": "2026-12-17T13:00:00Z",
+                                "updated_at": "2026-12-17T13:00:00Z",
+                            }
+                        ],
+                        "messages_json": [
+                            {
+                                "message_uuid": "msg-1",
+                                "convo_uuid": "convo-1",
+                                "user_uuid": "user-1",
+                                "content": "Build a coding agent",
+                                "type": "human",
+                                "status": "answered",
+                                "mode": "managed",
+                                "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "error": None,
+                                "created_at": "2026-12-17T13:00:00Z",
+                            }
+                        ],
+                    }
+                ]
+            )
+
+    payload = await get_or_create_canvas_session(
+        SingleRoundTripSess(),  # type: ignore[arg-type]
+        project_uuid="proj-1",
+        user_uuid="user-1",
+    )
+
+    assert query_count == 1
+    assert payload["project_name"] == "Coding Agent"
+    assert payload["graph_node_count"] == 7
+    assert len(payload["boards"]) == 1
+    assert len(payload["messages"]) == 1

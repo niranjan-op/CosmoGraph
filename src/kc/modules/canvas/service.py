@@ -9,10 +9,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.kc.modules.canvas.graph_sync import (
-    count_project_graph_nodes,
-    sync_card_action_to_graph,
-)
+from src.kc.modules.canvas.graph_sync import sync_card_action_to_graph
 from src.kc.modules.canvas.patch_engine import semantic_index_to_mermaid
 from src.kc.modules.canvas.schemas import (
     CanvasActionRequest,
@@ -164,18 +161,6 @@ def _serialize_session(
     }
 
 
-async def _load_project_name(session: AsyncSession, project_uuid: str) -> str:
-    row = (
-        await session.execute(
-            text("SELECT name FROM projects WHERE project_uuid = :p AND deleted_at IS NULL"),
-            {"p": str(project_uuid)},
-        )
-    ).mappings().first()
-    if row is None:
-        raise LookupError("Project not found")
-    return str(row["name"])
-
-
 async def _load_boards(session: AsyncSession, session_uuid: str) -> list[dict[str, Any]]:
     rows = (
         await session.execute(
@@ -192,41 +177,6 @@ async def _load_boards(session: AsyncSession, session_uuid: str) -> list[dict[st
         )
     ).mappings().all()
     return [_serialize_board(dict(r)) for r in rows]
-
-
-async def _load_canvas_messages(session: AsyncSession, convo_uuid: str) -> list[dict[str, Any]]:
-    rows = (
-        await session.execute(
-            text(
-                """
-                SELECT message_uuid, convo_uuid, user_uuid, content, type, status, mode, model,
-                       input_tokens, output_tokens, error, created_at
-                FROM messages
-                WHERE convo_uuid = :c
-                ORDER BY created_at ASC
-                LIMIT 100
-                """
-            ),
-            {"c": str(convo_uuid)},
-        )
-    ).mappings().all()
-    return [
-        {
-            "message_uuid": str(r["message_uuid"]),
-            "convo_uuid": str(r["convo_uuid"]),
-            "user_uuid": str(r["user_uuid"]) if r.get("user_uuid") else None,
-            "content": str(r.get("content") or ""),
-            "type": str(r["type"]),
-            "status": str(r["status"]),
-            "mode": str(r.get("mode") or "managed"),
-            "model": str(r.get("model") or ""),
-            "input_tokens": int(r.get("input_tokens") or 0),
-            "output_tokens": int(r.get("output_tokens") or 0),
-            "error": r.get("error"),
-            "created_at": _iso_or_none(r.get("created_at")),
-        }
-        for r in rows
-    ]
 
 
 async def _insert_board(
@@ -395,31 +345,116 @@ async def bootstrap_canvas_project(
     )
 
 
+def _serialize_message(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "message_uuid": str(r["message_uuid"]),
+        "convo_uuid": str(r["convo_uuid"]),
+        "user_uuid": str(r["user_uuid"]) if r.get("user_uuid") else None,
+        "content": str(r.get("content") or ""),
+        "type": str(r["type"]),
+        "status": str(r["status"]),
+        "mode": str(r.get("mode") or "managed"),
+        "model": str(r.get("model") or ""),
+        "input_tokens": int(r.get("input_tokens") or 0),
+        "output_tokens": int(r.get("output_tokens") or 0),
+        "error": r.get("error"),
+        "created_at": _iso_or_none(r.get("created_at")),
+    }
+
+
 async def get_or_create_canvas_session(
     session: AsyncSession,
     *,
     project_uuid: str,
     user_uuid: str,
 ) -> dict[str, Any]:
-    """Load an existing canvas session for `project_uuid`, or initialize one automatically."""
+    """Load an existing canvas session for `project_uuid` in a single DB round-trip, or initialize one automatically."""
     p_str = str(project_uuid)
-    project_name = await _load_project_name(session, p_str)
-
-    sess_row = (
+    bundle = (
         await session.execute(
             text(
                 """
-                SELECT session_uuid, project_uuid, convo_uuid, phase, active_board_uuid,
-                       state_json, created_at, updated_at
-                FROM canvas_sessions
-                WHERE project_uuid = :p
+                SELECT
+                    p.name AS project_name,
+                    cs.session_uuid,
+                    cs.project_uuid,
+                    cs.convo_uuid,
+                    cs.phase,
+                    cs.active_board_uuid,
+                    cs.state_json,
+                    cs.created_at,
+                    cs.updated_at,
+                    (SELECT count(*) FROM nodes n WHERE n.project_uuid = p.project_uuid) AS graph_node_count,
+                    coalesce(
+                        (
+                            SELECT jsonb_agg(
+                                jsonb_build_object(
+                                    'board_uuid', b.board_uuid,
+                                    'session_uuid', b.session_uuid,
+                                    'project_uuid', b.project_uuid,
+                                    'phase', b.phase,
+                                    'title', b.title,
+                                    'diagram_kind', b.diagram_kind,
+                                    'ordinal', b.ordinal,
+                                    'scene_json', b.scene_json,
+                                    'semantic_index_json', b.semantic_index_json,
+                                    'revision', b.revision,
+                                    'created_at', b.created_at,
+                                    'updated_at', b.updated_at
+                                )
+                                ORDER BY b.phase ASC, b.ordinal ASC, b.created_at ASC
+                            )
+                            FROM canvas_boards b
+                            WHERE b.session_uuid = cs.session_uuid
+                        ),
+                        '[]'::jsonb
+                    ) AS boards_json,
+                    coalesce(
+                        (
+                            SELECT jsonb_agg(
+                                jsonb_build_object(
+                                    'message_uuid', m.message_uuid,
+                                    'convo_uuid', m.convo_uuid,
+                                    'user_uuid', m.user_uuid,
+                                    'content', m.content,
+                                    'type', m.type,
+                                    'status', m.status,
+                                    'mode', m.mode,
+                                    'model', m.model,
+                                    'input_tokens', m.input_tokens,
+                                    'output_tokens', m.output_tokens,
+                                    'error', m.error,
+                                    'created_at', m.created_at
+                                )
+                                ORDER BY m.created_at ASC
+                            )
+                            FROM (
+                                SELECT message_uuid, convo_uuid, user_uuid, content, type, status, mode, model,
+                                       input_tokens, output_tokens, error, created_at
+                                FROM messages
+                                WHERE convo_uuid = cs.convo_uuid
+                                ORDER BY created_at ASC
+                                LIMIT 100
+                            ) m
+                        ),
+                        '[]'::jsonb
+                    ) AS messages_json
+                FROM projects p
+                LEFT JOIN canvas_sessions cs ON cs.project_uuid = p.project_uuid
+                WHERE p.project_uuid = :p AND p.deleted_at IS NULL
                 """
             ),
             {"p": p_str},
         )
     ).mappings().first()
 
-    if sess_row is None:
+    if bundle is None:
+        raise LookupError("Project not found")
+
+    project_name = str(bundle["project_name"])
+    node_count = int(bundle.get("graph_node_count") or 0)
+
+    if bundle.get("session_uuid") is None:
         sess_dict, board = await _create_canvas_session_with_default_board(
             session,
             project_uuid=p_str,
@@ -429,8 +464,11 @@ async def get_or_create_canvas_session(
         boards = [board]
         messages: list[dict[str, Any]] = []
     else:
-        sess_dict = dict(sess_row)
-        boards = await _load_boards(session, str(sess_dict["session_uuid"]))
+        sess_dict = dict(bundle)
+        raw_boards = bundle.get("boards_json") or []
+        if isinstance(raw_boards, str):
+            raw_boards = json.loads(raw_boards)
+        boards = [_serialize_board(dict(r)) for r in raw_boards]
         if not boards:
             board = await _insert_board(
                 session,
@@ -448,9 +486,11 @@ async def get_or_create_canvas_session(
             )
             await session.commit()
             sess_dict["active_board_uuid"] = board["board_uuid"]
-        messages = await _load_canvas_messages(session, str(sess_dict["convo_uuid"]))
+        raw_messages = bundle.get("messages_json") or []
+        if isinstance(raw_messages, str):
+            raw_messages = json.loads(raw_messages)
+        messages = [_serialize_message(dict(r)) for r in raw_messages]
 
-    node_count = await count_project_graph_nodes(session, project_uuid=p_str)
     return _serialize_session(
         sess_dict,
         project_name=project_name,

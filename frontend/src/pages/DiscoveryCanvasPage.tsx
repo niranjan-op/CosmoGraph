@@ -135,11 +135,16 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const boardRef = useRef<ExcalidrawBoardHandle | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const bootstrappedProjectIdRef = useRef<string | null>(null)
+  const loadedProjectIdRef = useRef<string | null>(null)
+  const userTokenRef = useRef<string | null>(user?.idToken ?? null)
   const pendingBootstrapTurnRef = useRef<{
     projectUuid: string
     query: string
     attachments: StagedAttachment[]
   } | null>(null)
+
+  userTokenRef.current = user?.idToken ?? null
+  const userUid = user?.uid ?? null
 
   // Theme subscription
   useEffect(() => {
@@ -180,17 +185,24 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     }
   }, [authLoading, user, navigate])
 
-  // Load existing project canvas session when `projectId` is present
+  // Load existing project canvas session when `projectId` changes (never re-fetch or wipe UI on token refresh / tab focus)
   useEffect(() => {
-    if (!projectId || authLoading || !user) {
-      if (!projectId) {
-        setSessionData(null)
-        setLoadingSession(false)
-      }
+    if (!projectId) {
+      loadedProjectIdRef.current = null
+      setSessionData(null)
+      setLoadingSession(false)
+      return
+    }
+    if (authLoading || !userUid) {
       return
     }
     if (bootstrappedProjectIdRef.current === projectId) {
       bootstrappedProjectIdRef.current = null
+      loadedProjectIdRef.current = projectId
+      setLoadingSession(false)
+      return
+    }
+    if (loadedProjectIdRef.current === projectId) {
       setLoadingSession(false)
       return
     }
@@ -200,9 +212,10 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     setLoadError(null)
     void (async () => {
       try {
-        const token = getEffectiveIdToken(user.idToken)
+        const token = getEffectiveIdToken(userTokenRef.current)
         const data = await getProjectCanvasApi(token, projectId)
         if (!cancelled) {
+          loadedProjectIdRef.current = projectId
           setSessionData(data)
         }
       } catch (err) {
@@ -219,7 +232,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     return () => {
       cancelled = true
     }
-  }, [projectId, authLoading, user])
+  }, [projectId, authLoading, userUid])
 
   const localBlankBoard = useMemo(() => createBlankLocalBoard(), [])
   const activeBoard: CanvasBoardRecord = useMemo(() => {
@@ -294,6 +307,10 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       const targetProj = projectOverride || projectId
       if (!targetProj || !user || boardUuid === 'local-blank-board') return
       const target = sessionData?.boards.find((b) => b.board_uuid === boardUuid)
+      const targetHasSemanticNodes = (target?.semantic_index_json?.nodes?.length ?? 0) > 0
+      if (!force && targetHasSemanticNodes && sceneJson.elements.length === 0 && digest.nodes.length === 0) {
+        return
+      }
       setSavingBoard(true)
       try {
         const token = getEffectiveIdToken(user.idToken)
