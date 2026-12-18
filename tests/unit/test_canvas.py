@@ -3404,6 +3404,196 @@ async def test_list_conversations_returns_kind_and_filters_canvas_vs_normal():
     assert rows[0]["board_count"] == 3
 
 
+def test_canvas_json_leak_recovery_and_streamer_guard():
+    # Case 1a: Escaped closing quote runaway inside "reply" (truncated mid-questions, exact user report shape)
+    escaped_runaway = (
+        '{"reply": "Great concept — taking a classic one-button arcade loop to Steam gives you room for '
+        'meta-progression.\\n- **Core loop:** tight physics + instant restarts.\\n'
+        '[\\"Star the board if you want to keep this concept for later\\",'
+        '\\"Paste the game design doc if you have one\\"]\\",'
+        '\\"project_title\\": \\"Flappy Bird Steam Launch\\",'
+        '\\"questions\\": [{\\"id\\": \\"core_engine\\", \\"prompt\\": \\"Which game engine will you use to build it?\\", '
+        '\\"multi_select\\": false, \\"allow_other\\": true, \\"other_placeholder\\": \\"Something else...\\", '
+        '\\"options\\": [{\\"id\\": \\"opt_godot\\", \\"label\\": \\"Godot 4\\", '
+        '\\"description\\": \\"Lightweight, open-source, exports cleanly to PC/Steam; great for 2D'
+    )
+    reply1, parsed1 = split_reply_and_canvas_json(escaped_runaway)
+    assert "Great concept" in reply1
+    assert "project_title" not in reply1
+    assert "core_engine" not in reply1
+    assert "Star the board" not in reply1
+    assert "project_title" not in str(parsed1.get("reply") or "")
+    assert parsed1.get("project_title") == "Flappy Bird Steam Launch"
+
+    # Case 1b: Complete escaped closing quote runaway salvages both project_title and questions
+    escaped_runaway_complete = (
+        escaped_runaway
+        + ' games.\\", \\"recommended\\": true}]}]"}'
+    )
+    reply1b, parsed1b = split_reply_and_canvas_json(escaped_runaway_complete)
+    assert "Great concept" in reply1b
+    assert "project_title" not in reply1b
+    assert parsed1b.get("project_title") == "Flappy Bird Steam Launch"
+    assert len(parsed1b.get("questions") or []) == 1
+    assert parsed1b["questions"][0]["id"] == "core_engine"
+
+    # Live streamer must NEVER emit leaked `","project_title":` or `"questions":` tokens across chunks
+    streamer = _JsonReplyStreamer(holdback=48)
+    chunk_size = 19
+    emitted = "".join(
+        streamer.feed(escaped_runaway[i : i + chunk_size])
+        for i in range(0, len(escaped_runaway), chunk_size)
+    ) + streamer.flush()
+    assert "Great concept" in emitted
+    assert "project_title" not in emitted
+    assert "core_engine" not in emitted
+    assert "opt_godot" not in emitted
+
+    # Case 2: Unescaped quotes inside "reply" followed immediately by "project_title" (not "questions")
+    unescaped_with_title = (
+        '{"reply": "Love this "arcade-first" framing for Steam.\\n'
+        '["Star the board if you want to keep this concept for later",'
+        '"Paste the game design doc if you have one"]",'
+        '"project_title": "Flappy Bird Steam Launch",'
+        '"questions": [{"id": "core_engine", "prompt": "Which game engine will you use to build it?", '
+        '"multi_select": false, "allow_other": true, "other_placeholder": "Something else...", '
+        '"options": [{"id": "opt_godot", "label": "Godot 4", '
+        '"description": "Lightweight, open-source, exports cleanly to PC/Steam; great for 2D"}]}]}'
+    )
+    reply2, parsed2 = split_reply_and_canvas_json(unescaped_with_title)
+    assert 'Love this "arcade-first" framing for Steam.' in reply2
+    assert "project_title" not in reply2
+    assert "Star the board" not in reply2
+    assert parsed2.get("project_title") == "Flappy Bird Steam Launch"
+    assert len(parsed2.get("questions") or []) == 1
+
+    # Case 3: Unclosed ```json fence truncated mid-JSON
+    unclosed_fence = "```json\n" + escaped_runaway
+    reply3, parsed3 = split_reply_and_canvas_json(unclosed_fence)
+    assert "```" not in reply3
+    assert "Great concept" in reply3
+    assert "project_title" not in reply3
+    assert parsed3.get("project_title") == "Flappy Bird Steam Launch"
+
+    # Case 4: Exact raw fragment with no prose before the stray JSON array
+    bare_fragment = (
+        '["Star the board if you want to keep this concept for later",'
+        '"Paste the game design doc if you have one"]","project_title": "Flappy Bird Steam Launch",'
+        '"questions": [{"id": "core_engine", "prompt": "Which game engine will you use to build it?", '
+        '"multi_select": false, "allow_other": true, "other_placeholder": "Something else...", '
+        '"options": [{"id": "opt_godot", "label": "Godot 4", '
+        '"description": "Lightweight, open-source, exports cleanly to PC/Steam; great for 2D'
+    )
+    reply4, parsed4 = split_reply_and_canvas_json(bare_fragment)
+    assert "project_title" not in reply4
+    assert "core_engine" not in reply4
+    assert '["Star' not in reply4
+    assert parsed4.get("project_title") == "Flappy Bird Steam Launch"
+
+    # Case 5: Hallucinated extra JSON key between "reply" and "project_title" with stray closing quote
+    hallucinated_key = (
+        '{"reply": "Solid Steam launch plan.",'
+        '"suggestions": ["Star the board if you want to keep this concept for later",'
+        '"Paste the game design doc if you have one"]",'
+        '"project_title": "Flappy Bird Steam Launch",'
+        '"questions": [{"id": "core_engine", "prompt": "Which game engine?", '
+        '"options": [{"id": "opt_godot", "label": "Godot 4"}]}]}'
+    )
+    reply5, parsed5 = split_reply_and_canvas_json(hallucinated_key)
+    assert reply5 == "Solid Steam launch plan."
+    assert "suggestions" not in reply5
+    assert "project_title" not in reply5
+    assert parsed5.get("project_title") == "Flappy Bird Steam Launch"
+    assert len(parsed5.get("questions") or []) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_single_pass_discovery_llm_never_dumps_raw_json_on_malformed_output():
+    from types import SimpleNamespace
+
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import run_single_pass_discovery_llm
+
+    class _FakeBrokenJsonModel:
+        def __init__(self, payload: str) -> None:
+            self._payload = payload
+
+        async def ainvoke(self, messages):
+            return SimpleNamespace(content=self._payload, usage_metadata={"input_tokens": 10, "output_tokens": 10})
+
+    for bad_payload in (
+        '{"project_title": "Flappy Bird Steam Launch", "questions": [{"id": "q1"',
+        '{"project_title": "Flappy "Bird" Steam", "questions": [{"id": "q1"',
+    ):
+        with pytest.raises(RuntimeError):
+            await run_single_pass_discovery_llm(
+                session=None,  # type: ignore[arg-type]
+                chat_model=_FakeBrokenJsonModel(bad_payload),
+                phase="inception",
+                project_name="Untitled Discovery",
+                boards=[],
+                active_board=None,
+                dossier=AgileDiscoveryDossier(original_user_prompt="Flappy Bird Steam"),
+                digest=None,
+                recent_messages=[],
+                user_content="Flappy Bird Steam",
+                clean_query="Flappy Bird Steam",
+                effort="medium",
+                on_reply_delta=None,
+            )
+
+    # End-to-end streaming test: escaped closing quote runaway must not leak JSON to on_reply_delta or output.reply
+    leaked_stream_payload = (
+        '{"reply": "Great idea — Flappy Bird on Steam needs tight feel.\\n'
+        '[\\"Star the board if you want to keep this concept for later\\"]\\",'
+        '\\"project_title\\": \\"Flappy Bird Steam Launch\\",'
+        '\\"questions\\": [{\\"id\\": \\"core_engine\\", \\"prompt\\": \\"Which game engine?\\", '
+        '\\"options\\": [{\\"id\\": \\"opt_godot\\", \\"label\\": \\"Godot 4\\", '
+        '\\"description\\": \\"Lightweight 2D engine.\\", \\"recommended\\": true}]}]"}'
+    )
+
+    class _FakeStreamingModel:
+        async def astream(self, messages):
+            for idx in range(0, len(leaked_stream_payload), 17):
+                yield SimpleNamespace(
+                    content=leaked_stream_payload[idx : idx + 17],
+                    usage_metadata={"input_tokens": 12, "output_tokens": 24},
+                )
+
+    deltas: list[str] = []
+
+    async def _collect(delta: str) -> None:
+        deltas.append(delta)
+
+    out, _, _, streamed_live = await run_single_pass_discovery_llm(
+        session=None,  # type: ignore[arg-type]
+        chat_model=_FakeStreamingModel(),
+        phase="inception",
+        project_name="Untitled Discovery",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt="Flappy Bird Steam"),
+        digest=None,
+        recent_messages=[],
+        user_content="Flappy Bird Steam",
+        clean_query="Flappy Bird Steam",
+        effort="medium",
+        on_reply_delta=_collect,
+    )
+    assert streamed_live is True
+    joined_stream = "".join(deltas)
+    assert "Great idea" in joined_stream
+    assert "project_title" not in joined_stream
+    assert "core_engine" not in joined_stream
+    assert "Great idea" in out.reply
+    assert "project_title" not in out.reply
+    assert "Star the board" not in out.reply
+    assert out.project_title == "Flappy Bird Steam Launch"
+    assert len(out.questions) == 1
+    assert out.questions[0].id == "core_engine"
+
+
+
 
 
 

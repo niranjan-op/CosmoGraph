@@ -692,3 +692,95 @@ async def record_message_sources(
                 "rank": int(src["rank"]),
             },
         )
+
+
+async def rewind_conversation_messages(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    convo_uuid: str,
+    user_uuid: str,
+    message_uuid: str,
+    include_target: bool = True,
+) -> dict[str, Any]:
+    """Rewind a conversation back to `message_uuid`, deleting it (if `include_target`) and all subsequent messages.
+
+    Uses deterministic ordering (`created_at ASC, human-before-ai, message_uuid ASC`) so paired
+    human + AI rows inserted within the same transaction are always truncated together cleanly.
+    """
+    convo = await get_accessible_conversation(
+        session,
+        project_uuid=project_uuid,
+        convo_uuid=convo_uuid,
+        user_uuid=user_uuid,
+    )
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT message_uuid, type, content, created_at
+                FROM messages
+                WHERE convo_uuid = :c
+                ORDER BY created_at ASC,
+                         CASE WHEN type = 'human' THEN 0 ELSE 1 END ASC,
+                         message_uuid ASC
+                """
+            ),
+            {"c": str(convo_uuid)},
+        )
+    ).mappings().all()
+
+    target_str = str(message_uuid)
+    target_idx = next(
+        (i for i, r in enumerate(rows) if str(r["message_uuid"]) == target_str),
+        None,
+    )
+    if target_idx is None:
+        raise LookupError("Message not found in this conversation")
+
+    target_row = rows[target_idx]
+    to_delete = rows[target_idx:] if include_target else rows[target_idx + 1 :]
+    delete_ids = [str(r["message_uuid"]) for r in to_delete]
+
+    if delete_ids:
+        await session.execute(
+            text("DELETE FROM message_sources WHERE message_uuid = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": delete_ids},
+        )
+        await session.execute(
+            text("DELETE FROM messages WHERE message_uuid = ANY(CAST(:ids AS uuid[]))"),
+            {"ids": delete_ids},
+        )
+
+    compacted_wm = convo.get("compacted_through_created_at")
+    target_ts = target_row.get("created_at")
+    if compacted_wm is not None and target_ts is not None and target_ts <= compacted_wm:
+        await session.execute(
+            text(
+                """
+                UPDATE conversations
+                SET summary = NULL,
+                    compacted_through_created_at = NULL,
+                    compacted_message_count = 0,
+                    compacted_at = NULL,
+                    updated_at = clock_timestamp()
+                WHERE convo_uuid = :c
+                """
+            ),
+            {"c": str(convo_uuid)},
+        )
+    else:
+        await session.execute(
+            text("UPDATE conversations SET updated_at = clock_timestamp() WHERE convo_uuid = :c"),
+            {"c": str(convo_uuid)},
+        )
+
+    return {
+        "convo_uuid": str(convo_uuid),
+        "deleted_count": len(delete_ids),
+        "deleted_message_uuids": delete_ids,
+        "restored_prompt": str(target_row.get("content") or "")
+        if target_row.get("type") == "human"
+        else None,
+        "remaining_count": len(rows) - len(delete_ids),
+    }

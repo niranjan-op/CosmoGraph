@@ -606,7 +606,23 @@ def test_vault_export_routes_prompt_enqueue_status_download_and_secret_hygiene(m
         assert body["schema"] == "kc.vault.v1"
         assert "AGENTS.md" in body["prompt"]
 
-        # 2. Enqueue export with BYOK key (viewer allowed; secret NEVER in jobs.payload)
+        # 2a. Viewer is blocked from AI-synthesized Vault export (403), allowed on deterministic export (202)
+        viewer_ai_res = client.post(
+            f"/projects/{project_id}/exports/vault",
+            json={"include_ai_synthesis": True, "mode": "byok"},
+            headers={"X-LLM-Api-Key": "sk-or-super-secret-byok-key-999"},
+        )
+        assert viewer_ai_res.status_code == 403
+
+        viewer_det_res = client.post(
+            f"/projects/{project_id}/exports/vault",
+            json={"include_ai_synthesis": False},
+        )
+        assert viewer_det_res.status_code == 202
+        captured_payloads.clear()
+
+        # 2b. Editor can enqueue AI-synthesized export with BYOK key (secret NEVER in jobs.payload)
+        state["role"] = "edit"
         start_res = client.post(
             f"/projects/{project_id}/exports/vault",
             json={"include_ai_synthesis": True, "mode": "byok"},
@@ -616,6 +632,7 @@ def test_vault_export_routes_prompt_enqueue_status_download_and_secret_hygiene(m
         assert start_res.json()["job_id"] == job_id
         assert len(captured_payloads) == 1
         assert "sk-or-super-secret-byok-key-999" not in str(captured_payloads[0])
+        state["role"] = "view"
 
         # 3. Status endpoint hides storage_path
         st_res = client.get(f"/projects/{project_id}/exports/vault/{job_id}")

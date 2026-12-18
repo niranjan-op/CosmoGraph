@@ -19,6 +19,7 @@ import {
   SunIcon,
   Trash2Icon,
   UploadIcon,
+  UserIcon,
   XIcon,
 } from 'lucide-react'
 import {
@@ -30,6 +31,7 @@ import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { WorkspaceModeNav } from '../components/workspace/WorkspaceModeNav'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
+import { InviteNotificationsPopover } from '../components/sharing/InviteNotificationsPopover'
 import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -796,6 +798,21 @@ export function KnowledgeBasePage(): React.ReactElement {
           >
             <ArchiveIcon data-icon="inline-start" />
             <span className="hidden lg:inline">Vault</span>
+          </Button>
+
+          <InviteNotificationsPopover theme={store.theme} />
+
+          <Button
+            asChild
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Profile & Settings"
+            title="Profile & Settings"
+            data-testid="kc-kb-profile-link"
+          >
+            <Link to="/profile">
+              <UserIcon />
+            </Link>
           </Button>
 
           <Button

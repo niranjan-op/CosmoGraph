@@ -12,6 +12,7 @@ import {
   WorkspaceSettingsDialog,
   type WorkspaceSettingsTab,
 } from '../components/settings/WorkspaceSettingsDialog'
+import { ManageAccessDialog } from '../components/sharing/ManageAccessDialog'
 import { CapturedKnowledgeDrawer } from '../components/canvas/CapturedKnowledgeDrawer'
 import type {
   ExcalidrawBoardHandle,
@@ -76,6 +77,8 @@ import {
   performCanvasActionApi,
   projectCanvasQueryKey,
   resumeCanvasTurnStreamApi,
+  rewindCanvasApi,
+  fetchUsageSummaryApi,
   saveCanvasBoardApi,
   streamCanvasTurnApi,
   syncCanvasGraphApi,
@@ -239,6 +242,8 @@ export function DiscoveryCanvasPage(): React.ReactElement {
 
   const [knowledgeDrawerOpen, setKnowledgeDrawerOpen] = useState(false)
   const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
+  const [manageAccessOpen, setManageAccessOpen] = useState(false)
+  const [managedWebSearchEnabled, setManagedWebSearchEnabled] = useState(false)
   const [mobilePane, setMobilePane] = useState<'canvas' | 'chat'>('canvas')
   const [chatCollapsed, setChatCollapsed] = useState(false)
   const [agentHistoryByBoard, setAgentHistoryByBoard] = useState<Record<string, BoardAgentHistory>>({})
@@ -246,6 +251,9 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [isDesktop, setIsDesktop] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 1024,
   )
+  const [rewinding, setRewinding] = useState(false)
+  const [rewindNotice, setRewindNotice] = useState<string | null>(null)
+  const [boardReloadVersion, setBoardReloadVersion] = useState(0)
 
   const boardRef = useRef<ExcalidrawBoardHandle | null>(null)
   const chatPanelRef = usePanelRef()
@@ -1274,9 +1282,35 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     )
   }, [executeDiscoveryTurn, projectId, sessionData])
 
+  useEffect(() => {
+    if (!user) return
+    const token = getEffectiveIdToken(user.idToken)
+    if (!token) return
+    let active = true
+    void fetchUsageSummaryApi(token)
+      .then((summary) => {
+        if (!active) return
+        setManagedWebSearchEnabled(
+          Boolean(
+            summary?.web_search_status?.vertex_enabled ||
+              summary?.web_search_status?.openrouter_enabled,
+          ),
+        )
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [user])
+
   const gateWithSerpKeyIfNeeded = useCallback(
     (action: (useWebSearch: boolean) => Promise<void>) => {
-      if (webSearchEnabled && !getSerpApiKey()) {
+      const hasBuiltInWebSearch =
+        Boolean(getSerpApiKey()) ||
+        (executionMode === 'managed'
+          ? managedWebSearchEnabled
+          : Boolean(getLlmByokKey()))
+      if (webSearchEnabled && !hasBuiltInWebSearch) {
         pendingAfterSerpRef.current = action
         setSerpPromptDraft('')
         setSerpPromptOpen(true)
@@ -1284,7 +1318,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       }
       void action(webSearchEnabled)
     },
-    [webSearchEnabled],
+    [executionMode, managedWebSearchEnabled, webSearchEnabled],
   )
 
   const handleSyncGraph = useCallback(async () => {
@@ -1701,6 +1735,95 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       void cancelCanvasTurnApi(token, projectId, turnId).catch(() => {})
     }
   }, [projectId, user])
+
+  const handleRewindMessage = useCallback(
+    async (messageUuid: string, opts?: { includeTarget?: boolean; restoreToInput?: boolean }) => {
+      if (!projectId || !user || sending || rewinding) return
+      const token = getEffectiveIdToken(user.idToken)
+      if (!token) return
+      setRewinding(true)
+      setActionError(null)
+      setRewindNotice(null)
+      try {
+        const res = await rewindCanvasApi(token, projectId, {
+          message_uuid: messageUuid,
+          session_uuid: sessionData?.session_uuid ?? null,
+          convo_uuid: sessionData?.convo_uuid ?? null,
+          include_target: opts?.includeTarget ?? true,
+        })
+        setSessionData(res.session)
+        for (const b of res.session.boards || []) {
+          if (typeof b.revision === 'number') {
+            boardRevisionsRef.current[b.board_uuid] = b.revision
+          }
+          boardHasSemanticNodesRef.current[b.board_uuid] =
+            (b.semantic_index_json?.nodes?.length ?? 0) > 0
+        }
+        if (res.board_edits_reverted) {
+          setAgentHistoryByBoard({})
+          setBoardReloadVersion((v) => v + 1)
+        }
+        if ((opts?.restoreToInput ?? true) && res.restored_prompt) {
+          setPromptInput(res.restored_prompt)
+        }
+        setRewindNotice(
+          res.board_edits_reverted
+            ? `Rewound ${res.deleted_count} ${res.deleted_count === 1 ? 'message' : 'messages'} and restored canvas edits.`
+            : `Rewound ${res.deleted_count} ${res.deleted_count === 1 ? 'message' : 'messages'}.`,
+        )
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Failed to rewind conversation.')
+      } finally {
+        setRewinding(false)
+      }
+    },
+    [projectId, rewinding, sending, sessionData?.convo_uuid, sessionData?.session_uuid, user],
+  )
+
+  const handleRetryTurn = useCallback(
+    async (humanMessageUuid: string | null, promptText: string) => {
+      const clean = promptText.trim()
+      if (!clean || !projectId || !user || sending || rewinding) return
+      setActionError(null)
+      setRewindNotice(null)
+      if (humanMessageUuid && !humanMessageUuid.startsWith('temp-')) {
+        const token = getEffectiveIdToken(user.idToken)
+        if (token) {
+          setRewinding(true)
+          try {
+            const res = await rewindCanvasApi(token, projectId, {
+              message_uuid: humanMessageUuid,
+              session_uuid: sessionData?.session_uuid ?? null,
+              convo_uuid: sessionData?.convo_uuid ?? null,
+              include_target: true,
+            })
+            setSessionData(res.session)
+            if (res.board_edits_reverted) {
+              setAgentHistoryByBoard({})
+              setBoardReloadVersion((v) => v + 1)
+            }
+          } catch {
+            // Fall through and retry directly if server row was already absent (e.g. failed before persist)
+          } finally {
+            setRewinding(false)
+          }
+        }
+      }
+      gateWithSerpKeyIfNeeded(async (useWebSearch) => {
+        await executeDiscoveryTurn(projectId, clean, [], undefined, [], useWebSearch)
+      })
+    },
+    [
+      executeDiscoveryTurn,
+      gateWithSerpKeyIfNeeded,
+      projectId,
+      rewinding,
+      sending,
+      sessionData?.convo_uuid,
+      sessionData?.session_uuid,
+      user,
+    ],
+  )
 
   const handleCollapseChat = useCallback(() => {
     const panel = chatPanelRef.current
@@ -2278,7 +2401,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           }
         >
           <LazyExcalidrawBoard
-            key={activeBoard.board_uuid}
+            key={`${activeBoard.board_uuid}-${boardReloadVersion}`}
             ref={boardRef}
             board={activeBoard}
             theme={theme}
@@ -2420,6 +2543,15 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       onSelectThread={(thread) => void handleSelectThread(thread)}
       onCreateThread={(opts) => void handleCreateThread(opts)}
       onDeleteThread={(convoUuid) => void handleDeleteThread(convoUuid)}
+      rewinding={rewinding}
+      rewindNotice={rewindNotice}
+      onDismissRewindNotice={() => setRewindNotice(null)}
+      checkpointMessageUuids={sessionData?.state.checkpoint_message_uuids || []}
+      onRewindMessage={(msgUuid) => void handleRewindMessage(msgUuid)}
+      onRetryTurn={(humanMsgUuid, promptText) => void handleRetryTurn(humanMsgUuid, promptText)}
+      actionError={actionError}
+      onDismissActionError={() => setActionError(null)}
+      lastTurnPrompt={lastTurnPromptRef.current}
     />
   )
 
@@ -2610,9 +2742,22 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         executionMode={executionMode}
         onExecutionModeChange={setExecutionMode}
         onRenameProject={handleRenameProject}
+        onOpenManageAccess={projectId ? () => setManageAccessOpen(true) : undefined}
         onDeletedProject={() => navigate('/projects', { replace: true })}
         onKeysAndLimitsSaved={() => setWebSearchNotice(null)}
       />
+
+      {projectId && (
+        <ManageAccessDialog
+          open={manageAccessOpen}
+          onOpenChange={setManageAccessOpen}
+          theme={theme}
+          idToken={user ? getEffectiveIdToken(user.idToken) : null}
+          projectId={projectId}
+          projectName={sessionData?.project_name || 'Workspace'}
+          onLeftProject={() => navigate('/projects', { replace: true })}
+        />
+      )}
 
       <Dialog
         open={serpPromptOpen}

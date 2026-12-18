@@ -34,16 +34,17 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.kc.core.auth import get_current_user
+from src.kc.core.auth import get_current_user, get_optional_current_user
 from src.kc.core.cache import (
     invalidate_project_cache,
+    invalidate_user_cache,
     project_tag,
     read_response_cache,
     user_tag,
 )
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal, engine, get_session
-from src.kc.core.llm import scrub_secrets
+from src.kc.core.llm import install_secret_redaction_filter, scrub_secrets
 from src.kc.core.models import allowed_models_for_set
 from src.kc.core.rate_limit import query_rate_limiter
 from src.kc.core.storage import download_file, upload_bytes, upload_file
@@ -90,7 +91,9 @@ from src.kc.modules.canvas.service import (
     list_boards_dashboard,
     list_canvas_sessions,
     list_canvas_threads,
+    rewind_canvas_turn,
     save_board_scene,
+    strip_internal_canvas_state,
     sync_canvas_session_to_graph,
     sync_project_graph_to_postgres,
 )
@@ -130,9 +133,9 @@ from src.kc.modules.chat.conversations import (
     get_accessible_conversation,
     get_conversation_detail,
     list_conversations,
+    rewind_conversation_messages,
     set_conversation_excluded_sources,
     update_conversation,
-    verify_project_membership,
 )
 from src.kc.modules.chat.project_summary import (
     enqueue_project_summary_refresh,
@@ -204,6 +207,24 @@ from src.kc.modules.research.service import (
 from src.kc.modules.research.service import (
     stop_run as stop_research_run,
 )
+from src.kc.modules.sharing import (
+    ProjectRole,
+    SharingError,
+    accept_invite,
+    create_invite,
+    decline_invite,
+    get_invite_preview_by_token,
+    leave_project,
+    list_my_pending_invites,
+    list_project_access,
+    remove_member,
+    require_role,
+    resend_invite,
+    revoke_invite,
+    transfer_ownership,
+    update_invite_role,
+    update_member_role,
+)
 from src.kc.modules.usage.budget import (
     AppShutdownError,
     assert_not_shutdown_sync,
@@ -233,6 +254,7 @@ from src.kc.modules.vault.schema import (
 from src.kc.modules.websearch.service import WebSearchRestrictedError
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+install_secret_redaction_filter()
 
 
 def _install_windows_proactor_noise_filter() -> None:
@@ -356,12 +378,8 @@ async def global_daily_limit_middleware(request: Request, call_next):
         m = _PROJECT_PATH_UUID_RE.search(path)
         if m:
             invalidate_project_cache(m.group(1))
-        if (
-            path.startswith("/projects")
-            or path.startswith("/boards")
-            or path.startswith("/canvas")
-            or path.startswith("/invites")
-            or path.startswith("/jobs")
+        if path.startswith(
+            ("/projects", "/boards", "/canvas", "/invites", "/me/invites", "/jobs")
         ):
             read_response_cache.invalidate_tag("global:projects")
             read_response_cache.invalidate_tag("global:boards")
@@ -402,6 +420,7 @@ firebase_admin.initialize_app(options={"projectId": settings.firebase_project_id
 MAX_ACCOUNTS_PER_DEVICE_PER_DAY = 3
 
 CurrentUser = Annotated[dict, Depends(get_current_user)]
+OptionalUser = Annotated[dict | None, Depends(get_optional_current_user)]
 DBSession = Annotated[AsyncSession, Depends(get_session)]
 
 
@@ -494,6 +513,8 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
                 ),
             },
         )
+    if isinstance(exc, SharingError):
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
     if isinstance(exc, WebSearchRestrictedError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, ConversationWindowFullError):
@@ -530,16 +551,25 @@ async def _ensure_member(
     project_uuid: uuid.UUID,
     user_uuid: str,
     require_write: bool = False,
+    min_role: ProjectRole | None = None,
 ) -> str:
+    effective_min: ProjectRole = min_role or ("edit" if require_write else "view")
     try:
-        return await verify_project_membership(
+        return await require_role(
             session,
             project_uuid=str(project_uuid),
             user_uuid=str(user_uuid),
-            require_write=require_write,
+            min_role=effective_min,
         )
     except PermissionError as exc:
         raise HTTPException(403, str(exc)) from exc
+
+
+def _resolve_request_app_origin(request: Request) -> str | None:
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin and origin in cors_origins:
+        return origin
+    return None
 
 
 @app.get("/healthz")
@@ -559,10 +589,13 @@ async def root():
 
 @app.get("/auth/me")
 async def auth_me(user: CurrentUser):
+    created_at = user.get("created_at")
     return {
         "user_uuid": str(user["user_uuid"]),
         "email": user.get("email"),
         "display_name": user.get("display_name"),
+        "plan": user.get("plan") or "free",
+        "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
     }
 
 
@@ -643,7 +676,14 @@ async def put_my_profile(body: UserProfileIn, user: CurrentUser, session: DBSess
             },
         )
     ).mappings().one()
+    if clean_name:
+        await session.execute(
+            text("UPDATE users SET display_name = :name WHERE user_uuid = :u"),
+            {"name": clean_name, "u": str(user["user_uuid"])},
+        )
     await session.commit()
+    if clean_name:
+        invalidate_user_cache(str(user["user_uuid"]))
     return {
         "name": row.get("name"),
         "profession": row.get("profession"),
@@ -798,6 +838,12 @@ def _serialize_project_row(row: Any, *, invites: list[dict[str, Any]] | None = N
         "created_at": row["created_at"].isoformat() if row.get("created_at") else None,
         "doc_count": int(row.get("doc_count") or 0),
         "convo_count": int(row.get("convo_count") or 0),
+        "member_count": int(row.get("member_count") if row.get("member_count") is not None else 1),
+        "pending_invite_count": int(
+            row.get("pending_invite_count")
+            if row.get("pending_invite_count") is not None
+            else len(invites or [])
+        ),
         "invites": invites or [],
     }
 
@@ -859,7 +905,20 @@ async def list_projects(user: CurrentUser, session: DBSession):
                                WHERE c.project_uuid = p.project_uuid AND c.deleted_at IS NULL
                                  AND (c.visibility = 'shared' OR c.created_by = :u)
                            ) AS convo_count,
-                           coalesce(
+                           (
+                               SELECT count(*) FROM project_members pm2
+                               JOIN users u2 ON u2.user_uuid = pm2.user_uuid
+                               WHERE pm2.project_uuid = p.project_uuid AND u2.deleted_at IS NULL
+                           ) AS member_count,
+                           (
+                               SELECT count(*) FROM invites inv_cnt
+                               WHERE inv_cnt.project_uuid = p.project_uuid
+                                 AND inv_cnt.accepted_at IS NULL
+                                 AND inv_cnt.declined_at IS NULL
+                                 AND inv_cnt.revoked_at IS NULL
+                                 AND inv_cnt.expires_at > now()
+                           ) AS pending_invite_count,
+                           CASE WHEN m.role = 'owner' THEN coalesce(
                                (
                                    SELECT jsonb_agg(
                                        jsonb_build_object(
@@ -876,9 +935,13 @@ async def list_projects(user: CurrentUser, session: DBSession):
                                    )
                                    FROM invites inv
                                    WHERE inv.project_uuid = p.project_uuid
+                                     AND inv.accepted_at IS NULL
+                                     AND inv.declined_at IS NULL
+                                     AND inv.revoked_at IS NULL
+                                     AND inv.expires_at > now()
                                ),
                                '[]'::jsonb
-                           ) AS invites_json
+                           ) ELSE '[]'::jsonb END AS invites_json
                     FROM project_members m
                     JOIN projects p USING (project_uuid)
                     WHERE m.user_uuid = :u AND p.deleted_at IS NULL
@@ -1097,78 +1160,190 @@ class CreateInviteRequest(BaseModel):
     role: Literal["edit", "view"] = "edit"
 
 
+class UpdateRoleRequest(BaseModel):
+    role: Literal["edit", "view"]
+
+
+class TransferOwnershipRequest(BaseModel):
+    new_owner_user_uuid: uuid.UUID
+
+
+@app.get("/projects/{project_uuid}/members")
+async def get_project_members_and_access(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    caller_role = await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="view"
+    )
+    try:
+        return await list_project_access(
+            session,
+            project_uuid=str(project_uuid),
+            caller_user_uuid=str(user["user_uuid"]),
+            caller_role=caller_role,  # type: ignore[arg-type]
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+
+@app.patch("/projects/{project_uuid}/members/{member_user_uuid}")
+async def patch_project_member_role(
+    project_uuid: uuid.UUID,
+    member_user_uuid: uuid.UUID,
+    body: UpdateRoleRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await update_member_role(
+            session,
+            project_uuid=str(project_uuid),
+            target_user_uuid=str(member_user_uuid),
+            new_role=body.role,
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/members/{member_user_uuid}")
+async def delete_project_member(
+    project_uuid: uuid.UUID,
+    member_user_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await remove_member(
+            session,
+            project_uuid=str(project_uuid),
+            target_user_uuid=str(member_user_uuid),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/leave")
+async def leave_project_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="view"
+    )
+    try:
+        return await leave_project(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/transfer-ownership")
+async def transfer_project_ownership_route(
+    project_uuid: uuid.UUID,
+    body: TransferOwnershipRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await transfer_ownership(
+            session,
+            project_uuid=str(project_uuid),
+            current_owner_uuid=str(user["user_uuid"]),
+            new_owner_uuid=str(body.new_owner_user_uuid),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.post("/projects/{project_uuid}/invites")
 async def create_project_invite(
     project_uuid: uuid.UUID,
     body: CreateInviteRequest,
+    request: Request,
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
-    clean_email = body.email.strip().lower()
-    if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
-        raise HTTPException(400, "Enter a valid collaborator email address")
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await create_invite(
+            session,
+            project_uuid=str(project_uuid),
+            inviter_user=user,
+            email=body.email,
+            role=body.role,
+            app_origin=_resolve_request_app_origin(request),
+        )
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
 
-    max_members = (
-        await session.execute(
-            text("SELECT max_members FROM projects WHERE project_uuid = :p AND deleted_at IS NULL"),
-            {"p": str(project_uuid)},
-        )
-    ).scalar_one_or_none()
-    if max_members is None:
-        raise HTTPException(404, "Project not found")
 
-    member_count = (
-        await session.execute(
-            text("SELECT count(*) FROM project_members WHERE project_uuid = :p"),
-            {"p": str(project_uuid)},
+@app.patch("/projects/{project_uuid}/invites/{invite_uuid}")
+async def patch_project_invite_role(
+    project_uuid: uuid.UUID,
+    invite_uuid: uuid.UUID,
+    body: UpdateRoleRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await update_invite_role(
+            session,
+            project_uuid=str(project_uuid),
+            invite_uuid=str(invite_uuid),
+            role=body.role,
         )
-    ).scalar_one()
-    pending_invites = (
-        await session.execute(
-            text(
-                """
-                SELECT invite_uuid, email FROM invites
-                WHERE project_uuid = :p AND accepted_at IS NULL
-                """
-            ),
-            {"p": str(project_uuid)},
-        )
-    ).mappings().all()
-    if any(str(inv["email"]).lower() == clean_email for inv in pending_invites):
-        raise HTTPException(409, "Collaborator has already been invited to this project")
-    if int(member_count) + len(pending_invites) >= int(max_members):
-        raise HTTPException(400, f"Project member limit reached ({max_members} members max)")
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
 
-    created = (
-        await session.execute(
-            text(
-                """
-                INSERT INTO invites (project_uuid, email, role, invited_by, expires_at)
-                VALUES (:p, :email, :role, :u, now() + interval '7 days')
-                RETURNING invite_uuid, project_uuid, email, role, invited_by,
-                          expires_at, accepted_at, created_at
-                """
-            ),
-            {
-                "p": str(project_uuid),
-                "email": clean_email,
-                "role": body.role,
-                "u": str(user["user_uuid"]),
-            },
+
+@app.post("/projects/{project_uuid}/invites/{invite_uuid}/resend")
+async def resend_project_invite_route(
+    project_uuid: uuid.UUID,
+    invite_uuid: uuid.UUID,
+    request: Request,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await resend_invite(
+            session,
+            project_uuid=str(project_uuid),
+            invite_uuid=str(invite_uuid),
+            inviter_user=user,
+            app_origin=_resolve_request_app_origin(request),
         )
-    ).mappings().one()
-    await session.commit()
-    return {
-        "invite_uuid": str(created["invite_uuid"]),
-        "project_uuid": str(created["project_uuid"]),
-        "email": created["email"],
-        "role": created["role"],
-        "invited_by": str(created["invited_by"]),
-        "expires_at": created["expires_at"].isoformat() if created["expires_at"] else None,
-        "accepted_at": created["accepted_at"].isoformat() if created["accepted_at"] else None,
-        "created_at": created["created_at"].isoformat() if created["created_at"] else None,
-    }
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
 
 
 @app.delete("/projects/{project_uuid}/invites/{invite_uuid}")
@@ -1178,23 +1353,94 @@ async def delete_project_invite(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
-    deleted = (
-        await session.execute(
-            text(
-                """
-                DELETE FROM invites
-                WHERE project_uuid = :p AND invite_uuid = :iid
-                RETURNING invite_uuid
-                """
-            ),
-            {"p": str(project_uuid), "iid": str(invite_uuid)},
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), min_role="owner"
+    )
+    try:
+        return await revoke_invite(
+            session,
+            project_uuid=str(project_uuid),
+            invite_uuid=str(invite_uuid),
         )
-    ).scalar_one_or_none()
-    if deleted is None:
-        raise HTTPException(404, "Invite not found")
-    await session.commit()
-    return {"deleted": True, "invite_uuid": str(deleted)}
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/me/invites")
+async def get_my_pending_invites(
+    user: CurrentUser,
+    session: DBSession,
+):
+    return await list_my_pending_invites(session, user_email=str(user.get("email") or ""))
+
+
+@app.post("/me/invites/{invite_uuid}/accept")
+async def accept_my_invite_route(
+    invite_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    try:
+        return await accept_invite(session, user=user, invite_uuid=str(invite_uuid))
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/me/invites/{invite_uuid}/decline")
+async def decline_my_invite_route(
+    invite_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    try:
+        return await decline_invite(session, user=user, invite_uuid=str(invite_uuid))
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/invites/{token}")
+async def preview_invite_by_token_route(
+    token: str,
+    session: DBSession,
+    user: OptionalUser = None,
+):
+    try:
+        return await get_invite_preview_by_token(
+            session,
+            raw_token=token,
+            current_user=user,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _raise_domain_http_error(exc)
+
+
+@app.post("/invites/{token}/accept")
+async def accept_invite_by_token_route(
+    token: str,
+    user: CurrentUser,
+    session: DBSession,
+):
+    try:
+        return await accept_invite(session, user=user, raw_token=token)
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/invites/{token}/decline")
+async def decline_invite_by_token_route(
+    token: str,
+    user: CurrentUser,
+    session: DBSession,
+):
+    try:
+        return await decline_invite(session, user=user, raw_token=token)
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
 
 
 
@@ -1439,7 +1685,7 @@ async def list_document_chunks(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, use
 
 @app.post("/projects/{project_uuid}/documents/{doc_uuid}/conflicts")
 async def document_conflicts(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     quota_ev: str | None = None
     try:
         quota_ev = await check_and_consume_quota(
@@ -1546,7 +1792,7 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
         await session.execute(
             text(
                 """
-                SELECT j.job_id, j.project_uuid, j.type, j.payload
+                SELECT j.job_id, j.project_uuid, j.type, j.payload, pm.role
                 FROM jobs j
                 JOIN project_members pm ON pm.project_uuid = j.project_uuid AND pm.user_uuid = :u
                 WHERE j.job_id = :jid
@@ -1557,6 +1803,8 @@ async def cancel_job(job_uuid: uuid.UUID, user: CurrentUser, session: DBSession)
     ).mappings().first()
     if row is None:
         raise HTTPException(404, "Job not found")
+    if str(row.get("role") or "") not in ("owner", "edit"):
+        raise HTTPException(403, "Viewer role is read-only; editor or owner access is required")
     updated = await request_job_cancel(
         session,
         job_id=str(job_uuid),
@@ -1637,7 +1885,7 @@ async def create_project_conversation(
         session,
         project_uuid=project_uuid,
         user_uuid=str(user["user_uuid"]),
-        require_write=(body.kind == "canvas"),
+        require_write=True,
     )
     initial_summary: str | None = None
     compacted_cnt = 0
@@ -1784,7 +2032,7 @@ async def patch_conversation(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
         updated = await update_conversation(
             session,
@@ -1808,7 +2056,7 @@ async def remove_conversation(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
         deleted = await delete_conversation(
             session,
@@ -1835,7 +2083,7 @@ async def update_conversation_excluded_sources(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
         await get_accessible_conversation(
             session,
@@ -1923,7 +2171,7 @@ async def extract_temporary_attachment(
     file: UploadFile = File(...),  # noqa: B008
 ):
     """Extract text from a temporary chat attachment in memory without storing or indexing it."""
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     ext = await verify_file_type(file)
     size, _doc_hash = await verify_file_size(file)
     data = await file.read()
@@ -2007,6 +2255,40 @@ class MessageTurnRequest(BaseModel):
     attached_doc_names: list[str] | None = Field(default=None, max_length=10)
 
 
+class RewindConversationRequest(BaseModel):
+    message_uuid: uuid.UUID
+    include_target: bool = True
+
+
+@app.post("/projects/{project_uuid}/conversations/{convo_uuid}/rewind")
+async def rewind_conversation_route(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    body: RewindConversationRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        res = await rewind_conversation_messages(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+            message_uuid=str(body.message_uuid),
+            include_target=body.include_target,
+        )
+        await session.commit()
+        invalidate_project_cache(str(project_uuid))
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.post("/projects/{project_uuid}/conversations/{convo_uuid}/messages")
 async def post_conversation_message(
     project_uuid: uuid.UUID,
@@ -2017,7 +2299,7 @@ async def post_conversation_message(
     x_llm_api_key: str | None = Header(default=None),
     x_serp_api_key: SerpApiKeyHeader = None,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     if not query_rate_limiter.allow(str(user["user_uuid"])):
         raise HTTPException(429, "Rate limit exceeded for conversation messages")
     try:
@@ -2077,7 +2359,7 @@ async def stream_conversation_message(
     x_llm_api_key: str | None = Header(default=None),
     x_serp_api_key: SerpApiKeyHeader = None,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     if not query_rate_limiter.allow(str(user["user_uuid"])):
         raise HTTPException(429, "Rate limit exceeded for conversation messages")
     try:
@@ -2382,7 +2664,7 @@ async def cancel_conversation_message(
     session: DBSession,
 ):
     """Explicitly stop an in-flight chat response (triggered by the Stop Response button)."""
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
         await get_accessible_conversation(
             session,
@@ -2443,7 +2725,7 @@ async def compact_project_conversation(
     body: CompactConversationRequest | None = None,
     x_llm_api_key: str | None = Header(default=None),
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     req = body or CompactConversationRequest()
     try:
         await get_accessible_conversation(
@@ -2600,7 +2882,7 @@ async def create_project_research_run(
     x_llm_api_key: str | None = Header(default=None),
     x_serp_api_key: SerpApiKeyHeader = None,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     ephemeral = _uses_ephemeral_keys(
         body.mode, byok_api_key=x_llm_api_key, serp_api_key=x_serp_api_key
     )
@@ -2669,7 +2951,7 @@ async def respond_to_research_run(
     x_llm_api_key: str | None = Header(default=None),
     x_serp_api_key: SerpApiKeyHeader = None,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     byok_model = payload.get("model") if isinstance(payload.get("model"), str) else None
     base_url = payload.get("base_url") if isinstance(payload.get("base_url"), str) else None
     has_header_keys = bool((x_llm_api_key or "").strip() or (x_serp_api_key or "").strip())
@@ -2716,7 +2998,7 @@ async def resume_research_run_keys(
     x_llm_api_key: str | None = Header(default=None),
     x_serp_api_key: SerpApiKeyHeader = None,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     byok_model = body.model if body is not None else None
     base_url = body.base_url if body is not None else None
     try:
@@ -2759,7 +3041,7 @@ async def stop_project_research_run(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     try:
         run = await stop_research_run(
             session, run_uuid=str(run_uuid), user_uuid=str(user["user_uuid"])
@@ -3240,7 +3522,7 @@ async def create_graph_proposals(
     user: CurrentUser,
     session: DBSession,
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     quota_ev: str | None = None
     try:
         quota_ev = await check_and_consume_quota(
@@ -3740,7 +4022,12 @@ async def start_project_vault_export(
     x_llm_api_key: str | None = Header(default=None),
 ):
     """Start an asynchronous Project State Vault `.zip` export job with staged progress tracking."""
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(
+        session,
+        project_uuid=project_uuid,
+        user_uuid=str(user["user_uuid"]),
+        require_write=bool(body.include_ai_synthesis),
+    )
     clean_byok = (x_llm_api_key or "").strip() or None
     if body.mode == "byok" and body.include_ai_synthesis and not clean_byok:
         raise HTTPException(
@@ -4350,13 +4637,15 @@ async def get_project_canvas_route(
         if hit:
             return cached
     try:
-        res = await get_or_create_canvas_session(
-            session,
-            project_uuid=p_str,
-            user_uuid=u_str,
-            session_uuid=str(session_uuid) if session_uuid else None,
-            convo_uuid=str(convo_uuid) if convo_uuid else None,
-            include_all_scenes=(not lazy),
+        res = strip_internal_canvas_state(
+            await get_or_create_canvas_session(
+                session,
+                project_uuid=p_str,
+                user_uuid=u_str,
+                session_uuid=str(session_uuid) if session_uuid else None,
+                convo_uuid=str(convo_uuid) if convo_uuid else None,
+                include_all_scenes=(not lazy),
+            )
         )
         if use_cache and not res.get("active_turn_id"):
             read_response_cache.set(
@@ -4562,11 +4851,46 @@ async def perform_canvas_action_route(
         session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
     )
     try:
-        return await apply_canvas_action(
+        return strip_internal_canvas_state(
+            await apply_canvas_action(
+                session,
+                project_uuid=str(project_uuid),
+                user_uuid=str(user["user_uuid"]),
+                req=body,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+class CanvasRewindRequest(BaseModel):
+    message_uuid: uuid.UUID
+    session_uuid: uuid.UUID | None = None
+    convo_uuid: uuid.UUID | None = None
+    include_target: bool = True
+
+
+@app.post("/projects/{project_uuid}/canvas/rewind")
+async def rewind_canvas_route(
+    project_uuid: uuid.UUID,
+    body: CanvasRewindRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await rewind_canvas_turn(
             session,
             project_uuid=str(project_uuid),
             user_uuid=str(user["user_uuid"]),
-            req=body,
+            message_uuid=str(body.message_uuid),
+            session_uuid=str(body.session_uuid) if body.session_uuid else None,
+            convo_uuid=str(body.convo_uuid) if body.convo_uuid else None,
+            include_target=body.include_target,
         )
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):

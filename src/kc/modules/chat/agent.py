@@ -58,6 +58,7 @@ from src.kc.modules.usage.budget import (
     usd_to_micros,
 )
 from src.kc.modules.usage.service import check_and_consume_quota, refund_usage_event
+from src.kc.modules.websearch.service import is_web_search_available
 
 __all__ = [
     "CITATION_CLOSE",
@@ -545,10 +546,12 @@ async def run_agentic_turn(
                 "metrics": {"embed_queries": embed_queries, "llm_calls": 0, "tool_calls_used": 0},
             }
 
-        vertex_enabled = mode == "managed" and not (settings.openrouter_api_key or "").strip()
         # Web tools are opt-in via the Web/Deep modes; a saved SerpApi key alone must not enable them.
-        allow_web_tools = research_mode in ("web", "deep", "deep_research") and (
-            bool(effective_serp) or vertex_enabled
+        allow_web_tools = research_mode in ("web", "deep", "deep_research") and is_web_search_available(
+            mode=mode,
+            serp_api_key=effective_serp,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
         )
 
         if (
@@ -557,7 +560,7 @@ async def run_agentic_turn(
             and session is not None
         ):
             missing_msg = (
-                "No SerpApi key saved on this device. Enter your SerpApi key in Settings -> Search & Keys to enable web search."
+                "Web search is not configured yet. Add a SerpApi key (or an OpenRouter BYOK key with credits) in Settings -> Search & Keys to enable web search."
             )
             await _emit_trace(
                 {

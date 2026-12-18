@@ -22,6 +22,8 @@ import {
   PanelRightCloseIcon,
   PanelRightOpenIcon,
   PencilIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
   SearchCheckIcon,
   SettingsIcon,
   Share2Icon,
@@ -29,7 +31,7 @@ import {
   SunIcon,
   Trash2Icon,
   TriangleAlertIcon,
-  UserPlusIcon,
+  UserIcon,
   UsersIcon,
   XIcon,
 } from 'lucide-react'
@@ -74,6 +76,8 @@ import {
   WorkspaceSettingsDialog,
   type WorkspaceSettingsTab,
 } from '../components/settings/WorkspaceSettingsDialog'
+import { InviteNotificationsPopover } from '../components/sharing/InviteNotificationsPopover'
+import { ManageAccessDialog } from '../components/sharing/ManageAccessDialog'
 import { Orb } from '../components/ui/orb'
 import { Badge } from '../components/ui/badge'
 import { Bubble, BubbleContent } from '../components/ui/bubble'
@@ -94,7 +98,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from '../components/ui/dialog'
 import {
   DropdownMenu,
@@ -126,7 +129,6 @@ import {
   HoverCardContent,
   HoverCardTrigger,
 } from '../components/ui/hover-card'
-import { Input } from '../components/ui/input'
 import {
   Message,
   MessageAvatar,
@@ -140,14 +142,6 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from '../components/ui/message-scroller'
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '../components/ui/select'
 import {
   Sheet,
   SheetContent,
@@ -177,12 +171,10 @@ import {
   compactConversationApi,
   createCanvasSessionApi,
   createConversationApi,
-  createProjectInviteApi,
   createResearchRunApi,
   deleteArtifactApi,
   deleteConversationApi,
   deleteDocumentApi,
-  deleteProjectInviteApi,
   enqueueArtifactGenerationApi,
   exportArtifactApi,
   exportResearchRunApi,
@@ -203,6 +195,7 @@ import {
   refreshProjectSummaryApi,
   respondResearchRunApi,
   resumeConversationMessageStreamApi,
+  rewindConversationApi,
   stopResearchRunApi,
   submitResearchKeysApi,
   updateConversationApi,
@@ -253,7 +246,6 @@ import {
   type ConversationVisibility,
   type EffortLevel,
   type ExecutionMode,
-  type InviteRole,
   type MessageCitation,
   type MessageTraceStep,
   type ResearchRunLiveState,
@@ -443,6 +435,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [store, setStore] = useState(() => loadWorkspaceState())
   const [workspaceLoading, setWorkspaceLoading] = useState(true)
   const [workspaceError, setWorkspaceError] = useState<string | null>(null)
+  const [rewindingChat, setRewindingChat] = useState(false)
+  const [pendingRewind, setPendingRewind] = useState<{
+    messageUuid: string
+    preview: string
+  } | null>(null)
+  const lastSubmittedPromptRef = useRef<string>('')
   const [usageSummary, setUsageSummary] = useState<UsageSummaryRecord | null>(null)
   const [pendingTraceSteps, setPendingTraceSteps] = useState<MessageTraceStep[]>([])
 
@@ -823,9 +821,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
   // Collaborators dialog state
   const [collabDialogOpen, setCollabDialogOpen] = useState(false)
   const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
-  const [inviteEmail, setInviteEmail] = useState('')
-  const [inviteRole, setInviteRole] = useState<InviteRole>('edit')
-  const [inviteError, setInviteError] = useState<string | null>(null)
 
   // Editable workspace name state
   const [isEditingTitle, setIsEditingTitle] = useState(false)
@@ -845,10 +840,15 @@ export function ProjectWorkspacePage(): React.ReactElement {
   } | null>(null)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
 
-  const vertexSearchEnabled = Boolean(
-    usageSummary?.web_search_status?.vertex_enabled,
+  const managedWebSearchEnabled = Boolean(
+    usageSummary?.web_search_status?.vertex_enabled ||
+      usageSummary?.web_search_status?.openrouter_enabled,
   )
-  const webSearchConfigured = savedSerpKeyPresent || vertexSearchEnabled
+  const webSearchConfigured =
+    savedSerpKeyPresent ||
+    (executionMode === 'managed'
+      ? managedWebSearchEnabled
+      : Boolean(getLlmByokKey()))
 
   const openSettingsDialog = (tab: WorkspaceSettingsTab = 'general'): void => {
     setSettingsTab(tab)
@@ -2572,6 +2572,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const handleSendMessage = async (overridePrompt?: string): Promise<void> => {
     const text = (overridePrompt ?? promptInput).trim()
     if (!text || sendingMessage || !project) return
+    lastSubmittedPromptRef.current = text
     if (text.length > 8000) {
       setWorkspaceError(
         `Message is too long (${text.length.toLocaleString()} / 8,000 characters). Please shorten it before sending.`,
@@ -3030,94 +3031,75 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  // Add Collaborator in project header modal
-  const handleInviteCollaborator = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault()
-    if (!project) return
-    setInviteError(null)
-    const cleanEmail = inviteEmail.trim().toLowerCase()
-    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      setInviteError('Enter a valid email address.')
+  const handleRewindWorkspaceMessage = async (
+    targetMessageUuid: string,
+    opts?: { restoreToInput?: boolean },
+  ): Promise<void> => {
+    if (!project || !activeConvoUuid || activeConvoUuid === 'draft' || sendingMessage || rewindingChat) {
       return
     }
-    const maxAdditional = Math.max(0, project.max_members - 1)
-    if (project.invites.length >= maxAdditional) {
-      setInviteError(
-        `Project member limit reached (${project.max_members} members max).`,
-      )
-      return
-    }
-    if (project.invites.some((i) => i.email === cleanEmail)) {
-      setInviteError('This collaborator is already invited.')
-      return
-    }
+    const currentMsgs = store.messages.filter((m) => m.convo_uuid === activeConvoUuid)
+    const targetIdx = currentMsgs.findIndex((m) => m.message_uuid === targetMessageUuid)
+    if (targetIdx === -1) return
+    const targetMsg = currentMsgs[targetIdx]
 
+    setRewindingChat(true)
+    setWorkspaceError(null)
     try {
+      let deletedIds = currentMsgs.slice(targetIdx).map((m) => m.message_uuid)
       const token = getEffectiveIdToken(user?.idToken)
-      if (!token) {
-        throw new Error('Authentication required to invite collaborators.')
+      if (token && !targetMsg.local_only && !targetMessageUuid.startsWith('local-')) {
+        const res = await rewindConversationApi(token, project.project_uuid, activeConvoUuid, {
+          message_uuid: targetMessageUuid,
+          include_target: true,
+        })
+        if (res.deleted_message_uuids.length > 0) {
+          deletedIds = Array.from(new Set([...deletedIds, ...res.deleted_message_uuids]))
+        }
       }
-      const created = await createProjectInviteApi(
-        token,
-        project.project_uuid,
-        cleanEmail,
-        inviteRole,
-      )
-      const nowIso = new Date().toISOString()
-      const newInvite = {
-        invite_uuid: created.invite_uuid,
-        project_uuid: created.project_uuid || project.project_uuid,
-        email: created.email || cleanEmail,
-        role: created.role || inviteRole,
-        invited_by: created.invited_by || user?.uid || 'dev_user_1',
-        expires_at:
-          created.expires_at ||
-          new Date(Date.now() + 7 * 86400000).toISOString(),
-        accepted_at: created.accepted_at ?? null,
-        created_at: created.created_at || nowIso,
+      const deletedSet = new Set(deletedIds)
+      setStore((prev) => {
+        const nextMessages = prev.messages.filter(
+          (m) => !(m.convo_uuid === activeConvoUuid && deletedSet.has(m.message_uuid)),
+        )
+        const remainingInConvo = nextMessages.filter((m) => m.convo_uuid === activeConvoUuid).length
+        const next = {
+          ...prev,
+          messages: nextMessages,
+          conversations: prev.conversations.map((c) =>
+            c.convo_uuid === activeConvoUuid
+              ? {
+                  ...c,
+                  message_count: remainingInConvo,
+                  updated_at: new Date().toISOString(),
+                }
+              : c,
+          ),
+        }
+        saveWorkspaceState(next)
+        return next
+      })
+      if ((opts?.restoreToInput ?? true) && targetMsg.type === 'human' && targetMsg.content.trim()) {
+        setPromptInput(targetMsg.content)
       }
-
-      updateStore((prev) => ({
-        ...prev,
-        projects: prev.projects.map((p) =>
-          p.project_uuid === project.project_uuid
-            ? { ...p, invites: [...p.invites, newInvite] }
-            : p,
-        ),
-      }))
-      setInviteEmail('')
     } catch (err) {
-      setInviteError(
-        err instanceof Error ? err.message : 'Failed to invite collaborator.',
-      )
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to rewind conversation.')
+    } finally {
+      setRewindingChat(false)
     }
   }
 
-  const handleRemoveInvite = async (inviteUuid: string): Promise<void> => {
-    if (!project) return
-    setInviteError(null)
-    try {
-      const token = getEffectiveIdToken(user?.idToken)
-      if (!token) {
-        throw new Error('Authentication required to remove invite.')
-      }
-      await deleteProjectInviteApi(token, project.project_uuid, inviteUuid)
-      updateStore((prev) => ({
-        ...prev,
-        projects: prev.projects.map((p) =>
-          p.project_uuid === project.project_uuid
-            ? {
-              ...p,
-              invites: p.invites.filter((i) => i.invite_uuid !== inviteUuid),
-            }
-            : p,
-        ),
-      }))
-    } catch (err) {
-      setInviteError(
-        err instanceof Error ? err.message : 'Failed to remove invite.',
-      )
+  const handleRetryWorkspaceTurn = async (
+    humanMessageUuid: string | null,
+    promptText: string,
+  ): Promise<void> => {
+    const clean = promptText.trim()
+    if (!clean || !project || sendingMessage || rewindingChat) return
+    setWorkspaceError(null)
+    if (humanMessageUuid && activeConvoUuid && activeConvoUuid !== 'draft') {
+      await handleRewindWorkspaceMessage(humanMessageUuid, { restoreToInput: false })
     }
+    await handleSendMessage(clean)
   }
 
   // Open Source Passage Inspector at exact page & paragraph
@@ -3374,8 +3356,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
         await handleDeleteDocument(pendingDelete.id)
       } else if (pendingDelete.kind === 'artifact') {
         await handleDeleteArtifact(pendingDelete.id)
-      } else if (pendingDelete.kind === 'invite') {
-        await handleRemoveInvite(pendingDelete.id)
       }
       setPendingDelete(null)
     } finally {
@@ -3767,158 +3747,71 @@ export function ProjectWorkspacePage(): React.ReactElement {
             <span className="hidden lg:inline">Vault</span>
           </Button>
 
-          {/* Manage Access / Collaborators Dialog (`invites` & `project_members`) */}
-          <Dialog open={collabDialogOpen} onOpenChange={setCollabDialogOpen}>
-            <DialogTrigger asChild>
-              <Button variant="outline" size="sm" className="hidden md:inline-flex">
-                <UsersIcon data-icon="inline-start" />
-                <span className="hidden lg:inline">Manage Access</span>
-              </Button>
-            </DialogTrigger>
-            <DialogContent
-              data-workspace-theme={store.theme}
-              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-card font-sans text-foreground sm:max-w-lg"
+          {project.role === 'view' && (
+            <Badge
+              variant="secondary"
+              className="hidden items-center gap-1 px-2 py-0.5 text-xs font-medium text-foreground md:inline-flex"
             >
-              <DialogHeader className="gap-1.5">
-                <DialogTitle className="text-lg font-semibold tracking-tight text-foreground">
-                  Manage Access
-                </DialogTitle>
-                <DialogDescription className="text-sm leading-relaxed text-foreground/80">
-                  Manage workspace creators, team members, and pending invites for{' '}
-                  <strong className="font-semibold text-foreground">{project.name}</strong>{' '}
-                  (up to {project.max_members} members).
-                </DialogDescription>
-              </DialogHeader>
+              Viewer · Read-only
+            </Badge>
+          )}
 
-              <form onSubmit={handleInviteCollaborator} className="flex flex-col gap-5">
-                <FieldGroup>
-                  <Field className="gap-2">
-                    <FieldLabel
-                      htmlFor="workspace-invite-email"
-                      className="text-sm font-medium text-foreground"
-                    >
-                      Invite Collaborator by Email
-                    </FieldLabel>
-                    <div className="flex flex-col gap-2.5 sm:flex-row">
-                      <Input
-                        id="workspace-invite-email"
-                        type="email"
-                        placeholder="teammate@company.com"
-                        value={inviteEmail}
-                        onChange={(e) => setInviteEmail(e.target.value)}
-                        className="h-9 flex-1 text-sm text-foreground placeholder:text-foreground/50"
-                      />
-                      <div className="flex items-center gap-2">
-                        <Select
-                          value={inviteRole}
-                          onValueChange={(v) => setInviteRole(v as InviteRole)}
-                        >
-                          <SelectTrigger
-                            className="h-9 w-full text-sm font-medium text-foreground sm:w-28"
-                            aria-label="Role"
-                          >
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent data-workspace-theme={store.theme}>
-                            <SelectGroup>
-                              <SelectItem value="edit">Editor</SelectItem>
-                              <SelectItem value="view">Viewer</SelectItem>
-                            </SelectGroup>
-                          </SelectContent>
-                        </Select>
-                        <Button type="submit" size="sm" className="h-9 shrink-0 px-3.5 text-sm font-medium">
-                          <UserPlusIcon data-icon="inline-start" />
-                          Invite
-                        </Button>
-                      </div>
-                    </div>
-                    {inviteError && (
-                      <p className="text-sm font-medium text-destructive">{inviteError}</p>
-                    )}
-                  </Field>
-                </FieldGroup>
-
-                <div className="flex flex-col gap-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold uppercase tracking-wider text-foreground/80">
-                      Workspace Creators &amp; Members
-                    </span>
-                    <span className="text-xs font-medium text-foreground/75 tabular-nums">
-                      {1 + project.invites.length} of {project.max_members} seats
-                    </span>
-                  </div>
-                  <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/25 p-2.5">
-                    <div className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3.5 py-2.5">
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <span className="truncate text-sm font-medium text-foreground">
-                          {user?.email || 'dev_user_1@kc.local'}
-                        </span>
-                        <span className="text-xs text-foreground/70">
-                          Workspace creator (You)
-                        </span>
-                      </div>
-                      <Badge
-                        variant="secondary"
-                        className="shrink-0 px-2.5 py-0.5 text-xs font-medium capitalize text-foreground"
-                      >
-                        Owner
-                      </Badge>
-                    </div>
-                    {project.invites.map((inv) => (
-                      <div
-                        key={inv.invite_uuid}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-border/70 bg-card px-3.5 py-2.5"
-                      >
-                        <div className="flex min-w-0 flex-col gap-0.5">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {inv.email}
-                          </span>
-                          <span className="text-xs text-foreground/70">
-                            {inv.accepted_at ? 'Active member' : 'Pending invite'}
-                          </span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <Badge
-                            variant="outline"
-                            className="border-border px-2.5 py-0.5 text-xs font-medium capitalize text-foreground"
-                          >
-                            {inv.role === 'edit' ? 'Editor' : 'Viewer'}
-                          </Badge>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            className="text-foreground/75 hover:text-destructive"
-                            onClick={() =>
-                              setPendingDelete({
-                                kind: 'invite',
-                                id: inv.invite_uuid,
-                                label: inv.email,
-                              })
-                            }
-                            aria-label={`Remove ${inv.email}`}
-                          >
-                            <Trash2Icon />
-                          </Button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-
-                <DialogFooter>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setCollabDialogOpen(false)}
-                    className="text-sm font-medium"
-                  >
-                    Done
-                  </Button>
-                </DialogFooter>
-              </form>
-            </DialogContent>
-          </Dialog>
+          {/* Manage Access / Collaborators Dialog (`invites` & `project_members`) */}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setCollabDialogOpen(true)}
+            className="hidden md:inline-flex"
+          >
+            <UsersIcon data-icon="inline-start" />
+            <span className="hidden lg:inline">Manage Access</span>
+          </Button>
+          <ManageAccessDialog
+            open={collabDialogOpen}
+            onOpenChange={setCollabDialogOpen}
+            theme={store.theme}
+            idToken={getEffectiveIdToken(user?.idToken) || null}
+            projectId={project.project_uuid}
+            projectName={project.name}
+            fallbackRole={project.role}
+            onAccessChanged={(accessData) => {
+              updateStore((prev) => ({
+                ...prev,
+                projects: prev.projects.map((p) =>
+                  p.project_uuid === project.project_uuid
+                    ? {
+                        ...p,
+                        role: accessData.caller_role,
+                        member_count: accessData.active_members_count,
+                        pending_invite_count: accessData.pending_invites_count,
+                        invites: accessData.invites.map((inv) => ({
+                          invite_uuid: inv.invite_uuid,
+                          project_uuid: inv.project_uuid,
+                          email: inv.email,
+                          role: inv.role,
+                          invited_by: inv.invited_by,
+                          expires_at:
+                            inv.expires_at ||
+                            new Date(Date.now() + 7 * 86400000).toISOString(),
+                          accepted_at: inv.accepted_at,
+                          created_at: inv.created_at || new Date().toISOString(),
+                        })),
+                      }
+                    : p,
+                ),
+              }))
+            }}
+            onLeftProject={() => {
+              updateStore((prev) => ({
+                ...prev,
+                projects: prev.projects.filter(
+                  (p) => p.project_uuid !== project.project_uuid,
+                ),
+              }))
+              navigate('/projects', { replace: true })
+            }}
+          />
 
           {/* Workspace Settings Dialog (Shared across Project Workspace & Discovery Canvas) */}
           <Button
@@ -3946,7 +3839,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
             projectMemoryEnabled={project.memory_enabled !== false}
             projectCapacity={{
               role: project.role,
-              membersCount: 1 + project.invites.length,
+              membersCount:
+                (project.member_count ?? 1) +
+                (project.pending_invite_count ?? project.invites.length),
               maxMembers: project.max_members,
               docsCount: projectDocuments.length,
               maxDocs: project.max_docs,
@@ -4145,6 +4040,21 @@ export function ProjectWorkspacePage(): React.ReactElement {
             }
           />
 
+          <InviteNotificationsPopover theme={store.theme} />
+
+          <Button
+            asChild
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Profile & Settings"
+            title="Profile & Settings"
+            data-testid="kc-workspace-profile-link"
+          >
+            <Link to="/profile">
+              <UserIcon />
+            </Link>
+          </Button>
+
           {/* Dark / Light Surface Theme Toggle (desktop/tablet) */}
           <Button
             type="button"
@@ -4269,14 +4179,38 @@ export function ProjectWorkspacePage(): React.ReactElement {
           className="flex shrink-0 items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-2 text-xs text-destructive"
         >
           <span className="truncate">{workspaceError}</span>
-          <button
-            type="button"
-            onClick={() => setWorkspaceError(null)}
-            className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
-            aria-label="Dismiss error"
-          >
-            <XIcon className="size-3.5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {project.role !== 'view' && !sendingMessage && lastSubmittedPromptRef.current && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={rewindingChat}
+                onClick={() => {
+                  const lastHuman = [...displayMessages]
+                    .reverse()
+                    .find((m) => m.type === 'human')
+                  void handleRetryWorkspaceTurn(
+                    lastHuman?.message_uuid ?? null,
+                    lastSubmittedPromptRef.current,
+                  )
+                }}
+                data-testid="kc-workspace-error-retry-btn"
+                className="h-6 gap-1 border-destructive/40 px-2 text-[11px] text-destructive hover:bg-background"
+              >
+                <RefreshCwIcon className="size-3" aria-hidden="true" />
+                <span>Retry</span>
+              </Button>
+            )}
+            <button
+              type="button"
+              onClick={() => setWorkspaceError(null)}
+              className="shrink-0 rounded p-0.5 hover:bg-destructive/15"
+              aria-label="Dismiss error"
+            >
+              <XIcon className="size-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -4570,8 +4504,17 @@ export function ProjectWorkspacePage(): React.ReactElement {
                               </p>
                             </MessageScrollerItem>
                           ) : (
-                            displayMessages.map((msg) => {
+                            displayMessages.map((msg, msgIdx) => {
                               if (msg.type === 'human') {
+                                const isOrphanLastHuman =
+                                  msgIdx === displayMessages.length - 1 &&
+                                  !sendingMessage &&
+                                  project.role !== 'view'
+                                const canRewindHuman =
+                                  project.role !== 'view' &&
+                                  !sendingMessage &&
+                                  !rewindingChat &&
+                                  activeConvoUuid !== 'draft'
                                 return (
                                   <MessageScrollerItem
                                     key={msg.message_uuid}
@@ -4594,7 +4537,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                         <Bubble align="end" variant="secondary">
                                           <BubbleContent>{msg.content}</BubbleContent>
                                         </Bubble>
-                                        <div className="flex items-center justify-end gap-2 self-end">
+                                        <div className="flex items-center justify-end gap-1.5 self-end">
                                           <span className="font-mono text-[10px] text-muted-foreground">
                                             Scoped to {msg.source_scope.length} source
                                             {msg.source_scope.length === 1 ? '' : 's'} · {msg.mode.toUpperCase()}
@@ -4610,12 +4553,58 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                               className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
                                             />
                                           )}
+                                          {isOrphanLastHuman && msg.content.trim() && (
+                                            <Button
+                                              type="button"
+                                              variant="ghost"
+                                              size="xs"
+                                              disabled={rewindingChat}
+                                              onClick={() =>
+                                                void handleRetryWorkspaceTurn(
+                                                  msg.message_uuid,
+                                                  msg.content,
+                                                )
+                                              }
+                                              data-testid={`kc-workspace-retry-human-${msg.message_uuid}`}
+                                              className="h-6 gap-1 px-1.5 text-[11px] text-primary hover:text-primary"
+                                            >
+                                              <RefreshCwIcon className="size-3" aria-hidden="true" />
+                                              <span>Retry</span>
+                                            </Button>
+                                          )}
+                                          {canRewindHuman && (
+                                            <Button
+                                              type="button"
+                                              variant="ghost"
+                                              size="xs"
+                                              disabled={rewindingChat}
+                                              onClick={() =>
+                                                setPendingRewind({
+                                                  messageUuid: msg.message_uuid,
+                                                  preview: msg.content.slice(0, 120),
+                                                })
+                                              }
+                                              data-testid={`kc-workspace-rewind-${msg.message_uuid}`}
+                                              title="Rewind chat back to this message"
+                                              className="h-6 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                            >
+                                              <RotateCcwIcon className="size-3" aria-hidden="true" />
+                                              <span>Rewind</span>
+                                            </Button>
+                                          )}
                                         </div>
                                       </MessageContent>
                                     </Message>
                                   </MessageScrollerItem>
                                 )
                               }
+
+                              const prevHumanMsg = (() => {
+                                for (let j = msgIdx - 1; j >= 0; j -= 1) {
+                                  if (displayMessages[j].type === 'human') return displayMessages[j]
+                                }
+                                return null
+                              })()
 
                               const linkedResearchState = msg.research_run_uuid
                                 ? researchRunsByUuid[msg.research_run_uuid]
@@ -4916,18 +4905,43 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                           )}
 
                                           {/* 3. Formatted Answer Text */}
-                                          {msg.status === 'cancelled' && (
-                                            <div className="flex items-center gap-1.5">
+                                          {(msg.status === 'cancelled' || msg.status === 'failed') && (
+                                            <div className="flex flex-wrap items-center gap-2">
                                               <Badge
                                                 variant="outline"
-                                                className="border-amber-500/40 bg-amber-500/10 font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300"
+                                                className={
+                                                  msg.status === 'failed'
+                                                    ? 'border-destructive/40 bg-destructive/10 font-mono text-[10px] uppercase text-destructive'
+                                                    : 'border-amber-500/40 bg-amber-500/10 font-mono text-[10px] uppercase text-amber-700 dark:text-amber-300'
+                                                }
                                               >
-                                                Stopped
+                                                {msg.status === 'failed' ? 'Failed' : 'Stopped'}
                                               </Badge>
+                                              {project.role !== 'view' &&
+                                                !sendingMessage &&
+                                                prevHumanMsg?.content.trim() && (
+                                                  <Button
+                                                    type="button"
+                                                    variant="outline"
+                                                    size="xs"
+                                                    disabled={rewindingChat}
+                                                    onClick={() =>
+                                                      void handleRetryWorkspaceTurn(
+                                                        prevHumanMsg.message_uuid,
+                                                        prevHumanMsg.content,
+                                                      )
+                                                    }
+                                                    data-testid={`kc-workspace-retry-btn-${msg.message_uuid}`}
+                                                    className="h-6 gap-1 px-2 text-[11px]"
+                                                  >
+                                                    <RefreshCwIcon className="size-3" aria-hidden="true" />
+                                                    <span>Retry response</span>
+                                                  </Button>
+                                                )}
                                             </div>
                                           )}
                                           <AgentMarkdown
-                                            content={msg.content}
+                                            content={msg.content || msg.error || ''}
                                             animateTokens={isTokenStreaming}
                                             allowMermaid={false}
                                             onStreamComplete={() =>
@@ -5082,7 +5096,15 @@ export function ProjectWorkspacePage(): React.ReactElement {
                     </MessageScroller>
                   </MessageScrollerProvider>
 
-                  {/* Bottom Prompt Composer (Gemini/ChatGPT-style Tools menu + Deep Research suite selector) */}
+                  {/* Bottom Prompt Composer (hidden for Read-Only Viewers) */}
+                  {project.role === 'view' ? (
+                    <div
+                      role="status"
+                      className="mx-auto mb-3 w-full max-w-3xl rounded-xl border border-border bg-muted/30 px-4 py-3 text-center text-xs text-foreground/80"
+                    >
+                      You have <strong className="font-semibold text-foreground">Viewer (read-only)</strong> access to this workspace. You can read conversations, inspect sources &amp; graph, and export files. Ask the workspace Owner for Editor access to send messages or upload documents.
+                    </div>
+                  ) : (
                   <ChatComposer
                     variant="docked"
                     theme={store.theme}
@@ -5141,6 +5163,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       void handleStartFreshChatWithMemory()
                     }}
                   />
+                  )}
                 </>
               )}
             </main>
@@ -5924,6 +5947,29 @@ export function ProjectWorkspacePage(): React.ReactElement {
         loading={confirmingDelete}
         theme={store.theme}
         onConfirm={executePendingDelete}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingRewind)}
+        onOpenChange={(open) => {
+          if (!open) setPendingRewind(null)
+        }}
+        title="Rewind chat?"
+        description={
+          pendingRewind
+            ? `Travel back to "${pendingRewind.preview}${pendingRewind.preview.length >= 120 ? '…' : ''}"? This removes this message and any later turns, and places your prompt back in the composer so you can edit and resend.`
+            : ''
+        }
+        confirmLabel={rewindingChat ? 'Rewinding…' : 'Rewind'}
+        variant="destructive"
+        loading={rewindingChat}
+        theme={store.theme}
+        onConfirm={() => {
+          if (!pendingRewind) return
+          const targetId = pendingRewind.messageUuid
+          setPendingRewind(null)
+          void handleRewindWorkspaceMessage(targetId, { restoreToInput: true })
+        }}
       />
     </div>
   )

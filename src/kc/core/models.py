@@ -250,12 +250,25 @@ def chat_model_for_request(
     else:
         spec = resolve_model(tier=tier, set_name=active_managed_set())
 
+    fallback_models: list[str] | None = None
+    if spec.provider == "openrouter":
+        # OpenRouter native server-side failover on 429/502/503 (up to 3 models: primary + 2 fallbacks)
+        candidates: list[str] = [spec.model]
+        for set_tiers in settings.model_sets.values():
+            for tier_key in ("medium", "light", "reasoning"):
+                m_id = (set_tiers.get(tier_key) or "").strip()
+                if m_id and m_id not in candidates:
+                    candidates.append(m_id)
+        if len(candidates) > 1:
+            fallback_models = candidates[:3]
+
     return (
         build_chat_model(
             spec,
             max_output_tokens=max_output_tokens,
             reasoning=reasoning,
             reasoning_effort=reasoning_effort,
+            fallback_models=fallback_models,
         ),
         spec.model,
     )

@@ -26,6 +26,7 @@ import {
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
 import { GraphLoader } from '../components/shared/GraphLoader'
+import { InviteNotificationsPopover } from '../components/sharing/InviteNotificationsPopover'
 import { Avatar, AvatarFallback } from '../components/ui/avatar'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -80,6 +81,7 @@ import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
 import { Textarea } from '../components/ui/textarea'
 import { ApiError, deleteProjectApi, getEffectiveIdToken } from '../lib/api'
+import { invalidateQueryTag } from '../lib/queryCache'
 import { useAuth } from '../lib/auth'
 import {
   focusFirstInvalidField,
@@ -140,10 +142,13 @@ export function ProjectsPage(): React.ReactElement {
   const maxMembers = 4
 
   // Sync projects with backend if available
-  const handleSyncProjects = async (): Promise<void> => {
+  const handleSyncProjects = async (force = false): Promise<void> => {
     setSyncing(true)
     setSyncError(null)
     try {
+      if (force) {
+        invalidateQueryTag('global:projects')
+      }
       void refreshBackendHealth()
       const mergedProjects = await syncProjectsWithBackend(user?.idToken, store)
       const next = { ...store, projects: mergedProjects }
@@ -402,7 +407,7 @@ export function ProjectsPage(): React.ReactElement {
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => void handleSyncProjects()}
+              onClick={() => void handleSyncProjects(true)}
               disabled={syncing}
               title="Sync workspaces with cloud backend"
               className="h-9 gap-2 border-border bg-card px-3 text-[13px] font-medium text-foreground hover:bg-secondary hover:text-foreground"
@@ -421,6 +426,11 @@ export function ProjectsPage(): React.ReactElement {
                 )}
               />
             </Button>
+
+            <InviteNotificationsPopover
+              theme={store.theme}
+              onInviteAccepted={() => handleSyncProjects(true)}
+            />
 
             <Button
               type="button"
@@ -442,7 +452,13 @@ export function ProjectsPage(): React.ReactElement {
               {store.theme === 'dark' ? <SunIcon /> : <MoonIcon />}
             </Button>
 
-            <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5">
+            <Link
+              to="/profile"
+              aria-label="Open profile and settings"
+              title="Profile & Settings"
+              data-testid="kc-projects-profile-link"
+              className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5 transition-colors hover:border-foreground/30 hover:bg-accent/50"
+            >
               <Avatar className="size-6">
                 <AvatarFallback className="bg-secondary text-xs font-semibold text-foreground">
                   {userInitials}
@@ -451,7 +467,7 @@ export function ProjectsPage(): React.ReactElement {
               <span className="hidden max-w-44 truncate text-[13px] font-medium text-foreground/85 sm:inline">
                 {user?.email || 'dev_user_1@kc.local'}
               </span>
-            </div>
+            </Link>
 
             {user ? (
               <Button
@@ -522,231 +538,231 @@ export function ProjectsPage(): React.ReactElement {
                 </Button>
               </DialogTrigger>
 
-            <DialogContent
-              data-workspace-theme={store.theme}
-              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-popover p-6 shadow-elevated sm:max-w-xl"
-            >
-              <form
-                ref={createFormRef}
-                noValidate
-                onSubmit={(e) => void handleCreateWorkspace(e)}
-                className="flex flex-col gap-5"
+              <DialogContent
+                data-workspace-theme={store.theme}
+                className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-popover p-6 shadow-elevated sm:max-w-xl"
               >
-                <DialogHeader className="gap-1.5">
-                  <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
-                    Create a project workspace
-                  </DialogTitle>
-                  <DialogDescription className="text-sm leading-relaxed text-foreground/80">
-                    Create your project workspace and configure collaborator access.
-                  </DialogDescription>
-                </DialogHeader>
+                <form
+                  ref={createFormRef}
+                  noValidate
+                  onSubmit={(e) => void handleCreateWorkspace(e)}
+                  className="flex flex-col gap-5"
+                >
+                  <DialogHeader className="gap-1.5">
+                    <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
+                      Create a project workspace
+                    </DialogTitle>
+                    <DialogDescription className="text-sm leading-relaxed text-foreground/80">
+                      Create your project workspace and configure collaborator access.
+                    </DialogDescription>
+                  </DialogHeader>
 
-                <FieldGroup className="gap-4">
-                  <Field data-invalid={Boolean(projectNameError) || undefined}>
-                    <FieldLabel
-                      htmlFor="project-name-input"
-                      className="text-sm font-medium text-foreground"
-                    >
-                      Project Title
-                    </FieldLabel>
-                    <Input
-                      id="project-name-input"
-                      required
-                      placeholder="e.g., Payments Migration"
-                      value={projectName}
-                      aria-invalid={projectNameError ? 'true' : 'false'}
-                      aria-describedby={
-                        projectNameError ? projectNameErrId : undefined
-                      }
-                      onBlur={() =>
-                        setCreateTouched((prev) => ({ ...prev, name: true }))
-                      }
-                      onChange={(e) => setProjectName(e.target.value)}
-                      className="h-10 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
-                    />
-                    {projectNameError && (
-                      <FieldError id={projectNameErrId}>
-                        {projectNameError}
-                      </FieldError>
-                    )}
-                  </Field>
-
-                  <Field data-invalid={Boolean(projectDescError) || undefined}>
-                    <FieldLabel
-                      htmlFor="project-description-input"
-                      className="text-sm font-medium text-foreground"
-                    >
-                      Description
-                    </FieldLabel>
-                    <Textarea
-                      id="project-description-input"
-                      required
-                      rows={3}
-                      placeholder="Workspace overview and goals..."
-                      value={projectDescription}
-                      aria-invalid={projectDescError ? 'true' : 'false'}
-                      aria-describedby={
-                        projectDescError ? projectDescErrId : undefined
-                      }
-                      onBlur={() =>
-                        setCreateTouched((prev) => ({
-                          ...prev,
-                          description: true,
-                        }))
-                      }
-                      onChange={(e) => setProjectDescription(e.target.value)}
-                      className="border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
-                    />
-                    <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
-                      Shown on the workspace card so collaborators understand the project focus.
-                    </FieldDescription>
-                    {projectDescError && (
-                      <FieldError id={projectDescErrId}>
-                        {projectDescError}
-                      </FieldError>
-                    )}
-                  </Field>
-
-                  <Field data-invalid={Boolean(inviteError) || undefined}>
-                    <div className="flex items-center justify-between">
+                  <FieldGroup className="gap-4">
+                    <Field data-invalid={Boolean(projectNameError) || undefined}>
                       <FieldLabel
-                        htmlFor="collaborator-email-input"
+                        htmlFor="project-name-input"
                         className="text-sm font-medium text-foreground"
                       >
-                        Add Collaborators
+                        Project Title
                       </FieldLabel>
-                      <span className="text-[13px] font-medium text-foreground/80 tabular-nums">
-                        {1 + stagedInvites.length} / {maxMembers} members
-                      </span>
-                    </div>
-
-                    <div className="flex flex-col gap-2 sm:flex-row">
                       <Input
-                        id="collaborator-email-input"
-                        type="email"
-                        placeholder="colleague@company.com"
-                        value={inviteEmail}
-                        aria-invalid={inviteError ? 'true' : 'false'}
-                        aria-describedby={inviteError ? inviteErrId : undefined}
-                        onChange={(e) => {
-                          setInviteEmail(e.target.value)
-                          if (inviteError) setInviteError(null)
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            handleAddCollaborator()
-                          }
-                        }}
-                        className="h-10 flex-1 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
+                        id="project-name-input"
+                        required
+                        placeholder="e.g., Payments Migration"
+                        value={projectName}
+                        aria-invalid={projectNameError ? 'true' : 'false'}
+                        aria-describedby={
+                          projectNameError ? projectNameErrId : undefined
+                        }
+                        onBlur={() =>
+                          setCreateTouched((prev) => ({ ...prev, name: true }))
+                        }
+                        onChange={(e) => setProjectName(e.target.value)}
+                        className="h-10 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
                       />
-                      <Select
-                        value={inviteRole}
-                        onValueChange={(val) => setInviteRole(val as InviteRole)}
+                      {projectNameError && (
+                        <FieldError id={projectNameErrId}>
+                          {projectNameError}
+                        </FieldError>
+                      )}
+                    </Field>
+
+                    <Field data-invalid={Boolean(projectDescError) || undefined}>
+                      <FieldLabel
+                        htmlFor="project-description-input"
+                        className="text-sm font-medium text-foreground"
                       >
-                        <SelectTrigger className="h-10 w-full border-border bg-card text-[13px] font-medium text-foreground sm:w-32" aria-label="Collaborator role">
-                          <SelectValue placeholder="Role" />
-                        </SelectTrigger>
-                        <SelectContent data-workspace-theme={store.theme}>
-                          <SelectGroup>
-                            <SelectItem value="edit" className="text-[13px] font-medium">Can Edit</SelectItem>
-                            <SelectItem value="view" className="text-[13px] font-medium">Can View</SelectItem>
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="default"
-                        onClick={handleAddCollaborator}
-                        className="h-10 border border-border bg-secondary px-3.5 text-[13px] font-medium text-foreground hover:bg-secondary/80"
-                      >
-                        <UserPlusIcon data-icon="inline-start" />
-                        Add
-                      </Button>
-                    </div>
+                        Description
+                      </FieldLabel>
+                      <Textarea
+                        id="project-description-input"
+                        required
+                        rows={3}
+                        placeholder="Workspace overview and goals..."
+                        value={projectDescription}
+                        aria-invalid={projectDescError ? 'true' : 'false'}
+                        aria-describedby={
+                          projectDescError ? projectDescErrId : undefined
+                        }
+                        onBlur={() =>
+                          setCreateTouched((prev) => ({
+                            ...prev,
+                            description: true,
+                          }))
+                        }
+                        onChange={(e) => setProjectDescription(e.target.value)}
+                        className="border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
+                      />
+                      <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
+                        Shown on the workspace card so collaborators understand the project focus.
+                      </FieldDescription>
+                      {projectDescError && (
+                        <FieldError id={projectDescErrId}>
+                          {projectDescError}
+                        </FieldError>
+                      )}
+                    </Field>
 
-                    {inviteError && (
-                      <FieldError id={inviteErrId} className="text-[13px]">
-                        {inviteError}
-                      </FieldError>
-                    )}
+                    <Field data-invalid={Boolean(inviteError) || undefined}>
+                      <div className="flex items-center justify-between">
+                        <FieldLabel
+                          htmlFor="collaborator-email-input"
+                          className="text-sm font-medium text-foreground"
+                        >
+                          Add Collaborators
+                        </FieldLabel>
+                        <span className="text-[13px] font-medium text-foreground/80 tabular-nums">
+                          {1 + stagedInvites.length} / {maxMembers} members
+                        </span>
+                      </div>
 
-                    <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
-                      Invite up to 3 collaborators by email with Edit or View access.
-                    </FieldDescription>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <Input
+                          id="collaborator-email-input"
+                          type="email"
+                          placeholder="colleague@company.com"
+                          value={inviteEmail}
+                          aria-invalid={inviteError ? 'true' : 'false'}
+                          aria-describedby={inviteError ? inviteErrId : undefined}
+                          onChange={(e) => {
+                            setInviteEmail(e.target.value)
+                            if (inviteError) setInviteError(null)
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              handleAddCollaborator()
+                            }
+                          }}
+                          className="h-10 flex-1 border-border bg-card text-sm text-foreground placeholder:text-foreground/50 focus-visible:border-primary"
+                        />
+                        <Select
+                          value={inviteRole}
+                          onValueChange={(val) => setInviteRole(val as InviteRole)}
+                        >
+                          <SelectTrigger className="h-10 w-full border-border bg-card text-[13px] font-medium text-foreground sm:w-32" aria-label="Collaborator role">
+                            <SelectValue placeholder="Role" />
+                          </SelectTrigger>
+                          <SelectContent data-workspace-theme={store.theme}>
+                            <SelectGroup>
+                              <SelectItem value="edit" className="text-[13px] font-medium">Can Edit</SelectItem>
+                              <SelectItem value="view" className="text-[13px] font-medium">Can View</SelectItem>
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="default"
+                          onClick={handleAddCollaborator}
+                          className="h-10 border border-border bg-secondary px-3.5 text-[13px] font-medium text-foreground hover:bg-secondary/80"
+                        >
+                          <UserPlusIcon data-icon="inline-start" />
+                          Add
+                        </Button>
+                      </div>
 
-                    {stagedInvites.length > 0 && (
-                      <div className="mt-2 flex flex-col gap-2 rounded-lg border border-border bg-card p-3">
-                        {stagedInvites.map((inv) => (
-                          <div
-                            key={inv.email}
-                            className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/50 px-3 py-2 text-[13px]"
-                          >
-                            <div className="flex min-w-0 items-center gap-2.5">
-                              <span className="truncate font-medium text-foreground">
-                                {inv.email}
-                              </span>
-                              <Badge variant="secondary" className="border border-border/80 px-2 py-0.5 text-xs font-medium capitalize text-foreground">
-                                {inv.role === 'edit' ? 'Editor' : 'Viewer'}
-                              </Badge>
-                            </div>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              onClick={() => handleRemoveCollaborator(inv.email)}
-                              aria-label={`Remove ${inv.email}`}
-                              className="text-foreground/75 hover:text-destructive"
+                      {inviteError && (
+                        <FieldError id={inviteErrId} className="text-[13px]">
+                          {inviteError}
+                        </FieldError>
+                      )}
+
+                      <FieldDescription className="text-[13px] leading-relaxed text-foreground/75">
+                        Invite up to 3 collaborators by email with Edit or View access.
+                      </FieldDescription>
+
+                      {stagedInvites.length > 0 && (
+                        <div className="mt-2 flex flex-col gap-2 rounded-lg border border-border bg-card p-3">
+                          {stagedInvites.map((inv) => (
+                            <div
+                              key={inv.email}
+                              className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/50 px-3 py-2 text-[13px]"
                             >
-                              <Trash2Icon className="size-3.5" />
-                            </Button>
-                          </div>
-                        ))}
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <span className="truncate font-medium text-foreground">
+                                  {inv.email}
+                                </span>
+                                <Badge variant="secondary" className="border border-border/80 px-2 py-0.5 text-xs font-medium capitalize text-foreground">
+                                  {inv.role === 'edit' ? 'Editor' : 'Viewer'}
+                                </Badge>
+                              </div>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-xs"
+                                onClick={() => handleRemoveCollaborator(inv.email)}
+                                aria-label={`Remove ${inv.email}`}
+                                className="text-foreground/75 hover:text-destructive"
+                              >
+                                <Trash2Icon className="size-3.5" />
+                              </Button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </Field>
+
+                    {/* Workspace Terms & Conditions */}
+                    <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-[13px] text-foreground/80">
+                      <span className="text-sm font-semibold text-foreground">
+                        Workspace quotas &amp; limits
+                      </span>
+                      <ul className="flex list-disc flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground/80">
+                        <li>Up to 4 members per workspace (1 owner + 3 collaborators)</li>
+                        <li>Up to 50 documents (5 MB max per file)</li>
+                        <li>25 daily file uploads with semantic search and knowledge graph indexing</li>
+                      </ul>
+                    </div>
+                    {createError && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-[13px] font-medium text-destructive"
+                      >
+                        {createError}
                       </div>
                     )}
-                  </Field>
+                  </FieldGroup>
 
-                  {/* Workspace Terms & Conditions */}
-                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-[13px] text-foreground/80">
-                    <span className="text-sm font-semibold text-foreground">
-                      Workspace quotas &amp; limits
-                    </span>
-                    <ul className="flex list-disc flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground/80">
-                      <li>Up to 4 members per workspace (1 owner + 3 collaborators)</li>
-                      <li>Up to 50 documents (5 MB max per file)</li>
-                      <li>25 daily file uploads with semantic search and knowledge graph indexing</li>
-                    </ul>
-                  </div>
-                  {createError && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-2.5 text-[13px] font-medium text-destructive"
+                  <DialogFooter className="flex-col-reverse gap-2 pt-2 sm:flex-row">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setCreateDialogOpen(false)}
+                      className="h-10 border-border bg-card px-4 text-sm font-medium text-foreground hover:bg-secondary"
                     >
-                      {createError}
-                    </div>
-                  )}
-                </FieldGroup>
-
-                <DialogFooter className="flex-col-reverse gap-2 pt-2 sm:flex-row">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setCreateDialogOpen(false)}
-                    className="h-10 border-border bg-card px-4 text-sm font-medium text-foreground hover:bg-secondary"
-                  >
-                    Cancel
-                  </Button>
-                  <Button type="submit" disabled={creating} className="h-10 bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
-                    {creating && <Spinner data-icon="inline-start" />}
-                    <span>
-                      {creating ? 'Creating Workspace...' : 'Create & Open Workspace'}
-                    </span>
-                  </Button>
-                </DialogFooter>
-              </form>
-            </DialogContent>
-          </Dialog>
+                      Cancel
+                    </Button>
+                    <Button type="submit" disabled={creating} className="h-10 bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
+                      {creating && <Spinner data-icon="inline-start" />}
+                      <span>
+                        {creating ? 'Creating Workspace...' : 'Create & Open Workspace'}
+                      </span>
+                    </Button>
+                  </DialogFooter>
+                </form>
+              </DialogContent>
+            </Dialog>
           </div>
         </div>
 
@@ -799,7 +815,7 @@ export function ProjectsPage(): React.ReactElement {
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => void handleSyncProjects()}
+              onClick={() => void handleSyncProjects(true)}
               className="h-8 border-destructive/40 bg-transparent px-3 text-[13px] font-medium text-destructive hover:bg-destructive/15"
             >
               Retry sync
@@ -951,7 +967,7 @@ export function ProjectsPage(): React.ReactElement {
                 projectDocs.length > 0 ? projectDocs.length : (project.doc_count ?? 0)
               const convoCount =
                 projectConvos.length > 0 ? projectConvos.length : (project.convo_count ?? 0)
-              const memberCount = 1 + (project.invites?.length || 0)
+              const memberCount = project.member_count ?? 1
 
               return (
                 <Card

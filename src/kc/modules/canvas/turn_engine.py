@@ -106,6 +106,129 @@ _VALID_STATUSES = {"open", "agreed", "deferred", "rejected", "superseded", "reso
 CANVAS_JSON_START = "<<<CANVAS_JSON>>>"
 CANVAS_JSON_END = "<<<END_CANVAS_JSON>>>"
 _REDUNDANT_OTHER_RE = re.compile(r"^(other|something else|none of the above)[\s.…]*$", re.IGNORECASE)
+_CANVAS_STRUCTURED_KEYS = (
+    "project_title",
+    "questions",
+    "diagram",
+    "card",
+    "dossier_patch",
+    "graph_updates",
+    "board_memory_update",
+    "readiness_nudge",
+    "readiness_summary",
+    "readiness_highlights",
+)
+_STRUCTURED_KEY_ALT = "|".join(_CANVAS_STRUCTURED_KEYS)
+# Matches a leaked top-level canvas JSON key transition inside `"reply"` or malformed JSON.
+_LEAKED_TAIL_BOUNDARY_RE = re.compile(
+    rf'"\s*,?\s*(?="(?:{_STRUCTURED_KEY_ALT})"\s*:)'
+)
+_LOOSE_STRUCTURED_BOUNDARY_RE = re.compile(
+    rf'(?:"\s*,\s*|,\s*|\n\s*)(?="(?:{_STRUCTURED_KEY_ALT})"\s*:\s*(?:["\[{{tfn\d-]))'
+)
+# Matches a hallucinated extra JSON key-value field trailing at the end of a recovered reply
+# (e.g. `", "suggestions": ["...", "..."]"` right before `","project_title":`).
+_TRAILING_STRAY_JSON_FIELD_RE = re.compile(
+    r'"\s*,\s*"[a-z][a-z0-9_]*"\s*:\s*(?:\[[\s\S]*\]|\{[\s\S]*\}|"[^"]*"|true|false|null|-?\d+(?:\.\d+)?)\s*"?\s*$',
+    re.IGNORECASE,
+)
+# Matches a bare JSON string array left at the tail right before a leaked JSON key boundary
+# (e.g. `["Star the board...", "Paste the game design doc..."]`).
+_TRAILING_STRAY_STRING_ARRAY_RE = re.compile(
+    r'\s*\[\s*"[^"\n]{2,200}"(?:\s*,\s*"[^"\n]{2,200}")*\s*\]\s*$'
+)
+
+
+def _unescape_recovered_reply(raw: str) -> str:
+    return (
+        raw.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\t", "\t")
+        .replace('\\"', '"')
+        .replace("\\\\", "\\")
+    )
+
+
+def _strip_trailing_leaked_json_artifacts(text: str, *, allow_array_to_bullets: bool = False) -> str:
+    """Clean stray trailing hallucinated JSON fields or bare string arrays cut before a leaked schema key."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    for _ in range(3):
+        next_val = _TRAILING_STRAY_JSON_FIELD_RE.sub("", cleaned).strip()
+        if next_val == cleaned:
+            break
+        cleaned = next_val
+    arr_match = _TRAILING_STRAY_STRING_ARRAY_RE.search(cleaned)
+    if arr_match:
+        before = cleaned[: arr_match.start()].strip()
+        if before:
+            cleaned = before
+        elif allow_array_to_bullets:
+            try:
+                items = json.loads(arr_match.group(0).strip())
+                if isinstance(items, list) and all(isinstance(x, str) and x.strip() for x in items):
+                    cleaned = "\n".join(f"- {x.strip()}" for x in items)
+            except ValueError:
+                pass
+    return cleaned.strip()
+
+
+def _merge_salvaged_fields(base: dict[str, Any], salvaged: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key in _CANVAS_STRUCTURED_KEYS:
+        if key in salvaged and salvaged[key] not in (None, "", [], {}) and not merged.get(key):
+            merged[key] = salvaged[key]
+    return merged
+
+
+def _salvage_leaked_json_from_reply(
+    reply_text: str,
+    parsed: dict[str, Any],
+    *,
+    depth: int = 0,
+) -> tuple[str, dict[str, Any]]:
+    """Detect and strip structured canvas JSON that leaked inside `"reply"` (e.g. via escaped closing quote)."""
+    text_val = (reply_text or "").strip()
+    if not text_val or depth >= 2:
+        return text_val, parsed
+
+    if text_val.startswith("{") and ('"reply"' in text_val or _LEAKED_TAIL_BOUNDARY_RE.search(text_val)):
+        inner = extract_json_object(text_val)
+        if inner and ("reply" in inner or any(k in inner for k in _CANVAS_STRUCTURED_KEYS)):
+            merged = _merge_salvaged_fields(parsed, inner)
+            inner_reply = str(inner.get("reply") or "").strip()
+            clean_inner, final_merged = _salvage_leaked_json_from_reply(inner_reply, merged, depth=depth + 1)
+            if "reply" in final_merged:
+                final_merged["reply"] = clean_inner
+            return clean_inner, final_merged
+
+    boundary = _LEAKED_TAIL_BOUNDARY_RE.search(text_val) or _LOOSE_STRUCTURED_BOUNDARY_RE.search(text_val)
+    if boundary:
+        tail_json = "{" + text_val[boundary.end() :]
+        salvaged = extract_json_object(tail_json)
+        merged = _merge_salvaged_fields(parsed, salvaged) if salvaged else dict(parsed)
+        clean_head = _strip_trailing_leaked_json_artifacts(
+            text_val[: boundary.start()],
+            allow_array_to_bullets=True,
+        )
+        if "reply" in merged:
+            merged["reply"] = clean_head
+        return clean_head, merged
+
+    return text_val, parsed
+
+
+def _looks_like_raw_canvas_json(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith(("{", "```json", "```JSON")):
+        return True
+    if _LEAKED_TAIL_BOUNDARY_RE.search(s):
+        return True
+    return bool(re.search(rf'"(?:reply|{_STRUCTURED_KEY_ALT})"\s*:', s))
 
 
 def _repair_truncated_json(raw: str) -> dict[str, Any]:
@@ -153,7 +276,10 @@ def _repair_truncated_json(raw: str) -> dict[str, Any]:
     trimmed = re.sub(r",\s*$", "", trimmed)
     trimmed = re.sub(r":\s*$", ": null", trimmed)
     if stack:
-        candidates.append(trimmed + "".join(reversed(stack)))
+        closers = "".join(reversed(stack))
+        candidates.append(trimmed + closers)
+        if stack[-1] == "}" and re.search(r'(?:[{,])\s*"[^"]*"\s*$', trimmed):
+            candidates.append(trimmed + ": null" + closers)
 
     decoder = json.JSONDecoder(strict=False)
     for cand in candidates:
@@ -187,14 +313,57 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     return _repair_truncated_json(candidate[start:])
 
 
+def _extract_from_json_candidate(json_candidate: str, *, before_prose: str = "") -> tuple[str, dict[str, Any]]:
+    parsed = extract_json_object(json_candidate)
+    if parsed:
+        raw_reply = str(parsed.get("reply") or "").strip()
+        clean_reply, merged = _salvage_leaked_json_from_reply(raw_reply, parsed)
+        # If `_repair_truncated_json` cut short at a stray quote mid-object (e.g. after a
+        # hallucinated extra key), salvage any subsequent structured keys from the remaining text.
+        for tail_m in _LEAKED_TAIL_BOUNDARY_RE.finditer(json_candidate):
+            key_m = re.match(r'"([^"]+)"\s*:', json_candidate[tail_m.end() :])
+            if key_m and not merged.get(key_m.group(1)):
+                salvaged_tail = extract_json_object("{" + json_candidate[tail_m.end() :])
+                if salvaged_tail:
+                    merged = _merge_salvaged_fields(merged, salvaged_tail)
+                    break
+        return (clean_reply or before_prose).strip(), merged
+
+    # Recovery when unescaped quotes/newlines inside `"reply"` (or stray fields) broke top-level JSON parsing:
+    # extract the raw `"reply"` body and parse the remaining structured keys as `{...}`.
+    reply_match = re.search(r'"reply"\s*:\s*"', json_candidate)
+    tail_match = _LEAKED_TAIL_BOUNDARY_RE.search(json_candidate)
+    if tail_match:
+        tail_json = "{" + json_candidate[tail_match.end() :]
+        parsed_tail = extract_json_object(tail_json)
+        raw_reply = ""
+        if reply_match and reply_match.end() < tail_match.start():
+            raw_reply = _unescape_recovered_reply(json_candidate[reply_match.end() : tail_match.start()].strip())
+            raw_reply = _strip_trailing_leaked_json_artifacts(raw_reply, allow_array_to_bullets=True)
+        else:
+            raw_reply = before_prose
+        if raw_reply or parsed_tail:
+            return raw_reply.strip(), parsed_tail
+
+    if reply_match:
+        raw_reply = _unescape_recovered_reply(
+            json_candidate[reply_match.end() :].rstrip('"} \n\r\t')
+        )
+        raw_reply = _strip_trailing_leaked_json_artifacts(raw_reply, allow_array_to_bullets=True)
+        if raw_reply:
+            return raw_reply.strip(), {}
+
+    return before_prose.strip(), {}
+
+
 def split_reply_and_canvas_json(raw_text: str) -> tuple[str, dict[str, Any]]:
     """Split a model response into `(markdown_reply, structured_json_dict)`.
 
     Supports:
     1. Primary delimited format: `<markdown reply>\\n<<<CANVAS_JSON>>>\\n{...}\\n<<<END_CANVAS_JSON>>>`
-    2. Prose followed by a trailing ```json { ... } ``` block
+    2. Prose followed by a trailing ```json { ... } ``` block (including truncated unclosed fences)
     3. Legacy all-JSON `{ "reply": "...", "questions": [...] }` — including recovery when
-       a model puts unescaped quotes or raw newlines inside `"reply"`.
+       a model puts unescaped quotes, raw newlines, or escaped closing quotes inside `"reply"`.
     """
     cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
     if not cleaned:
@@ -205,40 +374,42 @@ def split_reply_and_canvas_json(raw_text: str) -> tuple[str, dict[str, Any]]:
         before, after = cleaned.split(CANVAS_JSON_START, 1)
         if CANVAS_JSON_END in after:
             after = after.split(CANVAS_JSON_END, 1)[0]
-        return before.strip(), extract_json_object(after)
+        parsed_after = extract_json_object(after)
+        reply_text = before.strip() or str(parsed_after.get("reply") or "").strip()
+        return _salvage_leaked_json_from_reply(reply_text, parsed_after)
 
-    # 2. Prose followed by a fenced JSON block containing structured canvas keys
+    # 2. Prose followed by a closed fenced JSON block containing structured canvas keys
     fence_matches = list(re.finditer(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", cleaned, flags=re.IGNORECASE))
     if fence_matches:
         last_fence = fence_matches[-1]
         parsed = extract_json_object(last_fence.group(1))
-        if parsed and any(k in parsed for k in ("questions", "diagram", "dossier_patch", "graph_updates", "card")):
+        if parsed and ("reply" in parsed or any(k in parsed for k in _CANVAS_STRUCTURED_KEYS)):
             before = cleaned[: last_fence.start()].strip()
-            reply = str(parsed.get("reply") or "").strip() if not before else before
-            return reply, parsed
+            raw_reply = str(parsed.get("reply") or "").strip() if not before else before
+            return _salvage_leaked_json_from_reply(raw_reply, parsed)
 
-    # 3. Direct JSON object (legacy format or scripted test doubles)
+    # 2b. Truncated / unclosed ```json { ... fence (e.g. hit finish_reason='length')
+    unclosed_fence = re.search(r"```(?:json)?\s*(\{[\s\S]*)$", cleaned, flags=re.IGNORECASE)
+    if unclosed_fence:
+        before = cleaned[: unclosed_fence.start()].strip()
+        return _extract_from_json_candidate(unclosed_fence.group(1).strip(), before_prose=before)
+
+    # 3. Direct JSON object (or brief preamble before `{"reply": ...}`)
     if cleaned.startswith("{"):
-        parsed = extract_json_object(cleaned)
-        if parsed:
-            return str(parsed.get("reply") or "").strip(), parsed
+        return _extract_from_json_candidate(cleaned)
 
-        # Recovery when unescaped quotes/newlines inside `"reply"` broke top-level JSON parsing:
-        # extract the raw `"reply"` body and parse the remaining structured keys as `{...}`.
-        tail_match = re.search(
-            r'"\s*,?\s*(?="(?:questions|diagram|card|dossier_patch|graph_updates|readiness_nudge)"\s*:)',
-            cleaned,
-        )
-        if tail_match:
-            tail_json = "{" + cleaned[tail_match.end() :]
-            parsed_tail = extract_json_object(tail_json)
-            reply_match = re.search(r'"reply"\s*:\s*"', cleaned)
-            raw_reply = ""
-            if reply_match and reply_match.end() < tail_match.start():
-                raw_reply = cleaned[reply_match.end() : tail_match.start()].strip()
-                raw_reply = raw_reply.replace("\\n", "\n").replace('\\"', '"').replace("\\t", "\t")
-            if parsed_tail:
-                return raw_reply, parsed_tail
+    embedded_obj = re.search(r'\{\s*"reply"\s*:', cleaned)
+    if embedded_obj:
+        before = cleaned[: embedded_obj.start()].strip()
+        return _extract_from_json_candidate(cleaned[embedded_obj.start() :], before_prose=before)
+
+    # 4. Plain-text fallback — still strip and salvage any leaked canvas JSON tail
+    clean_reply, salvaged = _salvage_leaked_json_from_reply(cleaned, {})
+    if salvaged or clean_reply != cleaned:
+        return clean_reply, salvaged
+
+    if _looks_like_raw_canvas_json(cleaned):
+        return "", {}
 
     return cleaned, {}
 
@@ -250,6 +421,7 @@ class _JsonReplyStreamer:
 
     def __init__(self, holdback: int = 48) -> None:
         self._holdback = holdback
+        self._scan_holdback = max(holdback, 48)
         self._seek_buf = ""
         self._out_buf = ""
         self._state: Literal["seeking", "reading", "done"] = "seeking"
@@ -279,6 +451,21 @@ class _JsonReplyStreamer:
             self._seek_buf = ""
             return self._decode_and_emit(remainder)
         return self._decode_and_emit(chunk)
+
+    def _truncate_if_leaked_json(self) -> bool:
+        """Stop streaming immediately if the decoded buffer enters a leaked structured JSON field."""
+        cut_at: int | None = None
+        m = _LEAKED_TAIL_BOUNDARY_RE.search(self._out_buf)
+        if m:
+            cut_at = m.start()
+        if CANVAS_JSON_START in self._out_buf:
+            idx = self._out_buf.find(CANVAS_JSON_START)
+            cut_at = idx if cut_at is None else min(cut_at, idx)
+        if cut_at is not None:
+            self._out_buf = _strip_trailing_leaked_json_artifacts(self._out_buf[:cut_at])
+            self._state = "done"
+            return True
+        return False
 
     def _decode_and_emit(self, text_part: str) -> str:
         decoded: list[str] = []
@@ -315,19 +502,23 @@ class _JsonReplyStreamer:
 
         if decoded:
             self._out_buf += "".join(decoded)
+            self._truncate_if_leaked_json()
 
         if self._state == "done":
             return self.flush()
-        if len(self._out_buf) > self._holdback:
+        if len(self._out_buf) > self._scan_holdback:
             safe = scrub_secrets(self._out_buf)
-            emit_now = safe[: -self._holdback]
-            self._out_buf = safe[-self._holdback :]
+            emit_now = safe[: -self._scan_holdback]
+            self._out_buf = safe[-self._scan_holdback :]
             if emit_now:
                 self.emitted_any = True
             return emit_now
         return ""
 
     def flush(self) -> str:
+        if not self._out_buf:
+            return ""
+        self._truncate_if_leaked_json()
         if not self._out_buf:
             return ""
         tail = scrub_secrets(self._out_buf)
@@ -635,6 +826,7 @@ Before writing the JSON output, execute this 4-step critical-thinking loop silen
 - **NEVER leak internal IDs** (`n_*`, `f_*`, `stage_*`, `e1`) in `reply` or `questions`.
 - **STRICT ATTRIBUTION:** Only quote wording that literally appears in `original_user_prompt`, `latest_user_message`, or prior human messages — never quote `internal_working_summary_not_user_quote`.
 - **NO MERMAID DIAGRAMS IN CHAT:** NEVER output ```` ```mermaid ```` code blocks or ASCII diagrams inside `reply`. All diagrams belong strictly in the `diagram` JSON field for Excalidraw.
+- **VALID JSON ONLY (NO RAW JSON INSIDE `reply`):** Properly escape double quotes inside `"reply"` (`\"`), NEVER escape the closing quote of `"reply"`, and NEVER embed raw JSON arrays, keys, or follow-up chip lists inside `"reply"`.
 </interaction_hygiene>
 
 PHASE BOUNDARY:
@@ -1235,25 +1427,51 @@ async def run_single_pass_discovery_llm(
         _transient_stream_errors = (
             openai.APIConnectionError,
             openai.APITimeoutError,
+            openai.InternalServerError,
+            openai.RateLimitError,
             httpx.RemoteProtocolError,
             httpx.ReadError,
             httpx.ConnectError,
             TimeoutError,
         )
-        try:
-            raw_text, in_tok, out_tok, streamed_live = await _stream_once(active_model)
-        except _transient_stream_errors as exc:
-            if emitted_any_reply:
-                raise
-            logger.warning("Canvas LLM stream interrupted before reply (%s); retrying once", exc)
-            await asyncio.sleep(0.8)
-            raw_text, in_tok, out_tok, streamed_live = await _stream_once(active_model)
-        except Exception as exc:
-            if json_mode_bound and ("400" in str(exc) or "response_format" in str(exc).lower()):
-                logger.warning("Provider rejected json_object response_format; retrying unbound: %s", exc)
-                raw_text, in_tok, out_tok, streamed_live = await _stream_once(chat_model)
-            else:
-                raise
+        from src.kc.core.llm import _is_transient_llm_error
+
+        last_stream_exc: Exception | None = None
+        raw_text, in_tok, out_tok, streamed_live = "", 0, 0, False
+        current_stream_model = active_model
+        for stream_attempt in range(1, 4):
+            try:
+                raw_text, in_tok, out_tok, streamed_live = await _stream_once(current_stream_model)
+                last_stream_exc = None
+                break
+            except Exception as exc:
+                last_stream_exc = exc
+                if json_mode_bound and current_stream_model is active_model and (
+                    "400" in str(exc) or "response_format" in str(exc).lower()
+                ):
+                    logger.warning("Provider rejected json_object response_format; retrying unbound: %s", exc)
+                    current_stream_model = chat_model
+                    raw_text, in_tok, out_tok, streamed_live = await _stream_once(chat_model)
+                    last_stream_exc = None
+                    break
+                is_retryable = isinstance(exc, _transient_stream_errors) or _is_transient_llm_error(exc)
+                if emitted_any_reply or not is_retryable or stream_attempt >= 3:
+                    raise
+                # Some OpenRouter :free backends return 503 when json_object + streaming is requested;
+                # drop json_object binding on retry so any healthy fallback provider can answer cleanly.
+                if json_mode_bound and current_stream_model is active_model:
+                    current_stream_model = chat_model
+                delay_s = 0.8 * stream_attempt
+                logger.warning(
+                    "Canvas LLM stream transient failure on attempt %d/3 (%s); retrying%s in %.1fs",
+                    stream_attempt,
+                    exc,
+                    " without json_object binding" if (json_mode_bound and current_stream_model is chat_model) else "",
+                    delay_s,
+                )
+                await asyncio.sleep(delay_s)
+        if last_stream_exc is not None:
+            raise last_stream_exc
     else:
         try:
             ai_msg = await ainvoke_metered(active_model, messages, session=session)
@@ -1282,10 +1500,11 @@ async def run_single_pass_discovery_llm(
     reply_md, parsed = split_reply_and_canvas_json(raw_text)
 
     if parsed:
-        merged_payload = {**parsed, "reply": reply_md or str(parsed.get("reply") or "").strip()}
+        merged_payload = {**parsed, "reply": reply_md}
         output = DiscoveryTurnOutput.model_validate(merged_payload)
     else:
-        output = DiscoveryTurnOutput(reply=reply_md or raw_text)
+        safe_fallback = reply_md if reply_md else ("" if _looks_like_raw_canvas_json(raw_text) else raw_text)
+        output = DiscoveryTurnOutput(reply=safe_fallback)
 
     max_q = 1 if effort == "low" else 3
     valid_questions: list[DiscoveryQuestion] = []

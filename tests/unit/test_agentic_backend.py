@@ -62,6 +62,9 @@ class FakeScalarResult:
     def one(self):
         return self._mapping
 
+    def one_or_none(self):
+        return self.first()
+
     def all(self):
         return self._mappings_list if self._mappings_list else self._scalars_list
 
@@ -901,8 +904,12 @@ async def test_fastapi_workspace_crud_routes():
                 return FakeScalarResult(mappings_list=state["invites"])
             if "UPDATE projects SET deleted_at = now()" in sql:
                 return FakeScalarResult(one_or_none=proj_id)
-            if "SELECT max_members FROM projects" in sql:
-                return FakeScalarResult(one_or_none=4)
+            if "SELECT project_uuid, name, max_members FROM projects" in sql:
+                return FakeScalarResult(
+                    mapping={"project_uuid": proj_id, "name": "Graph Atlas", "max_members": 4}
+                )
+            if "SELECT pm.user_uuid FROM project_members pm" in sql:
+                return FakeScalarResult(one_or_none=None)
             if "SELECT count(*) FROM project_members" in sql:
                 return FakeScalarResult(one=1)
             if "SELECT invite_uuid, email FROM invites" in sql:
@@ -914,13 +921,16 @@ async def test_fastapi_workspace_crud_routes():
                     "email": bound["email"],
                     "role": bound["role"],
                     "invited_by": user_id,
-                    "expires_at": now,
+                    "expires_at": bound.get("exp") or now,
                     "accepted_at": None,
+                    "declined_at": None,
+                    "revoked_at": None,
+                    "last_sent_at": now,
                     "created_at": now,
                 }
                 state["invites"].append(row)
                 return FakeScalarResult(mapping=row)
-            if "DELETE FROM invites" in sql:
+            if "UPDATE invites SET revoked_at = now()" in sql and "invite_uuid = :iid" in sql:
                 state["invites"] = [i for i in state["invites"] if i["invite_uuid"] != bound["iid"]]
                 return FakeScalarResult(one_or_none=invite_id)
             if "UPDATE conversations SET deleted_at = now()" in sql:

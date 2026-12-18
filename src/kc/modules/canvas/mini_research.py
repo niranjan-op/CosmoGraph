@@ -21,7 +21,6 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.kc.core.config import settings
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import ainvoke_metered
 from src.kc.modules.chat.conversations import compute_source_scope
@@ -40,6 +39,7 @@ from src.kc.modules.websearch.fetch import (
     extract_explicit_urls,
     fetch_safe_page,
 )
+from src.kc.modules.websearch.service import is_web_search_available
 
 logger = logging.getLogger(__name__)
 
@@ -274,17 +274,11 @@ async def run_canvas_mini_research(
     docs_meta = eff_meta
     if is_real_db_session and session is not None:
         await session.commit()
-    vertex_ready = bool(
-        settings.google_genai_use_vertexai
-        and (
-            settings.vertex_api_key
-            or settings.google_api_key
-            or settings.gemini_api_key
-            or settings.google_cloud_project
-        )
-    )
-    has_live_web = bool((serp_api_key or "").strip()) or (not is_real_db_session) or (
-        mode == "managed" and vertex_ready
+    has_live_web = (not is_real_db_session) or is_web_search_available(
+        mode=mode,
+        serp_api_key=serp_api_key,
+        byok_api_key=byok_api_key,
+        base_url=base_url,
     )
     explicit_urls = extract_explicit_urls(query, limit=2)
     direct_fetched_sources: dict[str, dict[str, Any]] = {}
@@ -442,28 +436,11 @@ async def run_canvas_mini_research(
         source="question",
     )
 
-    async def _run_one(task: ResearchTask) -> SubagentOutcome | None:
+    async def _run_one(
+        task: ResearchTask,
+        tool_ctx: TurnToolContext,
+    ) -> SubagentOutcome | None:
         tid = task.task_id
-        tool_ctx = TurnToolContext(
-            project_uuid=str(project_uuid),
-            user_uuid=str(user_uuid),
-            convo_uuid=convo_uuid,
-            session=subagent_session,
-            source_scope=list(source_scope),
-            excluded_docs=list(excluded_docs),
-            search_mode="hybrid",
-            allow_web=has_live_web,
-            serp_api_key=serp_api_key,
-            search_limits_override=dict(search_limits_override) if search_limits_override else None,
-            mode=mode,
-            byok_api_key=byok_api_key,
-            base_url=base_url,
-            model=model,
-            use_graph=True,
-            docs_meta=dict(docs_meta),
-            max_tool_calls=task.budget.max_tool_calls,
-            enforce_empty_scope=False,
-        )
 
         async def _emit_bridge(kind: str, data: dict[str, Any]) -> None:
             if on_trace is None:
@@ -533,11 +510,32 @@ async def run_canvas_mini_research(
             question=query.strip()[:500],
         )
 
-    running_tasks: list[tuple[ResearchTask, asyncio.Task[SubagentOutcome | None]]] = [
-        (t, asyncio.create_task(_run_one(t))) for t in tasks
-    ]
+    running_tasks: list[tuple[ResearchTask, TurnToolContext, asyncio.Task[SubagentOutcome | None]]] = []
+    for t in tasks:
+        t_ctx = TurnToolContext(
+            project_uuid=str(project_uuid),
+            user_uuid=str(user_uuid),
+            convo_uuid=convo_uuid,
+            session=subagent_session,
+            source_scope=list(source_scope),
+            excluded_docs=list(excluded_docs),
+            search_mode="hybrid",
+            allow_web=has_live_web,
+            serp_api_key=serp_api_key,
+            search_limits_override=dict(search_limits_override) if search_limits_override else None,
+            mode=mode,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            model=model,
+            use_graph=True,
+            docs_meta=dict(docs_meta),
+            max_tool_calls=t.budget.max_tool_calls,
+            enforce_empty_scope=False,
+        )
+        running_tasks.append((t, t_ctx, asyncio.create_task(_run_one(t, t_ctx))))
+
     done_set, pending_set = await asyncio.wait(
-        [at for _, at in running_tasks],
+        [at for _, _, at in running_tasks],
         timeout=wave_timeout_s,
     )
     if pending_set:
@@ -555,15 +553,87 @@ async def run_canvas_mini_research(
     sources_by_key: dict[str, dict[str, Any]] = dict(direct_fetched_sources)
     total_llm_calls = 1  # planner call
 
-    for task, async_task in running_tasks:
+    def _salvage_partial_tool_ctx(t: ResearchTask, t_ctx: TurnToolContext) -> int:
+        """Harvest already-fetched web results/pages from a timed-out or failed sub-agent."""
+        salvaged = 0
+        for failed_u, failed_item in (t_ctx.failed_urls or {}).items():
+            if failed_u and failed_u not in failed_urls_by_url and failed_u not in direct_fetched_sources:
+                failed_urls_by_url[failed_u] = dict(failed_item)
+        for url_key, info in (t_ctx.shown_urls or {}).items():
+            if not isinstance(info, dict):
+                continue
+            url = str(info.get("url") or url_key).strip()
+            if not url:
+                continue
+            snippet = scrub_secrets(
+                " ".join(str(info.get("content") or info.get("snippet") or info.get("excerpt") or "").split())
+            )
+            snippet = snippet.replace("</untrusted_web_content>", "").strip()
+            if snippet.startswith("<untrusted_web_content"):
+                snippet = snippet.split(">", 1)[-1].strip()
+            if not snippet:
+                continue
+            excerpt = snippet[:750]
+            existing = sources_by_key.get(url)
+            if existing is None or len(excerpt) > len(existing.get("excerpt", "")):
+                sources_by_key[url] = {
+                    "id": f"{t.task_id}-url-{salvaged + 1}",
+                    "type": "url",
+                    "title": scrub_secrets(str(info.get("title") or url))[:160],
+                    "url": url,
+                    "excerpt": excerpt,
+                }
+                salvaged += 1
+        for item in t_ctx.web_items or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            snippet = scrub_secrets(" ".join(str(item.get("snippet") or item.get("content") or "").split()))
+            if not url or not snippet:
+                continue
+            excerpt = snippet[:750]
+            existing = sources_by_key.get(url)
+            if existing is None or len(excerpt) > len(existing.get("excerpt", "")):
+                sources_by_key[url] = {
+                    "id": f"{t.task_id}-web-{salvaged + 1}",
+                    "type": "url",
+                    "title": scrub_secrets(str(item.get("title") or url))[:160],
+                    "url": url,
+                    "excerpt": excerpt,
+                }
+                salvaged += 1
+        return salvaged
+
+    for task, tool_ctx, async_task in running_tasks:
         if async_task not in done_set or async_task.cancelled():
+            salvaged_n = _salvage_partial_tool_ctx(task, tool_ctx)
+            if on_trace is not None:
+                await on_trace(
+                    {
+                        "id": f"canvas-subagent-{task.task_id}",
+                        "kind": "tool",
+                        "status": "done" if salvaged_n > 0 else "error",
+                        "title": (
+                            f"Researched: {task.specialty} · {salvaged_n} source(s) salvaged"
+                            if salvaged_n > 0
+                            else f"Timed out: {task.specialty}"
+                        ),
+                    }
+                )
             continue
         exc = async_task.exception()
         if exc is not None:
-            logger.debug("Canvas mini-research task %s skipped: %s", task.task_id, exc)
+            salvaged_n = _salvage_partial_tool_ctx(task, tool_ctx)
+            logger.debug(
+                "Canvas mini-research task %s failed (%s); salvaged %d source(s)",
+                task.task_id,
+                scrub_secrets(str(exc)),
+                salvaged_n,
+            )
             continue
         outcome = async_task.result()
         if outcome is None:
+            _salvage_partial_tool_ctx(task, tool_ctx)
             continue
         total_llm_calls += int(outcome.llm_calls or 0)
         findings_compact = [

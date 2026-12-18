@@ -9,6 +9,7 @@ import {
   MessageSquareIcon,
   MessageSquarePlusIcon,
   MoonIcon,
+  MoreHorizontalIcon,
   PenToolIcon,
   PlusIcon,
   Redo2Icon,
@@ -19,8 +20,10 @@ import {
   SunIcon,
   Trash2Icon,
   Undo2Icon,
+  UserIcon,
 } from 'lucide-react'
 import { BrandGlyph } from '../patterns/GraphPatterns'
+import { InviteNotificationsPopover } from '../sharing/InviteNotificationsPopover'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import {
@@ -172,75 +175,141 @@ export function CanvasHeader({
         />
       )}
 
-      {/* Right: Vault, Captured Knowledge, Workspace Settings & Theme (lg:flex-1 balances left flex-1 so ModeNav stays dead center) */}
-      <div className="flex shrink-0 items-center justify-end gap-1.5 sm:gap-2 lg:flex-1">
-        {projectId && (
+      {/* Right: Consolidated Canvas Tools menu + quiet icon controls */}
+      <div className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5 lg:flex-1">
+        {projectId && canEdit && onSyncGraph && pendingGraphCount > 0 && (
           <Button
             type="button"
-            variant={vaultReady ? 'default' : 'outline'}
-            size="sm"
-            onClick={onOpenVaultDialog}
-          >
-            <ArchiveIcon data-icon="inline-start" />
-            <span className="hidden lg:inline">Vault</span>
-          </Button>
-        )}
-
-        {projectId && canEdit && onSyncGraph && (
-          <Button
-            type="button"
-            variant={pendingGraphCount > 0 ? 'default' : 'outline'}
+            variant="secondary"
             size="sm"
             disabled={syncingGraph}
             onClick={onSyncGraph}
-            title={
-              pendingGraphCount > 0
-                ? `Commit ${pendingGraphCount} staged discovery update(s) to the Knowledge Graph`
-                : 'Update the project Knowledge Graph from the current canvas and dossier'
-            }
+            title={`Commit ${pendingGraphCount} staged discovery update(s) to the Knowledge Graph`}
             data-testid="kc-canvas-sync-graph-btn"
+            className="h-8 gap-1.5 border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15"
           >
             <RefreshCwIcon
-              data-icon="inline-start"
-              className={syncingGraph ? 'animate-spin' : undefined}
+              className={syncingGraph ? 'size-3.5 animate-spin' : 'size-3.5'}
+              aria-hidden="true"
             />
             <span className="hidden lg:inline">
-              {syncingGraph ? 'Updating…' : 'Update Graph'}
+              {syncingGraph ? 'Syncing…' : 'Sync Graph'}
             </span>
-            {pendingGraphCount > 0 && !syncingGraph && (
-              <Badge variant="secondary" className="font-mono tabular-nums">
-                +{pendingGraphCount}
-              </Badge>
+            {!syncingGraph && (
+              <span className="font-mono text-[11px] tabular-nums">+{pendingGraphCount}</span>
             )}
           </Button>
         )}
 
         {projectId && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={onOpenKnowledgeDrawer}
-            data-testid="kc-canvas-knowledge-btn"
-          >
-            <GitBranchIcon data-icon="inline-start" />
-            <span className="hidden xl:inline">Knowledge</span>
-            <Badge variant="secondary" className="font-mono tabular-nums">
-              {graphNodeCount}
-            </Badge>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="Canvas tools (Vault, Knowledge, Graph Sync)"
+                data-testid="kc-canvas-tools-menu-btn"
+                className="relative h-8 gap-1.5 px-2.5 text-xs font-medium text-foreground/85 hover:bg-muted/70 hover:text-foreground"
+              >
+                <GitBranchIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                <span className="hidden sm:inline">Project</span>
+                <ChevronDownIcon className="size-3 text-muted-foreground" aria-hidden="true" />
+                {(vaultReady || pendingGraphCount > 0) && (
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-primary"
+                  />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-56">
+              <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                Canvas &amp; Project Tools
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                <DropdownMenuItem
+                  onClick={onOpenKnowledgeDrawer}
+                  data-testid="kc-canvas-knowledge-btn"
+                  className="flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="flex items-center gap-2">
+                    <GitBranchIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Captured Knowledge</span>
+                  </span>
+                  <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                    {graphNodeCount}
+                  </Badge>
+                </DropdownMenuItem>
+                {canEdit && onSyncGraph && (
+                  <DropdownMenuItem
+                    disabled={syncingGraph}
+                    onClick={onSyncGraph}
+                    data-testid={pendingGraphCount === 0 ? 'kc-canvas-sync-graph-btn' : undefined}
+                    className="flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span className="flex items-center gap-2">
+                      <RefreshCwIcon
+                        className={syncingGraph ? 'size-3.5 animate-spin text-primary' : 'size-3.5 text-muted-foreground'}
+                        aria-hidden="true"
+                      />
+                      <span>{syncingGraph ? 'Updating Knowledge Graph…' : 'Update Knowledge Graph'}</span>
+                    </span>
+                    {pendingGraphCount > 0 && !syncingGraph && (
+                      <Badge variant="default" className="h-4 px-1.5 font-mono text-[10px] tabular-nums">
+                        +{pendingGraphCount}
+                      </Badge>
+                    )}
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem
+                  onClick={onOpenVaultDialog}
+                  data-testid="kc-canvas-vault-btn"
+                  className="flex items-center justify-between gap-2 text-xs"
+                >
+                  <span className="flex items-center gap-2">
+                    <ArchiveIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Project Vault</span>
+                  </span>
+                  {vaultReady && (
+                    <Badge variant="secondary" className="h-4 px-1.5 text-[10px] text-primary">
+                      Ready
+                    </Badge>
+                  )}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
 
         <Button
           type="button"
-          variant="outline"
-          size="sm"
+          variant="ghost"
+          size="icon-sm"
           onClick={onOpenSettings}
           aria-label="Workspace Settings"
+          title="Workspace Settings"
           data-testid="kc-canvas-settings-btn"
+          className="text-muted-foreground hover:text-foreground"
         >
-          <SettingsIcon data-icon="inline-start" />
-          <span className="hidden lg:inline">Settings</span>
+          <SettingsIcon />
+        </Button>
+
+        <InviteNotificationsPopover theme={theme} />
+
+        <Button
+          asChild
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Profile & Settings"
+          title="Profile & Settings"
+          data-testid="kc-canvas-profile-link"
+          className="text-muted-foreground hover:text-foreground"
+        >
+          <Link to="/profile">
+            <UserIcon />
+          </Link>
         </Button>
 
         <Button
@@ -249,6 +318,8 @@ export function CanvasHeader({
           size="icon-sm"
           onClick={onToggleTheme}
           aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          className="text-muted-foreground hover:text-foreground"
         >
           {theme === 'dark' ? <SunIcon /> : <MoonIcon />}
         </Button>
@@ -402,18 +473,18 @@ export function CanvasBoardBar({
   }
 
   return (
-    <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/70 px-3">
+    <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/80 px-3">
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        {onSelectSession && (
+        {onSelectSession && sessions.length > 1 && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="xs"
                 data-testid="kc-canvas-session-switcher"
-                className="h-7 max-w-44 shrink-0 gap-1.5 px-2 text-xs font-medium"
-                title="Switch Canvas conversation or start a new idea"
+                className="h-7 max-w-40 shrink-0 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                title="Switch Canvas session or start a new idea"
               >
                 <MessageSquareIcon className="size-3 shrink-0 text-cyan-500" aria-hidden="true" />
                 <span className="truncate">{activeSessionTitle || 'Canvas Session'}</span>
@@ -422,7 +493,7 @@ export function CanvasBoardBar({
             </DropdownMenuTrigger>
             <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-64">
               <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">
-                Canvas Conversations ({sessions.length || 1})
+                Canvas Sessions ({sessions.length})
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuGroup className="max-h-60 overflow-y-auto">
@@ -478,7 +549,7 @@ export function CanvasBoardBar({
 
         <ToggleGroup
           type="single"
-          variant="outline"
+          variant="default"
           size="sm"
           spacing={0}
           value={phase}
@@ -488,24 +559,30 @@ export function CanvasBoardBar({
             }
           }}
           aria-label="Discovery phase"
-          className="shrink-0"
+          className="shrink-0 rounded-lg bg-muted/55 p-0.5"
         >
-          <ToggleGroupItem value="inception" className="h-7 px-2.5 text-xs">
-            1. Inception
+          <ToggleGroupItem
+            value="inception"
+            className="h-6 rounded-md px-2.5 text-xs font-medium data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-2xs"
+          >
+            Inception
           </ToggleGroupItem>
-          <ToggleGroupItem value="system_design" className="h-7 px-2.5 text-xs">
-            2. System Design
+          <ToggleGroupItem
+            value="system_design"
+            className="h-6 rounded-md px-2.5 text-xs font-medium data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-2xs"
+          >
+            System Design
             {phaseReady && phase === 'inception' && (
-              <Badge variant="secondary" className="ml-1.5 h-4 px-1 text-[10px]">
-                Ready
-              </Badge>
+              <span
+                aria-label="Ready for System Design"
+                className="ml-1.5 inline-block size-1.5 rounded-full bg-primary"
+              />
             )}
           </ToggleGroupItem>
         </ToggleGroup>
 
-        <div className="h-4 w-px shrink-0 bg-border/80" aria-hidden="true" />
+        <div className="h-4 w-px shrink-0 bg-border/60" aria-hidden="true" />
 
-        <LayersIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <Tabs
           value={activeBoard?.board_uuid || ''}
           onValueChange={(val) => {
@@ -521,125 +598,85 @@ export function CanvasBoardBar({
               <TabsTrigger
                 key={board.board_uuid}
                 value={board.board_uuid}
-                className="shrink-0 grow-0 px-2.5 text-xs"
+                title={`${board.title} (${DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind})`}
+                className="shrink-0 grow-0 gap-1.5 px-2.5 text-xs"
               >
                 <span>{board.title}</span>
-                <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">
-                  {DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind}
-                </Badge>
+                <span className="hidden text-[11px] font-normal text-muted-foreground xl:inline">
+                  · {DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind}
+                </span>
               </TabsTrigger>
             ))}
           </TabsList>
         </Tabs>
       </div>
 
-      {/* Controls stay strictly outside TabsList per WAI-ARIA tabs guidance */}
+      {/* Quiet contextual board actions */}
       {canEdit && (
         <div className="flex shrink-0 items-center gap-1">
-          {(onUndoAgent || onRedoAgent) && (
-            <>
-              <div
-                role="group"
-                aria-label="Agent edit history"
-                className="flex items-center gap-0.5 rounded-md border border-border/70 bg-background/70 p-0.5"
-              >
+          {(canUndoAgent || canRedoAgent) && (onUndoAgent || onRedoAgent) && (
+            <div
+              role="group"
+              aria-label="Agent edit history"
+              className="flex items-center gap-0.5"
+            >
+              {canUndoAgent && onUndoAgent && (
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
-                  disabled={!canUndoAgent || agentBusy}
+                  disabled={agentBusy}
                   onClick={onUndoAgent}
                   aria-label="Undo agent edit"
-                  title={
-                    canUndoAgent
-                      ? undoLabel
-                        ? `Undo agent edit: ${undoLabel}`
-                        : 'Undo last agent edit'
-                      : 'No agent edits to undo'
-                  }
+                  title={undoLabel ? `Undo agent edit: ${undoLabel}` : 'Undo last agent edit'}
                   data-testid="kc-canvas-undo-agent-btn"
-                  className="h-6 px-2 text-xs"
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
                 >
-                  <Undo2Icon data-icon="inline-start" />
-                  <span className="hidden sm:inline">Undo</span>
+                  <Undo2Icon className="size-3.5" aria-hidden="true" />
+                  <span className="hidden sm:inline">Undo AI</span>
                   {undoCount > 1 && (
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {undoCount}
-                    </span>
+                    <span className="font-mono text-[10px] tabular-nums">{undoCount}</span>
                   )}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={!canRedoAgent || agentBusy}
-                  onClick={onRedoAgent}
-                  aria-label="Redo agent edit"
-                  title={
-                    canRedoAgent
-                      ? redoLabel
-                        ? `Redo agent edit: ${redoLabel}`
-                        : 'Redo agent edit'
-                      : 'No agent edits to redo'
-                  }
-                  data-testid="kc-canvas-redo-agent-btn"
-                  className="h-6 px-2 text-xs"
-                >
-                  <Redo2Icon data-icon="inline-start" />
-                  <span className="hidden sm:inline">Redo</span>
-                  {redoCount > 1 && (
-                    <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
-                      {redoCount}
-                    </span>
-                  )}
-                </Button>
-              </div>
-              {onVisualCheck && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={agentBusy || visualChecking}
-                  onClick={onVisualCheck}
-                  aria-label="Run visual self-correction check on diagram"
-                  title="Screenshot this board with the vision model and auto-fix overlapping labels, orphans, or hallucinated nodes"
-                  data-testid="kc-canvas-visual-check-btn"
-                  className="h-7 px-2 text-xs"
-                >
-                  <ScanEyeIcon data-icon="inline-start" />
-                  <span className="hidden md:inline">
-                    {visualChecking ? 'Checking…' : 'Visual Check'}
-                  </span>
                 </Button>
               )}
-              <div className="mx-0.5 h-4 w-px shrink-0 bg-border/80" aria-hidden="true" />
-            </>
+              {canRedoAgent && onRedoAgent && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  disabled={agentBusy}
+                  onClick={onRedoAgent}
+                  aria-label="Redo agent edit"
+                  title={redoLabel ? `Redo agent edit: ${redoLabel}` : 'Redo agent edit'}
+                  data-testid="kc-canvas-redo-agent-btn"
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                >
+                  <Redo2Icon className="size-3.5" aria-hidden="true" />
+                  {redoCount > 1 && <span className="sr-only">{redoCount}</span>}
+                </Button>
+              )}
+            </div>
           )}
-          {activeBoard && boards.length > 1 && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              onClick={() => void onDeleteBoard(activeBoard.board_uuid)}
-              aria-label={`Delete board ${activeBoard.title}`}
-              title={`Delete ${activeBoard.title}`}
-            >
-              <Trash2Icon />
-            </Button>
+
+          {visualChecking && (
+            <span className="inline-flex h-7 items-center gap-1.5 rounded-md bg-muted/60 px-2 text-xs text-muted-foreground">
+              <ScanEyeIcon className="size-3.5 animate-pulse text-primary" aria-hidden="true" />
+              <span>Checking…</span>
+            </span>
           )}
+
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 size="xs"
                 data-testid="kc-canvas-new-menu-btn"
                 aria-label="Create new board or chat"
-                className="h-7 px-2 text-xs font-medium"
+                className="h-7 gap-1 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
               >
-                <PlusIcon data-icon="inline-start" />
+                <PlusIcon className="size-3.5" aria-hidden="true" />
                 <span>New</span>
-                <ChevronDownIcon data-icon="inline-end" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-60">
@@ -703,20 +740,63 @@ export function CanvasBoardBar({
               </DropdownMenuGroup>
             </DropdownMenuContent>
           </DropdownMenu>
-          {projectId && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              asChild
-              title="Open Boards Dashboard"
-              aria-label="Open Boards Dashboard"
-            >
-              <Link to={`/projects/${projectId}/boards`}>
-                <LayoutGridIcon />
-              </Link>
-            </Button>
-          )}
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="More board options"
+                title="Board actions"
+                data-testid="kc-canvas-board-more-btn"
+                className="size-7 text-muted-foreground hover:text-foreground"
+              >
+                <MoreHorizontalIcon className="size-4" aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-56">
+              <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                {activeBoard?.title || 'Board Actions'}
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                {onVisualCheck && (
+                  <DropdownMenuItem
+                    disabled={agentBusy || visualChecking}
+                    onClick={onVisualCheck}
+                    data-testid="kc-canvas-visual-check-btn"
+                    className="gap-2 text-xs"
+                  >
+                    <ScanEyeIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>{visualChecking ? 'Running Visual Check…' : 'Visual Self-Check'}</span>
+                  </DropdownMenuItem>
+                )}
+                {projectId && (
+                  <DropdownMenuItem asChild className="gap-2 text-xs">
+                    <Link to={`/projects/${projectId}/boards`}>
+                      <LayoutGridIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <span>All Boards Studio</span>
+                    </Link>
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuGroup>
+              {activeBoard && boards.length > 1 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem
+                      onClick={() => void onDeleteBoard(activeBoard.board_uuid)}
+                      className="gap-2 text-xs text-destructive focus:text-destructive"
+                    >
+                      <Trash2Icon className="size-3.5" aria-hidden="true" />
+                      <span>Delete {activeBoard.title}</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       )}
 

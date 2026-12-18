@@ -278,6 +278,7 @@ export interface CanvasSessionState {
   cards: CanvasCard[]
   pending_questions?: DiscoveryQuestion[]
   visited_resources?: CanvasVisitedResource[]
+  checkpoint_message_uuids?: string[]
   pending_graph_updates?: {
     nodes?: Array<Record<string, unknown>>
     edges?: Array<Record<string, unknown>>

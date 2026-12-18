@@ -37,8 +37,17 @@ def _download_onnx_assets(repo_id: str, onnx_filename: str) -> tuple[str, str]:
     from huggingface_hub import hf_hub_download
 
     offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes"}
-    model_path = hf_hub_download(repo_id=repo_id, filename=onnx_filename, local_files_only=offline)
-    tokenizer_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json", local_files_only=offline)
+    # Try local HF cache first so restarts never make redundant HEAD requests to huggingface.co
+    # or emit unauthenticated HF_TOKEN warnings once weights are already cached on disk.
+    try:
+        model_path = hf_hub_download(repo_id=repo_id, filename=onnx_filename, local_files_only=True)
+        tokenizer_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json", local_files_only=True)
+        return model_path, tokenizer_path
+    except Exception:
+        if offline:
+            raise
+    model_path = hf_hub_download(repo_id=repo_id, filename=onnx_filename, local_files_only=False)
+    tokenizer_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json", local_files_only=False)
     return model_path, tokenizer_path
 
 

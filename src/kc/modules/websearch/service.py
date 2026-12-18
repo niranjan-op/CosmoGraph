@@ -1,11 +1,13 @@
-"""Managed (Vertex/Gemini Google Search) vs BYOK (SerpApi) web search routing, 24h search_cache,
-and quota metering (D019, D020, T095, T096)."""
+"""Managed (OpenRouter / Vertex Google Search) vs BYOK (SerpApi / OpenRouter) web search routing,
+24h search_cache, and quota metering (D019, D020, T095, T096)."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import re
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from google.genai import types as genai_types
@@ -31,7 +33,89 @@ from src.kc.modules.usage.service import (
 
 
 class WebSearchRestrictedError(PermissionError):
-    """Raised when web search is invoked in BYOK mode without a user-supplied SerpApi key."""
+    """Raised when web search is invoked without an enabled search provider or user key."""
+
+
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\((https?://[^\s)]+)\)")
+
+
+def is_openrouter_base_url(base_url: str | None) -> bool:
+    """Return True when `base_url` is unset (defaults to OpenRouter) or targets `openrouter.ai`."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return True
+    try:
+        host = (urlparse(raw).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def is_vertex_web_search_configured() -> bool:
+    return bool(
+        settings.google_genai_use_vertexai
+        and (
+            settings.vertex_api_key
+            or settings.google_api_key
+            or settings.gemini_api_key
+            or settings.google_cloud_project
+        )
+    )
+
+
+def is_openrouter_managed_web_search_configured() -> bool:
+    return bool(
+        settings.openrouter_web_search_enabled
+        and (settings.openrouter_api_key or "").strip()
+    )
+
+
+def is_byok_openrouter_web_search_available(
+    byok_api_key: str | None,
+    base_url: str | None = None,
+) -> bool:
+    return bool((byok_api_key or "").strip()) and is_openrouter_base_url(base_url)
+
+
+def resolve_web_search_source(
+    *,
+    mode: Literal["managed", "byok"] = "managed",
+    serp_api_key: str | None = None,
+    byok_api_key: str | None = None,
+    base_url: str | None = None,
+) -> Literal["serpapi", "openrouter", "vertex", "none"]:
+    """Determine which web search backend will execute for the given request credentials."""
+    if (serp_api_key or "").strip():
+        return "serpapi"
+    if mode == "byok":
+        return (
+            "openrouter"
+            if is_byok_openrouter_web_search_available(byok_api_key, base_url)
+            else "none"
+        )
+    if is_openrouter_managed_web_search_configured():
+        return "openrouter"
+    if is_vertex_web_search_configured():
+        return "vertex"
+    return "none"
+
+
+def is_web_search_available(
+    *,
+    mode: Literal["managed", "byok"] = "managed",
+    serp_api_key: str | None = None,
+    byok_api_key: str | None = None,
+    base_url: str | None = None,
+) -> bool:
+    return (
+        resolve_web_search_source(
+            mode=mode,
+            serp_api_key=serp_api_key,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+        )
+        != "none"
+    )
 
 
 def normalize_query_hash(source: str, query: str) -> tuple[str, str]:
@@ -215,6 +299,161 @@ async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, An
     return results, max(1, queries_executed)
 
 
+def _extract_openrouter_search_results(
+    payload: dict[str, Any],
+    *,
+    max_results: int = 5,
+) -> list[dict[str, Any]]:
+    """Normalize OpenRouter `url_citation` annotations (with markdown-link fallback) into search items."""
+    choices = payload.get("choices") or []
+    message = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+    if not isinstance(message, dict):
+        message = {}
+    content = str(message.get("content") or "")
+
+    annotations = message.get("annotations") or payload.get("annotations") or []
+    by_url: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def _add(url: str, title: str, snippet: str) -> None:
+        clean_url = url.strip().rstrip(".,;)")
+        if not clean_url.startswith(("http://", "https://")):
+            return
+        clean_title = title.strip()[:180] or clean_url
+        clean_snippet = " ".join(snippet.split()).strip()[:500]
+        if clean_url not in by_url:
+            order.append(clean_url)
+            by_url[clean_url] = {
+                "title": clean_title,
+                "url": clean_url,
+                "snippet": clean_snippet,
+            }
+        else:
+            existing = by_url[clean_url]
+            if len(clean_snippet) > len(existing["snippet"]):
+                existing["snippet"] = clean_snippet
+            if existing["title"] == clean_url and clean_title != clean_url:
+                existing["title"] = clean_title
+
+    if isinstance(annotations, list):
+        for ann in annotations:
+            if not isinstance(ann, dict):
+                continue
+            if ann.get("type") == "url_citation" and isinstance(ann.get("url_citation"), dict):
+                uc = ann["url_citation"]
+                _add(
+                    str(uc.get("url") or ""),
+                    str(uc.get("title") or ""),
+                    str(uc.get("content") or uc.get("snippet") or ""),
+                )
+            elif ann.get("url"):
+                _add(
+                    str(ann.get("url") or ""),
+                    str(ann.get("title") or ""),
+                    str(ann.get("content") or ann.get("snippet") or ""),
+                )
+
+    # Secondary: Perplexity-style `citations` array or inline markdown links when annotations are absent
+    if not order:
+        for m in _MARKDOWN_LINK_RE.finditer(content):
+            title, url = m.group(1), m.group(2)
+            start = max(0, m.start() - 120)
+            end = min(len(content), m.end() + 180)
+            excerpt = content[start:end]
+            _add(url, title, excerpt)
+
+    if not order and isinstance(payload.get("citations"), list):
+        for raw_url in payload["citations"]:
+            if isinstance(raw_url, str):
+                _add(raw_url, raw_url, content[:300])
+
+    return [by_url[u] for u in order[: max(1, max_results)]]
+
+
+async def _execute_openrouter_web_search(
+    query: str,
+    *,
+    api_key: str,
+    base_url: str | None = None,
+    model: str | None = None,
+    engine: str | None = None,
+    max_results: int | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, Any]]:
+    """Run OpenRouter built-in web search via `openrouter:web_search` server tool (with `plugins` fallback)."""
+    register_secret_for_redaction(api_key)
+    eff_base = (base_url or settings.openrouter_base_url or "https://openrouter.ai/api/v1").strip().rstrip("/")
+    endpoint = f"{eff_base}/chat/completions"
+    eff_model = (model or settings.openrouter_web_search_model or settings.chat_model).strip()
+    eff_engine = (engine or settings.openrouter_web_search_engine or "auto").strip().lower()
+    eff_max = max(1, min(10, int(max_results or settings.openrouter_web_search_max_results or 5)))
+
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Search the web for authoritative, current sources answering the query. "
+                "Return concise factual bullets with inline markdown links [Title](url) for each source."
+            ),
+        },
+        {"role": "user", "content": query},
+    ]
+    tool_params: dict[str, Any] = {"max_results": eff_max}
+    if eff_engine and eff_engine != "auto":
+        tool_params["engine"] = eff_engine
+    primary_body: dict[str, Any] = {
+        "model": eff_model,
+        "messages": messages,
+        "tools": [{"type": "openrouter:web_search", "parameters": tool_params}],
+        "max_tokens": 512,
+        "temperature": 0.0,
+    }
+    plugin_cfg: dict[str, Any] = {"id": "web", "max_results": eff_max}
+    if eff_engine and eff_engine != "auto":
+        plugin_cfg["engine"] = eff_engine
+    fallback_body: dict[str, Any] = {
+        "model": eff_model,
+        "messages": messages,
+        "plugins": [plugin_cfg],
+        "max_tokens": 512,
+        "temperature": 0.0,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": settings.app_public_url or "http://localhost:5173",
+        "X-Title": "CosmoGraph",
+    }
+
+    async with httpx.AsyncClient(timeout=25.0, transport=transport) as http:
+        resp = await http.post(endpoint, headers=headers, json=primary_body)
+        if resp.status_code in (400, 422):
+            resp = await http.post(endpoint, headers=headers, json=fallback_body)
+
+    payload: dict[str, Any] = {}
+    try:
+        parsed = resp.json()
+        if isinstance(parsed, dict):
+            payload = parsed
+    except ValueError:
+        payload = {}
+
+    if resp.status_code == 402:
+        raise RuntimeError(
+            "OpenRouter web search requires credits on the OpenRouter API key (insufficient credits)."
+        )
+    if resp.status_code >= 400:
+        err_obj = payload.get("error")
+        err_msg = (
+            str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+            if err_obj
+            else (resp.text[:200] or resp.reason_phrase or "Request failed")
+        )
+        raise RuntimeError(f"OpenRouter web search HTTP {resp.status_code}: {scrub_secrets(err_msg)}")
+
+    return _extract_openrouter_search_results(payload, max_results=eff_max)
+
+
 async def route_and_execute_web_search(
     session: AsyncSession,
     *,
@@ -223,21 +462,27 @@ async def route_and_execute_web_search(
     query: str,
     mode: Literal["managed", "byok"] = "managed",
     serp_api_key: str | None = None,
+    byok_api_key: str | None = None,
+    base_url: str | None = None,
+    openrouter_model: str | None = None,
     search_limits_override: dict[str, int | None] | None = None,
     run_searches_used: int = 0,
     run_search_budget: int | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Execute a web search following D019/D020 routing and billing rules (T095, T096):
+    """Execute a web search following routing and billing rules:
     1. Enforces per-run `run_search_budget` if provided.
     2. If the user's request-scoped `serp_api_key` (`X-SerpApi-Key`) is present (in either
        `managed` or `byok` mode), routes via SerpApi subject to optional user-configured
-       `search_limits` (no upper ceiling; `None` means uncapped) and 24h cache.
-       SerpApi keys are never loaded from server `.env`.
-    3. Else if `mode == 'byok'`, refuses search (`WebSearchRestrictedError`) — managed Vertex
-       search is never billed on behalf of a BYOK session.
-    4. Else (`mode == 'managed'`), routes via Vertex/Gemini grounded search with 24h cache
-       and `web_search` daily/global metering (`15/user/day`, `150/global/day`).
+       `search_limits` and 24h cache. SerpApi keys are never loaded from server `.env`.
+    3. Else if `mode == 'byok'`:
+       - If an OpenRouter BYOK key is supplied (`base_url` unset or `openrouter.ai`), routes via
+         OpenRouter built-in web search billed to the user's OpenRouter key (24h cached, no managed quota).
+       - Otherwise refuses search (`WebSearchRestrictedError`).
+    4. Else (`mode == 'managed'`):
+       - If `OPENROUTER_WEB_SEARCH_ENABLED=true` and `OPENROUTER_API_KEY` is set, routes via
+         OpenRouter built-in web search with 24h cache and `web_search` daily/global metering.
+       - Otherwise routes via Vertex/Gemini grounded search with 24h cache and `web_search` metering.
     """
     if run_search_budget is not None and run_searches_used >= run_search_budget:
         raise QuotaExceededError(
@@ -317,9 +562,98 @@ async def route_and_execute_web_search(
         }
 
     if mode == "byok":
+        clean_byok = (byok_api_key or "").strip()
+        if is_byok_openrouter_web_search_available(clean_byok, base_url):
+            register_secret_for_redaction(clean_byok)
+            q_hash, norm_q = normalize_query_hash("openrouter", query)
+            cached = await get_cached_search(session, q_hash)
+            if cached is not None:
+                return {
+                    "source": "openrouter",
+                    "cached": True,
+                    "results": cached,
+                    "queries_metered": 0,
+                }
+            results = await _execute_openrouter_web_search(
+                norm_q,
+                api_key=clean_byok,
+                base_url=base_url,
+                model=openrouter_model,
+                transport=transport,
+            )
+            if results:
+                await store_cached_search(
+                    session,
+                    query_hash=q_hash,
+                    source="openrouter",
+                    query=norm_q,
+                    results=results,
+                )
+                if hasattr(session, "commit"):
+                    await session.commit()
+            return {
+                "source": "openrouter",
+                "cached": False,
+                "results": results,
+                "queries_metered": 0,
+            }
         raise WebSearchRestrictedError(
-            "Web search in BYOK mode requires a user-supplied X-SerpApi-Key header."
+            "Web search in BYOK mode requires an OpenRouter API key (with credits) or a user-supplied X-SerpApi-Key header."
         )
+
+    # Managed OpenRouter built-in web search (when explicitly enabled in env)
+    if is_openrouter_managed_web_search_configured():
+        q_hash, norm_q = normalize_query_hash("openrouter", query)
+        cached = await get_cached_search(session, q_hash)
+        if cached is not None:
+            return {
+                "source": "openrouter",
+                "cached": True,
+                "results": cached,
+                "queries_metered": 0,
+            }
+
+        usage_ev_uuid = await check_and_consume_quota(
+            session,
+            user_uuid=str(user_uuid),
+            project_uuid=project_uuid,
+            kind="web_search",
+            amount=1,
+            user_limit=settings.user_daily_web_searches,
+        )
+        if hasattr(session, "commit"):
+            await session.commit()
+        try:
+            results = await _execute_openrouter_web_search(
+                norm_q,
+                api_key=(settings.openrouter_api_key or "").strip(),
+                base_url=settings.openrouter_base_url,
+                model=openrouter_model,
+                transport=transport,
+            )
+        except Exception:
+            if usage_ev_uuid is not None:
+                await refund_usage_event(session, usage_ev_uuid)
+                if hasattr(session, "commit"):
+                    await session.commit()
+            raise
+
+        if results:
+            await store_cached_search(
+                session,
+                query_hash=q_hash,
+                source="openrouter",
+                query=norm_q,
+                results=results,
+            )
+            if hasattr(session, "commit"):
+                await session.commit()
+        return {
+            "source": "openrouter",
+            "cached": False,
+            "results": results,
+            "queries_metered": 1,
+        }
 
     # Managed Vertex/Gemini grounded search
     q_hash, norm_q = normalize_query_hash("vertex", query)

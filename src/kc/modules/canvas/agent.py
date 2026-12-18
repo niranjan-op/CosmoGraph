@@ -7,6 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from sqlalchemy import text
@@ -518,6 +519,72 @@ async def _persist_board_memory_if_changed(
         return None
 
 
+def _build_turn_checkpoint(
+    *,
+    human_uuid: str,
+    convo_uuid: str,
+    active_phase: CanvasPhase,
+    target_board_uuid: str | None,
+    boards: list[dict[str, Any]],
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Capture a compact pre-turn snapshot so Rewind can undo canvas & session edits across reloads."""
+    board_snapshots: dict[str, dict[str, Any]] = {}
+    board_uuids_before: list[str] = []
+    for b in boards:
+        b_id = str(b.get("board_uuid") or "")
+        if not b_id:
+            continue
+        board_uuids_before.append(b_id)
+        raw_scene = b.get("scene_json")
+        compact_scene: dict[str, Any] | None = None
+        if isinstance(raw_scene, dict):
+            raw_els = raw_scene.get("elements")
+            if isinstance(raw_els, list) and len(raw_els) <= 500:
+                candidate = {
+                    "elements": raw_els,
+                    "appState": raw_scene.get("appState")
+                    if isinstance(raw_scene.get("appState"), dict)
+                    else {},
+                }
+                if len(json.dumps(candidate, default=str)) <= 160_000:
+                    compact_scene = candidate
+        board_snapshots[b_id] = {
+            "phase": str(b.get("phase") or "inception"),
+            "title": str(b.get("title") or "Untitled Board"),
+            "diagram_kind": str(b.get("diagram_kind") or "flowchart"),
+            "semantic_index_json": json.loads(
+                json.dumps(b.get("semantic_index_json") or {}, default=str)
+            ),
+            "scene_json": compact_scene,
+            "memory_summary": str(b.get("memory_summary") or ""),
+            "user_memory_notes": str(b.get("user_memory_notes") or ""),
+        }
+    return {
+        "human_message_uuid": human_uuid,
+        "convo_uuid": convo_uuid,
+        "created_at": datetime.now(UTC).isoformat(),
+        "phase": active_phase,
+        "active_board_uuid": target_board_uuid,
+        "board_uuids": board_uuids_before,
+        "boards": board_snapshots,
+        "state_snapshot": json.loads(
+            json.dumps(
+                {
+                    "phase_ready": bool(state.get("phase_ready", False)),
+                    "vault_ready": bool(state.get("vault_ready", False)),
+                    "features": state.get("features") or [],
+                    "cards": state.get("cards") or [],
+                    "pending_questions": state.get("pending_questions") or [],
+                    "dossier": state.get("dossier"),
+                    "pending_graph_updates": state.get("pending_graph_updates"),
+                },
+                default=str,
+            )
+        ),
+    }
+
+
 async def run_canvas_turn(
     *,
     session: AsyncSession,
@@ -654,6 +721,22 @@ async def run_canvas_turn(
 
     human_uuid = str(uuid.uuid4())
     ai_uuid = str(turn_id) if turn_id else str(uuid.uuid4())
+
+    existing_checkpoints = [
+        dict(cp)
+        for cp in (state.get("turn_checkpoints") or [])
+        if isinstance(cp, dict) and cp.get("human_message_uuid")
+    ]
+    pre_turn_checkpoint = _build_turn_checkpoint(
+        human_uuid=human_uuid,
+        convo_uuid=resolved_convo_uuid,
+        active_phase=active_phase,
+        target_board_uuid=target_board_uuid,
+        boards=boards,
+        state=state,
+    )
+    state["turn_checkpoints"] = (existing_checkpoints + [pre_turn_checkpoint])[-15:]
+
     # Clear pending_questions and auto-resolve stale open analogy/tradeoff cards in Postgres immediately
     # before starting the LLM call so refreshing mid-turn or after answering never brings them back.
     state["pending_questions"] = []

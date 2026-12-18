@@ -196,6 +196,8 @@ export function WorkspaceSettingsDialog({
 
   const usageSummary = externalUsageSummary ?? localUsageSummary
   const vertexSearchEnabled = Boolean(usageSummary?.web_search_status?.vertex_enabled)
+  const openrouterSearchEnabled = Boolean(usageSummary?.web_search_status?.openrouter_enabled)
+  const managedWebSearchEnabled = vertexSearchEnabled || openrouterSearchEnabled
 
   // Resolve capacity from explicit prop or cached workspaceStore project record
   const resolvedCapacity: WorkspaceCapacityInfo | null = (() => {
@@ -206,7 +208,9 @@ export function WorkspaceSettingsDialog({
     if (!match) return null
     return {
       role: match.role,
-      membersCount: 1 + (match.invites?.length ?? 0),
+      membersCount:
+        (match.member_count ?? 1) +
+        (match.pending_invite_count ?? match.invites?.length ?? 0),
       maxMembers: match.max_members,
       docsCount: cached.documents.filter((d) => d.project_uuid === projectId).length,
       maxDocs: match.max_docs,
@@ -581,10 +585,18 @@ export function WorkspaceSettingsDialog({
                   <Button
                     type="submit"
                     size="sm"
-                    disabled={savingGeneral || !settingsNameDraft.trim()}
+                    disabled={
+                      savingGeneral ||
+                      !settingsNameDraft.trim() ||
+                      resolvedCapacity?.role === 'view'
+                    }
                     className="text-sm font-medium"
                   >
-                    {savingGeneral ? 'Saving…' : 'Save Changes'}
+                    {resolvedCapacity?.role === 'view'
+                      ? 'Read-Only (Viewer)'
+                      : savingGeneral
+                        ? 'Saving…'
+                        : 'Save Changes'}
                   </Button>
                 </div>
               </form>
@@ -646,8 +658,8 @@ export function WorkspaceSettingsDialog({
             {/* Section 3: Optional Appearance (Project Workspace only) */}
             {appearanceSection}
 
-            {/* Section 4: Delete Workspace */}
-            {projectId && idToken && (
+            {/* Section 4: Delete Workspace (Owner-only) */}
+            {projectId && idToken && (!resolvedCapacity || resolvedCapacity.role === 'owner') && (
               <div className="flex flex-col gap-3.5 border-t border-border pt-5">
                 <div className="flex flex-col gap-4 rounded-xl border border-destructive/45 bg-destructive/8 p-4">
                   <div className="flex flex-col gap-1">
@@ -1077,9 +1089,9 @@ export function WorkspaceSettingsDialog({
                 <li>
                   {savedSerpKeyPresent
                     ? 'Your personal SerpApi key saved locally in this browser powers Web Search, Discovery Canvas research, and Deep Research.'
-                    : vertexSearchEnabled
-                      ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded searches per user per day. Add a personal SerpApi key in Search & Keys to use your own quota.`
-                      : 'Add a personal SerpApi key in Search & Keys to enable live Web Search.'}
+                    : managedWebSearchEnabled
+                      ? `Managed web search (${openrouterSearchEnabled ? 'OpenRouter built-in' : 'Vertex grounded'}) includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} searches per user per day. Add a personal SerpApi key in Search & Keys to use your own quota.`
+                      : 'Add a personal SerpApi key — or switch to BYOK with an OpenRouter key (with credits) — in Search & Keys to enable live Web Search.'}
                 </li>
                 <li>
                   Deep Research managed quota is{' '}

@@ -85,6 +85,8 @@ export interface WorkspaceProject {
   created_at: string
   doc_count?: number
   convo_count?: number
+  member_count?: number
+  pending_invite_count?: number
   invites: ProjectInviteRecord[]
   /** Standing notes the agent reads in every conversation of this project. */
   memory?: string
@@ -829,6 +831,8 @@ function mapApiProjectToWorkspace(
     created_at: row.created_at || existing?.created_at || new Date().toISOString(),
     doc_count: row.doc_count ?? existing?.doc_count,
     convo_count: row.convo_count ?? existing?.convo_count,
+    member_count: row.member_count ?? existing?.member_count,
+    pending_invite_count: row.pending_invite_count ?? existing?.pending_invite_count,
     invites: (row.invites || []).map((inv) => ({
       invite_uuid: inv.invite_uuid,
       project_uuid: inv.project_uuid,

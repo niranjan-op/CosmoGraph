@@ -42,12 +42,14 @@ export interface UserProfileSettingsProps {
   theme: 'light' | 'dark'
   idToken: string | null
   active: boolean
+  onProfileSaved?: (profile: UserProfile) => void
 }
 
 export function UserProfileSettings({
   theme,
   idToken,
   active,
+  onProfileSaved,
 }: UserProfileSettingsProps): React.ReactElement {
   const [saving, setSaving] = useState(false)
   const [clearing, setClearing] = useState(false)
@@ -198,6 +200,7 @@ export function UserProfileSettings({
       setInterestInput('')
       setExpertise(saved.expertise ?? [])
       setStatusMessage({ kind: 'ok', text: 'Profile saved.' })
+      onProfileSaved?.(saved)
     } catch (err) {
       setStatusMessage({
         kind: 'err',

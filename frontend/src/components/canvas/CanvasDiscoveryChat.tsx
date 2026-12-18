@@ -19,6 +19,8 @@ import {
   PanelRightCloseIcon,
   PaperclipIcon,
   QuoteIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
   SlidersHorizontalIcon,
   SquareIcon,
   Trash2Icon,
@@ -29,6 +31,8 @@ import {
 import { VisitedResourcesPane } from '../shared/VisitedResourcesPane'
 import type { VisitedResourceItem } from '@/lib/workspaceStore'
 import { AgentMarkdown } from '../chat/AgentMarkdown'
+import { ConfirmDialog } from '../shared/ConfirmDialog'
+import { CopyButton } from '../shared/CopyButton'
 import { GraphLoader } from '../shared/GraphLoader'
 import type { StagedAttachment } from '../chat/ChatComposer'
 import {
@@ -186,6 +190,15 @@ export interface CanvasDiscoveryChatProps {
   onSelectThread?: (thread: CanvasThreadSummary) => void
   onCreateThread?: (opts?: { boardUuid?: string | null }) => void
   onDeleteThread?: (convoUuid: string) => void
+  rewinding?: boolean
+  rewindNotice?: string | null
+  onDismissRewindNotice?: () => void
+  checkpointMessageUuids?: string[]
+  onRewindMessage?: (messageUuid: string) => void
+  onRetryTurn?: (humanMessageUuid: string | null, promptText: string) => void
+  actionError?: string | null
+  onDismissActionError?: () => void
+  lastTurnPrompt?: string
 }
 
 export function CanvasDiscoveryChat({
@@ -253,6 +266,15 @@ export function CanvasDiscoveryChat({
   onSelectThread,
   onCreateThread,
   onDeleteThread,
+  rewinding = false,
+  rewindNotice = null,
+  onDismissRewindNotice,
+  checkpointMessageUuids = [],
+  onRewindMessage,
+  onRetryTurn,
+  actionError = null,
+  onDismissActionError,
+  lastTurnPrompt = '',
 }: CanvasDiscoveryChatProps): React.ReactElement {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [checklistOpen, setChecklistOpen] = useState(false)
@@ -261,6 +283,13 @@ export function CanvasDiscoveryChat({
   const [userNotesDraft, setUserNotesDraft] = useState('')
   const [boardMemoryDraft, setBoardMemoryDraft] = useState('')
   const [savingBoardMemory, setSavingBoardMemory] = useState(false)
+  const [rewindCandidate, setRewindCandidate] = useState<{
+    messageUuid: string
+    preview: string
+    hasBoardCheckpoint: boolean
+  } | null>(null)
+
+  const checkpointSet = new Set(checkpointMessageUuids)
 
   const agreedCount = features.filter((f) => f.status === 'agreed').length
   const openCount = features.filter((f) => f.status === 'open').length
@@ -327,285 +356,270 @@ export function CanvasDiscoveryChat({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-card/95 text-foreground">
-      {/* Phase & Collapsible Feature Checklist Header */}
+      {/* Compact Unified Side Panel Header */}
       <Collapsible
         open={checklistOpen}
         onOpenChange={setChecklistOpen}
-        className="shrink-0 border-b border-border/80 bg-sidebar px-3.5 py-2.5 text-sidebar-foreground"
+        className="shrink-0 border-b border-border/80 bg-sidebar/90 text-sidebar-foreground"
       >
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <Badge variant="outline" className="h-auto px-2 py-0.5 text-[13px] font-medium">
-                {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
-              </Badge>
-              {features.length > 0 && rightView === 'chat' && (
-                <CollapsibleTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 gap-1 px-2 text-[13px] font-medium"
-                  >
-                    <ListChecksIcon data-icon="inline-start" />
-                    <span>
-                      {agreedCount}/{features.length} agreed
-                      {openCount > 0 ? ` · ${openCount} open` : ''}
-                    </span>
-                    {checklistOpen ? (
-                      <ChevronDownIcon data-icon="inline-end" />
-                    ) : (
-                      <ChevronRightIcon data-icon="inline-end" />
-                    )}
-                  </Button>
-                </CollapsibleTrigger>
+        <div className="flex h-11 items-center justify-between gap-2 px-3">
+          <div
+            role="tablist"
+            aria-label="Discovery side pane view"
+            className="inline-flex min-w-0 items-center gap-0.5 rounded-lg bg-muted/55 p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightView === 'chat'}
+              data-testid="kc-canvas-pane-tab-chat"
+              onClick={() => setRightView('chat')}
+              className={
+                rightView === 'chat'
+                  ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs ring-1 ring-border/60'
+                  : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground'
+              }
+            >
+              <MessageSquareIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Chat</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightView === 'questions'}
+              aria-label={
+                openQuestionCount > 0
+                  ? `Questions (${openQuestionCount} open)`
+                  : 'Questions'
+              }
+              data-testid="kc-canvas-pane-tab-questions"
+              onClick={() => setRightView('questions')}
+              className={
+                rightView === 'questions'
+                  ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs ring-1 ring-border/60'
+                  : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground'
+              }
+            >
+              <HelpCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Questions</span>
+              {openQuestionCount > 0 && (
+                <span
+                  data-testid="kc-canvas-questions-badge"
+                  className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums"
+                >
+                  {openQuestionCount}
+                </span>
               )}
-            </div>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightView === 'referred'}
+              data-testid="kc-canvas-pane-tab-referred"
+              onClick={() => setRightView('referred')}
+              className={
+                rightView === 'referred'
+                  ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs ring-1 ring-border/60'
+                  : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:text-foreground'
+              }
+            >
+              <CompassIcon className="size-3.5 shrink-0" aria-hidden="true" />
+              <span>Sources</span>
+              {visitedResources.length > 0 && (
+                <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                  {visitedResources.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            {features.length > 0 && rightView === 'chat' && (
+              <CollapsibleTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  title={`${agreedCount}/${features.length} features agreed${openCount > 0 ? `, ${openCount} open` : ''}`}
+                  className="h-7 gap-1 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                >
+                  <ListChecksIcon className="size-3.5" aria-hidden="true" />
+                  <span className="font-mono text-[11px] tabular-nums">
+                    {agreedCount}/{features.length}
+                  </span>
+                  {checklistOpen ? (
+                    <ChevronDownIcon className="size-3" aria-hidden="true" />
+                  ) : (
+                    <ChevronRightIcon className="size-3" aria-hidden="true" />
+                  )}
+                </Button>
+              </CollapsibleTrigger>
+            )}
 
             {onCollapseChat && (
               <Button
                 type="button"
-                variant="outline"
-                size="icon"
+                variant="ghost"
+                size="icon-sm"
                 onClick={onCollapseChat}
                 aria-label="Collapse chat panel"
                 title="Collapse chat panel"
                 data-testid="kc-canvas-collapse-chat-btn"
-                className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
+                className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
               >
                 <PanelRightCloseIcon className="size-4" aria-hidden="true" />
               </Button>
             )}
           </div>
-
-          <div className="flex items-center">
-            <div
-              role="tablist"
-              aria-label="Discovery side pane view"
-              className="inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border/80 bg-muted/60 p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightView === 'chat'}
-                data-testid="kc-canvas-pane-tab-chat"
-                onClick={() => setRightView('chat')}
-                className={
-                  rightView === 'chat'
-                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
-                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
-                }
-              >
-                <MessageSquareIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>Chat</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightView === 'questions'}
-                aria-label={
-                  openQuestionCount > 0
-                    ? `Questions (${openQuestionCount} open)`
-                    : 'Questions'
-                }
-                data-testid="kc-canvas-pane-tab-questions"
-                onClick={() => setRightView('questions')}
-                className={
-                  rightView === 'questions'
-                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
-                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
-                }
-              >
-                <HelpCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>Questions</span>
-                {openQuestionCount > 0 ? (
-                  <span
-                    data-testid="kc-canvas-questions-badge"
-                    className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums"
-                  >
-                    {openQuestionCount}
-                  </span>
-                ) : (
-                  <span className="text-xs opacity-65 tabular-nums">0</span>
-                )}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightView === 'referred'}
-                data-testid="kc-canvas-pane-tab-referred"
-                onClick={() => setRightView('referred')}
-                className={
-                  rightView === 'referred'
-                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
-                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
-                }
-              >
-                <CompassIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>Referred</span>
-                <span className="text-xs opacity-75 tabular-nums">
-                  {visitedResources.length}
-                </span>
-              </button>
-            </div>
-          </div>
         </div>
 
-        {/* Board Chat Thread Switcher & 1-Click New Chat Row */}
+        {/* Slim Contextual Thread Strip (only in Chat tab) */}
         {rightView === 'chat' && (onSelectThread || onCreateThread) && (
-          <>
-            <Separator className="my-2 opacity-70" />
-            <div className="flex items-center justify-between gap-2">
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    disabled={sending || creatingThread}
-                    data-testid="kc-canvas-thread-switcher"
-                    aria-label={`Switch chat thread (${displayedThreadTitle})`}
-                    className="h-7 min-w-0 flex-1 justify-between gap-1.5 px-2 text-xs font-medium"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <MessageSquareIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                      <span className="truncate text-foreground">{displayedThreadTitle}</span>
-                      <Badge
-                        variant="secondary"
-                        className="h-4 shrink-0 px-1.5 text-[10px] font-normal tabular-nums"
-                      >
-                        {isCurrentThreadBoardScoped ? 'Board' : 'Session'}
-                        {threads.length > 1 ? ` · ${threads.length}` : ''}
-                      </Badge>
-                    </span>
-                    <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  data-workspace-theme={theme}
-                  align="start"
-                  className="w-72"
-                >
-                  {boardScopedThreads.length > 0 && (
-                    <>
-                      <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
-                        On {activeBoardTitle || 'this board'} ({boardScopedThreads.length})
-                      </DropdownMenuLabel>
-                      <DropdownMenuGroup className="max-h-44 overflow-y-auto">
-                        {boardScopedThreads.map((t) => {
-                          const isActive = t.convo_uuid === activeConvoUuid
-                          return (
-                            <DropdownMenuItem
-                              key={t.convo_uuid}
-                              onClick={() => onSelectThread?.(t)}
-                              className="flex items-center justify-between gap-2 text-xs"
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                {isActive ? (
-                                  <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                                ) : (
-                                  <span className="size-3.5 shrink-0" aria-hidden="true" />
-                                )}
-                                <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
-                                  {t.title}
-                                </span>
-                              </span>
-                              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
-                                {t.message_count}
-                              </Badge>
-                            </DropdownMenuItem>
-                          )
-                        })}
-                      </DropdownMenuGroup>
-                      <DropdownMenuSeparator />
-                    </>
-                  )}
-                  {otherThreads.length > 0 && (
-                    <>
-                      <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
-                        {boardScopedThreads.length > 0 ? 'Session & other boards' : `Session threads (${otherThreads.length})`}
-                      </DropdownMenuLabel>
-                      <DropdownMenuGroup className="max-h-44 overflow-y-auto">
-                        {otherThreads.map((t) => {
-                          const isActive = t.convo_uuid === activeConvoUuid
-                          return (
-                            <DropdownMenuItem
-                              key={t.convo_uuid}
-                              onClick={() => onSelectThread?.(t)}
-                              className="flex items-center justify-between gap-2 text-xs"
-                            >
-                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                                {isActive ? (
-                                  <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                                ) : (
-                                  <span className="size-3.5 shrink-0" aria-hidden="true" />
-                                )}
-                                <span className="flex min-w-0 flex-col">
-                                  <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
-                                    {t.title}
-                                  </span>
-                                  <span className="truncate text-[10px] text-muted-foreground">
-                                    {t.board_title ? `Board: ${t.board_title}` : 'All boards in session'}
-                                  </span>
-                                </span>
-                              </span>
-                              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
-                                {t.message_count}
-                              </Badge>
-                            </DropdownMenuItem>
-                          )
-                        })}
-                      </DropdownMenuGroup>
-                    </>
-                  )}
-                  {onCreateThread && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuGroup>
-                        {activeBoardUuid && (
-                          <DropdownMenuItem
-                            data-testid="kc-canvas-menu-new-board-thread"
-                            onClick={() => onCreateThread({ boardUuid: activeBoardUuid })}
-                            className="gap-2 text-xs font-medium text-primary"
-                          >
-                            <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
-                            <span>New chat on {activeBoardTitle || 'this board'}</span>
-                          </DropdownMenuItem>
-                        )}
-                        <DropdownMenuItem
-                          data-testid="kc-canvas-menu-new-session-thread"
-                          onClick={() => onCreateThread({ boardUuid: null })}
-                          className="gap-2 text-xs"
-                        >
-                          <LayersIcon className="size-3.5" aria-hidden="true" />
-                          <span>New chat across all boards</span>
-                        </DropdownMenuItem>
-                      </DropdownMenuGroup>
-                    </>
-                  )}
-                  {onDeleteThread && activeConvoUuid && threads.length > 1 && (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuGroup>
-                        <DropdownMenuItem
-                          data-testid="kc-canvas-menu-delete-thread"
-                          onClick={() => onDeleteThread(activeConvoUuid)}
-                          className="gap-2 text-xs text-destructive focus:text-destructive"
-                        >
-                          <Trash2Icon className="size-3.5" aria-hidden="true" />
-                          <span>Delete current chat thread</span>
-                        </DropdownMenuItem>
-                      </DropdownMenuGroup>
-                    </>
-                  )}
-                </DropdownMenuContent>
-              </DropdownMenu>
-
-              {onSaveBoardMemory && activeBoardUuid && (
+          <div className="flex h-9 items-center justify-between gap-1.5 border-t border-border/50 bg-muted/20 px-2.5">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
+                  disabled={sending || creatingThread}
+                  data-testid="kc-canvas-thread-switcher"
+                  aria-label={`Switch chat thread (${displayedThreadTitle})`}
+                  className="h-7 min-w-0 flex-1 justify-start gap-1.5 px-2 text-xs font-medium text-foreground/90"
+                >
+                  <span className="truncate">{displayedThreadTitle}</span>
+                  <span className="sr-only">
+                    {isCurrentThreadBoardScoped ? 'Board thread' : 'Session thread'}
+                  </span>
+                  <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                data-workspace-theme={theme}
+                align="start"
+                className="w-72"
+              >
+                {boardScopedThreads.length > 0 && (
+                  <>
+                    <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                      On {activeBoardTitle || 'this board'} ({boardScopedThreads.length})
+                    </DropdownMenuLabel>
+                    <DropdownMenuGroup className="max-h-44 overflow-y-auto">
+                      {boardScopedThreads.map((t) => {
+                        const isActive = t.convo_uuid === activeConvoUuid
+                        return (
+                          <DropdownMenuItem
+                            key={t.convo_uuid}
+                            onClick={() => onSelectThread?.(t)}
+                            className="flex items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              {isActive ? (
+                                <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                              ) : (
+                                <span className="size-3.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
+                                {t.title}
+                              </span>
+                            </span>
+                            <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                              {t.message_count}
+                            </Badge>
+                          </DropdownMenuItem>
+                        )
+                      })}
+                    </DropdownMenuGroup>
+                    <DropdownMenuSeparator />
+                  </>
+                )}
+                {otherThreads.length > 0 && (
+                  <>
+                    <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                      {boardScopedThreads.length > 0 ? 'Session & other boards' : `Session threads (${otherThreads.length})`}
+                    </DropdownMenuLabel>
+                    <DropdownMenuGroup className="max-h-44 overflow-y-auto">
+                      {otherThreads.map((t) => {
+                        const isActive = t.convo_uuid === activeConvoUuid
+                        return (
+                          <DropdownMenuItem
+                            key={t.convo_uuid}
+                            onClick={() => onSelectThread?.(t)}
+                            className="flex items-center justify-between gap-2 text-xs"
+                          >
+                            <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                              {isActive ? (
+                                <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                              ) : (
+                                <span className="size-3.5 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="flex min-w-0 flex-col">
+                                <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
+                                  {t.title}
+                                </span>
+                                <span className="truncate text-[10px] text-muted-foreground">
+                                  {t.board_title ? `Board: ${t.board_title}` : 'All boards in session'}
+                                </span>
+                              </span>
+                            </span>
+                            <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                              {t.message_count}
+                            </Badge>
+                          </DropdownMenuItem>
+                        )
+                      })}
+                    </DropdownMenuGroup>
+                  </>
+                )}
+                {onCreateThread && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuGroup>
+                      {activeBoardUuid && (
+                        <DropdownMenuItem
+                          data-testid="kc-canvas-menu-new-board-thread"
+                          onClick={() => onCreateThread({ boardUuid: activeBoardUuid })}
+                          className="gap-2 text-xs font-medium text-primary"
+                        >
+                          <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
+                          <span>New chat on {activeBoardTitle || 'this board'}</span>
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem
+                        data-testid="kc-canvas-menu-new-session-thread"
+                        onClick={() => onCreateThread({ boardUuid: null })}
+                        className="gap-2 text-xs"
+                      >
+                        <LayersIcon className="size-3.5" aria-hidden="true" />
+                        <span>New chat across all boards</span>
+                      </DropdownMenuItem>
+                    </DropdownMenuGroup>
+                  </>
+                )}
+                {onDeleteThread && activeConvoUuid && threads.length > 1 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuGroup>
+                      <DropdownMenuItem
+                        data-testid="kc-canvas-menu-delete-thread"
+                        onClick={() => onDeleteThread(activeConvoUuid)}
+                        className="gap-2 text-xs text-destructive focus:text-destructive"
+                      >
+                        <Trash2Icon className="size-3.5" aria-hidden="true" />
+                        <span>Delete current chat thread</span>
+                      </DropdownMenuItem>
+                    </DropdownMenuGroup>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              {onSaveBoardMemory && activeBoardUuid && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
                   disabled={sending}
                   onClick={() => {
                     setUserNotesDraft(activeBoardUserNotes || '')
@@ -617,16 +631,15 @@ export function CanvasDiscoveryChat({
                   title={
                     hasBoardMemoryContent
                       ? `Board memory active for ${activeBoardTitle || 'this board'} — click to view or edit`
-                      : `Add persistent context for ${activeBoardTitle || 'this board'}`
+                      : `Add persistent notes for ${activeBoardTitle || 'this board'}`
                   }
-                  className="relative h-7 shrink-0 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                  className="relative size-7 text-muted-foreground hover:text-foreground"
                 >
-                  <NotebookTextIcon data-icon="inline-start" />
-                  <span className="hidden sm:inline">Memory</span>
+                  <NotebookTextIcon className="size-3.5" aria-hidden="true" />
                   {hasBoardMemoryContent && (
                     <span
                       aria-hidden="true"
-                      className="size-1.5 rounded-full bg-primary"
+                      className="absolute top-1 right-1 size-1.5 rounded-full bg-primary"
                     />
                   )}
                 </Button>
@@ -635,8 +648,8 @@ export function CanvasDiscoveryChat({
               {onCreateThread && (
                 <Button
                   type="button"
-                  variant="outline"
-                  size="xs"
+                  variant="ghost"
+                  size="icon-xs"
                   disabled={sending || creatingThread}
                   onClick={() => onCreateThread({ boardUuid: activeBoardUuid })}
                   data-testid="kc-canvas-new-thread-btn"
@@ -645,18 +658,18 @@ export function CanvasDiscoveryChat({
                       ? `New chat on ${activeBoardTitle}`
                       : 'New chat on current board'
                   }
-                  className="h-7 shrink-0 px-2.5 text-xs font-medium"
+                  title="New chat thread"
+                  className="size-7 text-muted-foreground hover:text-foreground"
                 >
                   {creatingThread ? (
-                    <Spinner data-icon="inline-start" />
+                    <Spinner className="size-3.5" />
                   ) : (
-                    <MessageSquarePlusIcon data-icon="inline-start" />
+                    <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
                   )}
-                  <span>New chat</span>
                 </Button>
               )}
             </div>
-          </>
+          </div>
         )}
 
         <Dialog open={boardMemoryOpen} onOpenChange={setBoardMemoryOpen}>
@@ -832,18 +845,34 @@ export function CanvasDiscoveryChat({
         <MessageScroller className="min-h-0 flex-1">
           <MessageScrollerViewport className="px-3.5 py-3">
             <MessageScrollerContent className="gap-4">
-              {messages.map((msg) => {
+              {messages.map((msg, msgIdx) => {
                 const isHuman = msg.type === 'human'
                 const attachedCards = cardsByMessage.get(msg.message_uuid) || []
                 if (!isHuman && msg.status === 'streaming' && !msg.content) {
                   return null
                 }
+                const prevHuman = (() => {
+                  for (let j = msgIdx - 1; j >= 0; j -= 1) {
+                    if (messages[j].type === 'human') return messages[j]
+                  }
+                  return null
+                })()
+                const isFailedOrCancelled = !isHuman && (msg.status === 'failed' || msg.status === 'cancelled')
+                const isOrphanLastHuman = isHuman && msgIdx === messages.length - 1 && !sending
+                const canRewindThis =
+                  isHuman &&
+                  Boolean(onRewindMessage) &&
+                  !sending &&
+                  !rewinding &&
+                  !msg.message_uuid.startsWith('temp-')
+                const hasBoardCheckpoint = checkpointSet.has(msg.message_uuid)
+
                 return (
                   <MessageScrollerItem
                     key={msg.message_uuid}
                     messageId={msg.message_uuid}
                     scrollAnchor={isHuman}
-                    className="flex flex-col gap-2"
+                    className="group/msg flex flex-col gap-2"
                   >
                     <Message align={isHuman ? 'end' : 'start'}>
                       <MessageContent>
@@ -851,6 +880,7 @@ export function CanvasDiscoveryChat({
                           (() => {
                             const parsed = parseAnsweredQuestionsMessage(msg.content)
                             const hasQa = parsed.answeredQuestions.length > 0
+                            const previewText = parsed.plainBody || msg.content
                             return (
                               <div className="flex flex-col items-end gap-1.5">
                                 {parsed.quotedLabels.length > 0 && (
@@ -877,20 +907,163 @@ export function CanvasDiscoveryChat({
                                   <Bubble variant="secondary" align="end">
                                     <BubbleContent className="text-sm">
                                       <p className="whitespace-pre-wrap leading-relaxed">
-                                        {parsed.plainBody || msg.content}
+                                        {previewText}
                                       </p>
                                     </BubbleContent>
                                   </Bubble>
                                 )}
+                                <div className="flex items-center gap-1 opacity-75 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                                  {msg.content.trim() && (
+                                    <CopyButton
+                                      value={msg.content}
+                                      label="Copy"
+                                      copiedLabel="Copied"
+                                      showLabel
+                                      ariaLabel="Copy your message"
+                                      data-testid={`kc-canvas-copy-human-${msg.message_uuid}`}
+                                      className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                    />
+                                  )}
+                                  {isOrphanLastHuman && onRetryTurn && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="xs"
+                                      disabled={sending || rewinding}
+                                      onClick={() => onRetryTurn(msg.message_uuid, msg.content)}
+                                      data-testid={`kc-canvas-retry-human-${msg.message_uuid}`}
+                                      className="h-6 gap-1 px-2 text-[11px] text-primary hover:text-primary"
+                                    >
+                                      <RefreshCwIcon className="size-3" aria-hidden="true" />
+                                      <span>Retry</span>
+                                    </Button>
+                                  )}
+                                  {canRewindThis && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="xs"
+                                      disabled={sending || rewinding}
+                                      onClick={() =>
+                                        setRewindCandidate({
+                                          messageUuid: msg.message_uuid,
+                                          preview: previewText.slice(0, 120),
+                                          hasBoardCheckpoint,
+                                        })
+                                      }
+                                      data-testid={`kc-canvas-rewind-${msg.message_uuid}`}
+                                      title={
+                                        hasBoardCheckpoint
+                                          ? 'Rewind conversation to here and undo canvas edits from this turn'
+                                          : 'Rewind conversation back to this message'
+                                      }
+                                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                    >
+                                      <RotateCcwIcon className="size-3" aria-hidden="true" />
+                                      <span>Rewind</span>
+                                    </Button>
+                                  )}
+                                </div>
                               </div>
                             )
                           })()
+                        ) : isFailedOrCancelled ? (
+                          <div
+                            role="alert"
+                            data-testid={`kc-canvas-failed-msg-${msg.message_uuid}`}
+                            className="flex flex-col gap-2 rounded-xl border border-destructive/35 bg-destructive/8 p-3 text-sm"
+                          >
+                            <div className="flex items-center gap-2 text-xs font-medium text-destructive">
+                              <TriangleAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                              <span>
+                                {msg.status === 'cancelled'
+                                  ? 'Response stopped'
+                                  : 'Response failed'}
+                              </span>
+                            </div>
+                            {(msg.error || msg.content) && (
+                              <p className="text-xs leading-relaxed text-foreground/85">
+                                {msg.error || msg.content}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {onRetryTurn && (prevHuman?.content || lastTurnPrompt) && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="xs"
+                                  disabled={sending || rewinding}
+                                  onClick={() =>
+                                    onRetryTurn(
+                                      prevHuman?.message_uuid ?? null,
+                                      prevHuman?.content || lastTurnPrompt,
+                                    )
+                                  }
+                                  data-testid={`kc-canvas-retry-btn-${msg.message_uuid}`}
+                                  className="h-7 gap-1.5 border-destructive/35 px-2.5 text-xs font-medium hover:bg-background"
+                                >
+                                  <RefreshCwIcon className="size-3" aria-hidden="true" />
+                                  <span>Retry response</span>
+                                </Button>
+                              )}
+                              {(msg.error || msg.content || '').trim() && (
+                                <CopyButton
+                                  value={msg.error || msg.content || ''}
+                                  label="Copy"
+                                  copiedLabel="Copied"
+                                  showLabel
+                                  ariaLabel="Copy error message"
+                                  data-testid={`kc-canvas-copy-ai-${msg.message_uuid}`}
+                                  className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                />
+                              )}
+                            </div>
+                          </div>
                         ) : (
-                          <Bubble variant="ghost" align="start">
-                            <BubbleContent className="text-sm">
-                              <AgentMarkdown content={msg.content || msg.error || ''} allowMermaid={false} />
-                            </BubbleContent>
-                          </Bubble>
+                          <div className="flex flex-col gap-1">
+                            <Bubble variant="ghost" align="start">
+                              <BubbleContent className="text-sm">
+                                <AgentMarkdown content={msg.content || msg.error || ''} allowMermaid={false} />
+                              </BubbleContent>
+                            </Bubble>
+                            {(Boolean((msg.content || msg.error || '').trim()) ||
+                              (msg.message_uuid === latestAnsweredAiId &&
+                                Boolean(onRetryTurn) &&
+                                Boolean(prevHuman) &&
+                                !sending)) && (
+                              <div className="flex items-center gap-1 pl-1 opacity-75 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                                {(msg.content || msg.error || '').trim() && (
+                                  <CopyButton
+                                    value={msg.content || msg.error || ''}
+                                    label="Copy"
+                                    copiedLabel="Copied"
+                                    showLabel
+                                    ariaLabel="Copy response"
+                                    data-testid={`kc-canvas-copy-ai-${msg.message_uuid}`}
+                                    className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                  />
+                                )}
+                                {msg.message_uuid === latestAnsweredAiId &&
+                                  onRetryTurn &&
+                                  prevHuman &&
+                                  !sending && (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="xs"
+                                      disabled={sending || rewinding}
+                                      onClick={() => onRetryTurn(prevHuman.message_uuid, prevHuman.content)}
+                                      data-testid="kc-canvas-regenerate-latest-btn"
+                                      title="Re-run this response (reverts edits from this turn first)"
+                                      className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                                    >
+                                      <RefreshCwIcon className="size-3" aria-hidden="true" />
+                                      <span>Retry</span>
+                                    </Button>
+                                  )}
+                              </div>
+                            )}
+                          </div>
                         )}
                       </MessageContent>
                     </Message>
@@ -1023,6 +1196,70 @@ export function CanvasDiscoveryChat({
 
       {/* Bottom Prompt Composer (always available for freeform suggestions & quoted diagram elements) */}
       <div className="shrink-0 border-t border-border/80 bg-card/80 p-3">
+        {rewindNotice && (
+          <div
+            role="status"
+            data-testid="kc-canvas-rewind-notice"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-1.5 text-xs text-foreground"
+          >
+            <span className="flex items-center gap-1.5">
+              <RotateCcwIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+              <span>{rewindNotice}</span>
+            </span>
+            {onDismissRewindNotice && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={onDismissRewindNotice}
+                aria-label="Dismiss rewind notice"
+                className="size-5 shrink-0"
+              >
+                <XIcon className="size-3" />
+              </Button>
+            )}
+          </div>
+        )}
+        {actionError && !sending && (
+          <div
+            role="alert"
+            data-testid="kc-canvas-action-error"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          >
+            <span className="min-w-0 flex-1 leading-snug">{actionError}</span>
+            <div className="flex shrink-0 items-center gap-1">
+              {onRetryTurn && lastTurnPrompt && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={rewinding}
+                  onClick={() => {
+                    const lastHuman = [...messages].reverse().find((m) => m.type === 'human')
+                    onRetryTurn(lastHuman?.message_uuid ?? null, lastTurnPrompt)
+                  }}
+                  data-testid="kc-canvas-error-retry-btn"
+                  className="h-6 gap-1 border-destructive/35 px-2 text-[11px] text-destructive hover:bg-background"
+                >
+                  <RefreshCwIcon className="size-3" aria-hidden="true" />
+                  <span>Retry</span>
+                </Button>
+              )}
+              {onDismissActionError && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={onDismissActionError}
+                  aria-label="Dismiss error"
+                  className="size-5 text-destructive"
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
         {isConvoWindowFull && (
           <div
             role="status"
@@ -1270,7 +1507,7 @@ export function CanvasDiscoveryChat({
                     aria-label={`Canvas window and memory: ${convoMessageCount} of ${maxConvoMessages} messages, ${contextPercent}% context used`}
                     className="h-7 shrink-0 whitespace-nowrap rounded-full px-2 text-[11px] font-medium tabular-nums text-muted-foreground hover:bg-accent hover:text-foreground"
                   >
-                    {convoMessageCount}/{maxConvoMessages} · {contextPercent}%
+                    {contextPercent}%
                   </InputGroupButton>
                 </HoverCardTrigger>
                 <HoverCardContent
@@ -1369,6 +1606,27 @@ export function CanvasDiscoveryChat({
       </div>
         </>
       )}
+
+      <ConfirmDialog
+        open={Boolean(rewindCandidate)}
+        onOpenChange={(open) => !open && setRewindCandidate(null)}
+        title="Rewind conversation?"
+        description={
+          rewindCandidate?.hasBoardCheckpoint
+            ? `Rewind back to "${rewindCandidate.preview}${rewindCandidate.preview.length >= 120 ? '…' : ''}"? This removes this message and any later turns, undoes canvas edits made from this turn onward, and puts your prompt back in the input box.`
+            : `Rewind back to "${rewindCandidate?.preview || ''}${(rewindCandidate?.preview.length ?? 0) >= 120 ? '…' : ''}"? This removes this message and any later turns, and puts your prompt back in the input box.`
+        }
+        confirmLabel={rewinding ? 'Rewinding…' : 'Rewind'}
+        variant="destructive"
+        loading={rewinding}
+        theme={theme}
+        onConfirm={() => {
+          if (!rewindCandidate || !onRewindMessage) return
+          const targetId = rewindCandidate.messageUuid
+          setRewindCandidate(null)
+          onRewindMessage(targetId)
+        }}
+      />
     </div>
   )
 }

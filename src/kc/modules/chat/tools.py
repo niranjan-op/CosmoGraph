@@ -532,6 +532,8 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                         query=clean_q,
                         mode=ctx.mode,
                         serp_api_key=ctx.serp_api_key,
+                        byok_api_key=ctx.byok_api_key,
+                        base_url=ctx.base_url,
                         search_limits_override=ctx.search_limits_override,
                     )
                 else:
@@ -543,6 +545,8 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                             query=clean_q,
                             mode=ctx.mode,
                             serp_api_key=ctx.serp_api_key,
+                            byok_api_key=ctx.byok_api_key,
+                            base_url=ctx.base_url,
                             search_limits_override=ctx.search_limits_override,
                         )
                 for item in t_result.get("results") or []:

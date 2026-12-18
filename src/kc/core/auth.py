@@ -14,6 +14,7 @@ from src.kc.core.db import get_session
 
 logger = logging.getLogger(__name__)
 bearer = HTTPBearer()
+optional_bearer = HTTPBearer(auto_error=False)
 
 
 def _parse_dev_token(token: str) -> dict[str, str] | None:
@@ -77,7 +78,7 @@ async def get_current_user(
                     INSERT INTO users (firebase_uid, email, display_name)
                     VALUES (:uid, :email, :name)
                     ON CONFLICT (firebase_uid) DO UPDATE SET last_seen_at = now()
-                    RETURNING user_uuid, email, display_name, deleted_at
+                    RETURNING user_uuid, email, display_name, plan, created_at, deleted_at
                 """),
                 params,
             )
@@ -101,7 +102,7 @@ async def get_current_user(
                 last_seen_at = now()
             WHERE email = :email
               AND (:can_relink OR firebase_uid LIKE 'dev\\_%' ESCAPE '\\')
-            RETURNING user_uuid, email, display_name, deleted_at
+            RETURNING user_uuid, email, display_name, plan, created_at, deleted_at
         """
         row = (
             await session.execute(
@@ -128,3 +129,16 @@ async def get_current_user(
         )
         return row_dict
     return row
+
+
+async def get_optional_current_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
+    session=Depends(get_session),
+):
+    """Return the authenticated user dict if a valid Bearer token is present, else None."""
+    if creds is None or not (creds.credentials or "").strip():
+        return None
+    try:
+        return await get_current_user(creds=creds, session=session)
+    except HTTPException:
+        return None

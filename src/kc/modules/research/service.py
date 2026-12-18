@@ -30,6 +30,7 @@ from src.kc.modules.research.checkpoint import get_checkpointer
 from src.kc.modules.research.graph import _drop_run_semaphore, build_research_graph
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.state import ResearchContext
+from src.kc.modules.websearch.service import resolve_web_search_source
 
 logger = logging.getLogger(__name__)
 
@@ -301,9 +302,14 @@ async def create_run(
     )
 
     search_source = (
-        "serpapi"
-        if (web_enabled and (serp_api_key or "").strip())
-        else ("vertex" if web_enabled else "none")
+        resolve_web_search_source(
+            mode=mode,
+            serp_api_key=serp_api_key,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+        )
+        if web_enabled
+        else "none"
     )
     expires_at = now + timedelta(days=7)
 

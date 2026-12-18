@@ -22,15 +22,82 @@ import type {
 export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') || 'http://127.0.0.1:8000'
 
+export interface InviteDeliveryInfo {
+  provider: string
+  status: 'skipped' | 'sent' | 'failed'
+  detail?: string | null
+}
+
 export interface ProjectInviteApiRecord {
   invite_uuid: string
   project_uuid: string
   email: string
   role: 'edit' | 'view'
   invited_by: string
+  inviter_name?: string | null
+  inviter_email?: string | null
+  status?: 'pending' | 'accepted' | 'declined' | 'revoked' | 'expired'
+  is_expired?: boolean
   expires_at: string | null
   accepted_at: string | null
+  declined_at?: string | null
+  revoked_at?: string | null
+  last_sent_at?: string | null
   created_at: string | null
+  invite_url?: string
+  delivery?: InviteDeliveryInfo
+}
+
+export interface ProjectMemberApiRecord {
+  user_uuid: string
+  email: string
+  display_name: string | null
+  role: 'owner' | 'edit' | 'view'
+  joined_at: string | null
+  is_self: boolean
+}
+
+export interface ProjectAccessApiRecord {
+  project_uuid: string
+  project_name: string
+  caller_role: 'owner' | 'edit' | 'view'
+  max_members: number
+  active_members_count: number
+  pending_invites_count: number
+  seats_used: number
+  members: ProjectMemberApiRecord[]
+  invites: ProjectInviteApiRecord[]
+}
+
+export interface PendingUserInviteApiRecord extends ProjectInviteApiRecord {
+  project_name: string
+  project_description?: string | null
+}
+
+export interface InviteTokenPreviewApiRecord {
+  invite_uuid: string
+  project_uuid: string
+  project_name: string
+  project_description?: string | null
+  role: 'edit' | 'view'
+  inviter_name: string
+  invited_email_masked: string
+  invited_email?: string
+  signed_in_email?: string
+  email_matches?: boolean
+  already_member?: boolean
+  existing_role?: 'owner' | 'edit' | 'view' | null
+  status: 'pending' | 'accepted' | 'declined' | 'revoked' | 'expired'
+  expires_at: string | null
+  created_at: string | null
+}
+
+export interface AcceptInviteApiResponse {
+  accepted: boolean
+  already_member?: boolean
+  project_uuid: string
+  project_name: string
+  role: 'owner' | 'edit' | 'view'
 }
 
 export type ProjectSummaryStatus = 'idle' | 'queued' | 'generating' | 'ready' | 'failed'
@@ -66,6 +133,8 @@ export interface ProjectRecord {
   created_at?: string | null
   doc_count?: number
   convo_count?: number
+  member_count?: number
+  pending_invite_count?: number
   invites?: ProjectInviteApiRecord[]
 }
 
@@ -221,6 +290,7 @@ export interface UsageSummaryRecord {
   resources?: UsageResourceItem[]
   web_search_status?: {
     vertex_enabled: boolean
+    openrouter_enabled?: boolean
   }
   global_budget?: Record<string, unknown>
 }
@@ -1259,30 +1329,198 @@ export async function deleteProjectApi(
   return readApiResponse<{ deleted: boolean; project_uuid: string }>(res, 'Failed to delete project')
 }
 
+export async function fetchProjectAccessApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<ProjectAccessApiRecord> {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/members`, idToken, {
+    method: 'GET',
+  })
+  return readApiResponse<ProjectAccessApiRecord>(res, 'Failed to load project members')
+}
+
+export async function updateProjectMemberRoleApi(
+  idToken: string,
+  projectUuid: string,
+  memberUserUuid: string,
+  role: 'edit' | 'view',
+): Promise<{ user_uuid: string; email: string; display_name: string | null; role: 'edit' | 'view' }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/members/${memberUserUuid}`,
+    idToken,
+    {
+      method: 'PATCH',
+      json: true,
+      body: JSON.stringify({ role }),
+    },
+  )
+  return readApiResponse(res, 'Failed to update member role')
+}
+
+export async function removeProjectMemberApi(
+  idToken: string,
+  projectUuid: string,
+  memberUserUuid: string,
+): Promise<{ removed: boolean; user_uuid: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/members/${memberUserUuid}`,
+    idToken,
+    { method: 'DELETE' },
+  )
+  return readApiResponse(res, 'Failed to remove member')
+}
+
+export async function leaveProjectApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<{ left: boolean; project_uuid: string }> {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/leave`, idToken, {
+    method: 'POST',
+  })
+  return readApiResponse(res, 'Failed to leave project')
+}
+
+export async function transferProjectOwnershipApi(
+  idToken: string,
+  projectUuid: string,
+  newOwnerUserUuid: string,
+): Promise<{
+  transferred: boolean
+  project_uuid: string
+  previous_owner_uuid: string
+  new_owner_uuid: string
+}> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/transfer-ownership`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      body: JSON.stringify({ new_owner_user_uuid: newOwnerUserUuid }),
+    },
+  )
+  return readApiResponse(res, 'Failed to transfer ownership')
+}
+
 export async function createProjectInviteApi(
   idToken: string,
   projectUuid: string,
   email: string,
   role: 'edit' | 'view',
 ): Promise<ProjectInviteApiRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/invites`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/invites`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken, { json: true }),
+    json: true,
     body: JSON.stringify({ email: email.trim().toLowerCase(), role }),
   })
   return readApiResponse<ProjectInviteApiRecord>(res, 'Failed to invite collaborator')
+}
+
+export async function updateProjectInviteRoleApi(
+  idToken: string,
+  projectUuid: string,
+  inviteUuid: string,
+  role: 'edit' | 'view',
+): Promise<ProjectInviteApiRecord> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/invites/${inviteUuid}`,
+    idToken,
+    {
+      method: 'PATCH',
+      json: true,
+      body: JSON.stringify({ role }),
+    },
+  )
+  return readApiResponse<ProjectInviteApiRecord>(res, 'Failed to update invite role')
+}
+
+export async function resendProjectInviteApi(
+  idToken: string,
+  projectUuid: string,
+  inviteUuid: string,
+): Promise<ProjectInviteApiRecord> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/invites/${inviteUuid}/resend`,
+    idToken,
+    { method: 'POST' },
+  )
+  return readApiResponse<ProjectInviteApiRecord>(res, 'Failed to resend invitation')
 }
 
 export async function deleteProjectInviteApi(
   idToken: string,
   projectUuid: string,
   inviteUuid: string,
-): Promise<{ deleted: boolean; invite_uuid: string }> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/invites/${inviteUuid}`, {
-    method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
+): Promise<{ deleted: boolean; revoked?: boolean; invite_uuid: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/invites/${inviteUuid}`,
+    idToken,
+    { method: 'DELETE' },
+  )
+  return readApiResponse(res, 'Failed to revoke invite')
+}
+
+export async function fetchMyPendingInvitesApi(
+  idToken: string,
+): Promise<PendingUserInviteApiRecord[]> {
+  const res = await apiFetch(`${API_BASE_URL}/me/invites`, idToken, { method: 'GET' })
+  return readApiResponse<PendingUserInviteApiRecord[]>(res, 'Failed to load pending invitations')
+}
+
+export async function acceptMyInviteApi(
+  idToken: string,
+  inviteUuid: string,
+): Promise<AcceptInviteApiResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/me/invites/${inviteUuid}/accept`, idToken, {
+    method: 'POST',
   })
-  return readApiResponse<{ deleted: boolean; invite_uuid: string }>(res, 'Failed to remove invite')
+  return readApiResponse<AcceptInviteApiResponse>(res, 'Failed to accept invitation')
+}
+
+export async function declineMyInviteApi(
+  idToken: string,
+  inviteUuid: string,
+): Promise<{ declined: boolean; invite_uuid: string }> {
+  const res = await apiFetch(`${API_BASE_URL}/me/invites/${inviteUuid}/decline`, idToken, {
+    method: 'POST',
+  })
+  return readApiResponse(res, 'Failed to decline invitation')
+}
+
+export async function fetchInviteTokenPreviewApi(
+  token: string,
+  idToken?: string | null,
+): Promise<InviteTokenPreviewApiRecord> {
+  const headers: Record<string, string> = idToken ? buildRuntimeHeaders(idToken) : {}
+  const res = await fetch(`${API_BASE_URL}/invites/${encodeURIComponent(token)}`, {
+    method: 'GET',
+    headers,
+  })
+  return readApiResponse<InviteTokenPreviewApiRecord>(res, 'Invitation link not found')
+}
+
+export async function acceptInviteByTokenApi(
+  idToken: string,
+  token: string,
+): Promise<AcceptInviteApiResponse> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/invites/${encodeURIComponent(token)}/accept`,
+    idToken,
+    { method: 'POST' },
+  )
+  return readApiResponse<AcceptInviteApiResponse>(res, 'Failed to accept invitation')
+}
+
+export async function declineInviteByTokenApi(
+  idToken: string,
+  token: string,
+): Promise<{ declined: boolean; invite_uuid: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/invites/${encodeURIComponent(token)}/decline`,
+    idToken,
+    { method: 'POST' },
+  )
+  return readApiResponse(res, 'Failed to decline invitation')
 }
 
 export async function uploadDocumentApi(
@@ -1523,6 +1761,35 @@ export async function deleteConversationApi(
     headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<{ deleted: boolean; convo_uuid: string }>(res, 'Failed to delete conversation')
+}
+
+export interface RewindConversationResponse {
+  convo_uuid: string
+  deleted_count: number
+  deleted_message_uuids: string[]
+  restored_prompt: string | null
+  remaining_count: number
+}
+
+export async function rewindConversationApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+  payload: { message_uuid: string; include_target?: boolean },
+): Promise<RewindConversationResponse> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/rewind`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      body: JSON.stringify({
+        message_uuid: payload.message_uuid,
+        include_target: payload.include_target ?? true,
+      }),
+    },
+  )
+  return readApiResponse<RewindConversationResponse>(res, 'Failed to rewind conversation')
 }
 
 export async function updateExcludedSourcesApi(
@@ -2321,6 +2588,19 @@ export async function resetModelSetApi(
   return readApiResponse<{ deleted: boolean }>(res, 'Failed to reset model tier settings')
 }
 
+export interface AuthMeApiRecord {
+  user_uuid: string
+  email: string | null
+  display_name: string | null
+  plan: string
+  created_at: string | null
+}
+
+export async function fetchAuthMeApi(idToken: string): Promise<AuthMeApiRecord> {
+  const res = await apiFetch(`${API_BASE_URL}/auth/me`, idToken)
+  return readApiResponse<AuthMeApiRecord>(res, 'Failed to load account info')
+}
+
 export async function fetchProfileApi(idToken: string): Promise<UserProfile> {
   const res = await apiFetch(`${API_BASE_URL}/me/profile`, idToken)
   return readApiResponse<UserProfile>(res, 'Failed to load user profile')
@@ -2344,9 +2624,8 @@ export async function updateProfileApi(
 }
 
 export async function clearProfileApi(idToken: string): Promise<{ deleted: boolean }> {
-  const res = await fetch(`${API_BASE_URL}/me/profile`, {
+  const res = await apiFetch(`${API_BASE_URL}/me/profile`, idToken, {
     method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<{ deleted: boolean }>(res, 'Failed to clear user profile')
 }
@@ -2993,6 +3272,37 @@ export async function visualReviewCanvasBoardApi(
     },
   )
   return readApiResponse<CanvasVisualReviewResponse>(res, 'Failed to visually inspect canvas board')
+}
+
+export interface CanvasRewindResponse {
+  session: CanvasSessionPayload
+  deleted_count: number
+  deleted_message_uuids: string[]
+  restored_prompt: string | null
+  board_edits_reverted: boolean
+}
+
+export async function rewindCanvasApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    message_uuid: string
+    session_uuid?: string | null
+    convo_uuid?: string | null
+    include_target?: boolean
+  },
+): Promise<CanvasRewindResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/rewind`, idToken, {
+    method: 'POST',
+    json: true,
+    body: JSON.stringify({
+      message_uuid: payload.message_uuid,
+      session_uuid: payload.session_uuid ?? null,
+      convo_uuid: payload.convo_uuid ?? null,
+      include_target: payload.include_target ?? true,
+    }),
+  })
+  return readApiResponse<CanvasRewindResponse>(res, 'Failed to rewind canvas conversation')
 }
 
 export async function performCanvasActionApi(

@@ -911,6 +911,10 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
                     or settings.google_cloud_project
                 )
             ),
+            "openrouter_enabled": bool(
+                settings.openrouter_web_search_enabled
+                and (settings.openrouter_api_key or "").strip()
+            ),
         },
         "global_budget": global_status.get("budget"),
     }

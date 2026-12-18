@@ -82,6 +82,12 @@ class Settings(DbSettings):
     max_figures_per_doc: int = 20
     pdf_max_rendered_pages: int = 25
     web_search_grounding_model: str = "gemini-2.5-flash"
+    # OpenRouter built-in web search (`openrouter:web_search` server tool).
+    # Opt-in for Managed mode (billed to OPENROUTER_API_KEY credits); BYOK OpenRouter users get it automatically.
+    openrouter_web_search_enabled: bool = False
+    openrouter_web_search_model: str = "nvidia/nemotron-3.5-lightning:free"
+    openrouter_web_search_engine: Literal["auto", "exa", "parallel", "perplexity", "native"] = "auto"
+    openrouter_web_search_max_results: int = 5
     # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
     # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
     llm_max_concurrency: int = 8
@@ -183,6 +189,18 @@ class Settings(DbSettings):
     cloud_run_project: str | None = None   # None -> project from ADC
     cloud_run_region: str | None = None
     cloud_run_job_name: str | None = None
+
+    # Project Sharing & Pluggable Invite Email Pipeline
+    app_public_url: str = "http://localhost:5173"
+    invite_ttl_days: int = 7
+    invite_email_provider: Literal["none", "resend", "smtp"] = "none"
+    invite_email_from: str = "CosmoGraph <noreply@cosmograph.local>"
+    resend_api_key: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_use_tls: bool = True
 
     @model_validator(mode="after")
     def _check_dispatch(self):

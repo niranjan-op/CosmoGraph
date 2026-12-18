@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -21,46 +22,75 @@ _SECRET_LOCK = threading.Lock()
 _MAX_REDACTED_SECRETS = 512
 _REDACTED_SECRETS: OrderedDict[str, None] = OrderedDict()
 _FILTER_INSTALLED = False
+_SECRET_FILTER = None
 _LLM_SEMAPHORE: asyncio.Semaphore | None = None
 _SEMAPHORE_LOOP_ID: int | None = None
 
+_SENSITIVE_QUERY_PARAM_RE = re.compile(
+    r"([?&](?:api[_-]?key|apikey|key|token|access_token|secret|auth)=)([^&\s\"'<>]+)",
+    re.IGNORECASE,
+)
+
 
 def scrub_secrets(text: str) -> str:
-    """Replace any registered secret substring with `[REDACTED_KEY]`."""
+    """Replace any registered secret substring and sensitive URL query params with `[REDACTED_KEY]`."""
     if not text:
         return text
+    cleaned = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED_KEY]", text)
     with _SECRET_LOCK:
         secrets_snapshot = tuple(sorted(_REDACTED_SECRETS, key=len, reverse=True))
-    cleaned = text
     for secret in secrets_snapshot:
         if secret and secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED_KEY]")
     return cleaned
 
 
+def _scrub_log_arg(arg: object) -> object:
+    if isinstance(arg, str):
+        return scrub_secrets(arg)
+    if arg is None or isinstance(arg, (int, float, bool)):
+        return arg
+    try:
+        rendered = str(arg)
+    except Exception:  # noqa: BLE001
+        return arg
+    scrubbed = scrub_secrets(rendered)
+    return scrubbed if scrubbed != rendered else arg
+
+
 class RedactSecretsFilter(logging.Filter):
-    """Logging filter that redacts registered BYOK/SerpApi secrets from log messages and args."""
+    """Logging filter that redacts registered BYOK/SerpApi secrets and sensitive URL params from log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
             record.msg = scrub_secrets(record.msg)
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {
-                    k: scrub_secrets(v) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
+                record.args = {k: _scrub_log_arg(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    scrub_secrets(a) if isinstance(a, str) else a
-                    for a in record.args
-                )
+                record.args = tuple(_scrub_log_arg(a) for a in record.args)
         return True
+
+
+def install_secret_redaction_filter() -> None:
+    """Ensure `RedactSecretsFilter` is attached to root, its handlers, and HTTP client loggers."""
+    global _FILTER_INSTALLED, _SECRET_FILTER
+    with _SECRET_LOCK:
+        if _SECRET_FILTER is None:
+            _SECRET_FILTER = RedactSecretsFilter()
+        flt = _SECRET_FILTER
+        for logger_name in ("", "httpx", "httpx2", "httpcore", "openai"):
+            target = logging.getLogger(logger_name)
+            if flt not in target.filters:
+                target.addFilter(flt)
+            for handler in target.handlers:
+                if flt not in handler.filters:
+                    handler.addFilter(flt)
+        _FILTER_INSTALLED = True
 
 
 def register_secret_for_redaction(secret: str | None) -> None:
     """Register a user-supplied secret so it is never emitted to logs or persisted error fields."""
-    global _FILTER_INSTALLED
     if not secret:
         return
     clean = secret.strip()
@@ -71,13 +101,7 @@ def register_secret_for_redaction(secret: str | None) -> None:
         _REDACTED_SECRETS.move_to_end(clean)
         while len(_REDACTED_SECRETS) > _MAX_REDACTED_SECRETS:
             _REDACTED_SECRETS.popitem(last=False)
-        if not _FILTER_INSTALLED:
-            root = logging.getLogger()
-            flt = RedactSecretsFilter()
-            root.addFilter(flt)
-            for handler in root.handlers:
-                handler.addFilter(flt)
-            _FILTER_INSTALLED = True
+    install_secret_redaction_filter()
 
 
 def clear_redacted_secrets_for_tests() -> None:

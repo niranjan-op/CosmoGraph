@@ -40,6 +40,18 @@ const BoardsDashboardPage = lazy(() =>
   })),
 )
 
+const AcceptInvitePage = lazy(() =>
+  import('./pages/AcceptInvitePage').then((mod) => ({
+    default: mod.AcceptInvitePage,
+  })),
+)
+
+const ProfilePage = lazy(() =>
+  import('./pages/ProfilePage').then((mod) => ({
+    default: mod.ProfilePage,
+  })),
+)
+
 function TitleSync(): null {
   const location = useLocation()
 
@@ -54,12 +66,16 @@ function TitleSync(): null {
       document.title = 'Create Account | CosmoGraph'
     } else if (p === '/projects') {
       document.title = 'Project Workspaces | CosmoGraph'
+    } else if (p === '/profile') {
+      document.title = 'Profile & Settings | CosmoGraph'
     } else if (p === '/boards' || p.endsWith('/boards')) {
       document.title = 'Boards Studio | CosmoGraph'
     } else if (p === '/canvas/new' || p.endsWith('/canvas')) {
       document.title = 'Discovery Canvas | CosmoGraph'
     } else if (p.endsWith('/knowledge-base')) {
       document.title = 'Project Knowledge Base | CosmoGraph'
+    } else if (p.startsWith('/invites/')) {
+      document.title = 'Workspace Invitation | CosmoGraph'
     } else if (p.startsWith('/projects/')) {
       document.title = 'Workspace | CosmoGraph'
     }
@@ -131,7 +147,9 @@ export function App(): React.ReactElement {
                     element={<LoginPage initialMode="signup" />}
                   />
                   <Route path="/projects" element={<ProjectsPage />} />
+                  <Route path="/profile" element={<ProfilePage />} />
                   <Route path="/boards" element={<BoardsDashboardPage />} />
+                  <Route path="/invites/:token" element={<AcceptInvitePage />} />
                   <Route path="/canvas/new" element={<DiscoveryCanvasPage />} />
                   <Route
                     path="/projects/:projectId"

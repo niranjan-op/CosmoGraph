@@ -18,6 +18,7 @@ import {
   SparklesIcon,
   SunIcon,
   Trash2Icon,
+  UserIcon,
   XIcon,
 } from 'lucide-react'
 import type {
@@ -30,6 +31,7 @@ import type {
 import { BrandGlyph, PatternDotGrid } from '../components/patterns/GraphPatterns'
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { GraphLoader } from '../components/shared/GraphLoader'
+import { InviteNotificationsPopover } from '../components/sharing/InviteNotificationsPopover'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import {
@@ -469,21 +471,21 @@ export function BoardsDashboardPage(): React.ReactElement {
             </Link>
             <Separator orientation="vertical" className="hidden h-5 bg-border sm:block" />
             {projectId ? (
-              <span className="truncate text-sm font-semibold text-foreground">
+              <span className="truncate text-[15px] font-semibold text-foreground">
                 {currentProject?.name || 'Workspace'} · Boards
               </span>
             ) : (
               <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5">
                 <Link
                   to="/projects"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground"
                 >
                   <FolderKanbanIcon className="size-3.5" aria-hidden="true" />
                   <span>Workspaces</span>
                 </Link>
                 <span
                   aria-current="page"
-                  className="inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs ring-1 ring-border/70"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70"
                 >
                   <LayoutGridIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
                   <span>Boards</span>
@@ -502,7 +504,7 @@ export function BoardsDashboardPage(): React.ReactElement {
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {projectId && (
-              <Button type="button" variant="outline" size="sm" asChild className="h-8 text-xs">
+              <Button type="button" variant="outline" size="sm" asChild className="h-8 text-[13px]">
                 <Link to="/boards">All Workspaces</Link>
               </Button>
             )}
@@ -521,6 +523,19 @@ export function BoardsDashboardPage(): React.ReactElement {
             >
               <RefreshCwIcon className={cn('size-3.5', refreshing && 'animate-spin')} />
             </Button>
+            <InviteNotificationsPopover theme={theme} />
+            <Button
+              asChild
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Profile & Settings"
+              title="Profile & Settings"
+              data-testid="kc-boards-profile-link"
+            >
+              <Link to="/profile">
+                <UserIcon />
+              </Link>
+            </Button>
             <Button
               type="button"
               variant="ghost"
@@ -536,18 +551,18 @@ export function BoardsDashboardPage(): React.ReactElement {
 
       <main className="mx-auto flex w-full max-w-7xl flex-col gap-8 px-4 py-7 sm:px-6 lg:px-8">
         {/* Hero / Quick Create Strip (Canva-style) */}
-        <section className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2">
-                <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+        <section className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/80 pb-5">
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
                   {projectId ? `${currentProject?.name || 'Workspace'} Boards` : 'Boards Studio'}
                 </h1>
-                <Badge variant="secondary" className="font-mono text-[11px] tabular-nums">
+                <Badge variant="secondary" className="font-mono text-xs tabular-nums">
                   {boards.length} {boards.length === 1 ? 'board' : 'boards'}
                 </Badge>
               </div>
-              <p className="text-xs text-muted-foreground sm:text-sm">
+              <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
                 Visual architecture, user flows, and data models synced to your Canvas conversations. Up to{' '}
                 <span className="font-mono text-foreground">{limits.max_per_session}</span> boards per session ·{' '}
                 <span className="font-mono text-foreground">{limits.max_per_project}</span> per workspace.
@@ -555,16 +570,16 @@ export function BoardsDashboardPage(): React.ReactElement {
             </div>
 
             {!projectId && editableProjects.length > 0 && (
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-muted-foreground">Create in:</span>
+              <div className="flex items-center gap-2.5">
+                <span className="text-sm text-muted-foreground">Create in:</span>
                 <Select value={targetProjectUuid} onValueChange={setTargetProjectUuid}>
-                  <SelectTrigger className="h-8 w-52 text-xs" aria-label="Target workspace for new boards">
+                  <SelectTrigger className="h-9 w-56 text-sm" aria-label="Target workspace for new boards">
                     <SelectValue placeholder="Choose workspace" />
                   </SelectTrigger>
                   <SelectContent data-workspace-theme={theme}>
                     <SelectGroup>
                       {editableProjects.map((p) => (
-                        <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-xs">
+                        <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-sm">
                           {p.name}
                         </SelectItem>
                       ))}
@@ -577,7 +592,7 @@ export function BoardsDashboardPage(): React.ReactElement {
 
           <div
             data-testid="kc-boards-template-strip"
-            className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5"
+            className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5"
           >
             {STARTER_CARDS.map((starter) => {
               const isBusy = busyActionId === starter.id
@@ -589,27 +604,27 @@ export function BoardsDashboardPage(): React.ReactElement {
                   onClick={() => void handleStarterCreate(starter)}
                   data-testid={`kc-starter-${starter.id}`}
                   className={cn(
-                    'group flex flex-col justify-between gap-3 rounded-xl border bg-card/80 p-3.5 text-left transition-all hover:-translate-y-0.5 hover:bg-card hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
+                    'group flex flex-col justify-between gap-3.5 rounded-xl border bg-card/80 p-4 text-left transition-all hover:-translate-y-0.5 hover:bg-card hover:shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
                     starter.accentClass,
                   )}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex size-7 items-center justify-center rounded-lg border border-border/80 bg-muted/60 text-cyan-500">
+                    <span className="inline-flex size-8 items-center justify-center rounded-lg border border-border/80 bg-muted/60 text-cyan-500">
                       {starter.mode === 'session_pack' ? (
-                        <SparklesIcon className="size-3.5" aria-hidden="true" />
+                        <SparklesIcon className="size-4" aria-hidden="true" />
                       ) : (
-                        <PlusIcon className="size-3.5" aria-hidden="true" />
+                        <PlusIcon className="size-4" aria-hidden="true" />
                       )}
                     </span>
-                    <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px]">
+                    <Badge variant="outline" className="h-5 px-2 font-mono text-[11px]">
                       {starter.badge}
                     </Badge>
                   </div>
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-xs font-semibold text-foreground group-hover:text-primary">
+                  <div className="flex flex-col gap-1">
+                    <span className="text-sm font-semibold text-foreground group-hover:text-primary">
                       {isBusy ? 'Creating…' : starter.title}
                     </span>
-                    <span className="text-[11px] leading-snug text-muted-foreground">
+                    <span className="text-[13px] leading-snug text-muted-foreground">
                       {starter.subtitle}
                     </span>
                   </div>
@@ -622,10 +637,10 @@ export function BoardsDashboardPage(): React.ReactElement {
         {error && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-2.5 text-xs text-destructive"
+            className="flex items-center justify-between gap-3 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-sm text-destructive"
           >
             <span>{error}</span>
-            <Button type="button" variant="ghost" size="xs" onClick={() => setError(null)}>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setError(null)}>
               Dismiss
             </Button>
           </div>
@@ -634,7 +649,7 @@ export function BoardsDashboardPage(): React.ReactElement {
         {/* Filter & Search Bar */}
         <section className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <InputGroup className="h-9 w-full bg-card/85 sm:max-w-sm">
+            <InputGroup className="h-10 w-full bg-card/85 sm:max-w-sm">
               <InputGroupAddon>
                 <SearchIcon aria-hidden="true" />
               </InputGroupAddon>
@@ -644,7 +659,7 @@ export function BoardsDashboardPage(): React.ReactElement {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 aria-label="Search boards"
-                className="text-xs"
+                className="text-sm"
               />
               {searchQuery && (
                 <InputGroupAddon align="inline-end">
@@ -662,16 +677,16 @@ export function BoardsDashboardPage(): React.ReactElement {
             <div className="flex flex-wrap items-center gap-2">
               {!projectId && projects.length > 0 && (
                 <Select value={selectedProjectFilter} onValueChange={setSelectedProjectFilter}>
-                  <SelectTrigger className="h-9 w-44 text-xs" aria-label="Filter by workspace">
+                  <SelectTrigger className="h-10 w-48 text-sm" aria-label="Filter by workspace">
                     <SelectValue placeholder="All workspaces" />
                   </SelectTrigger>
                   <SelectContent data-workspace-theme={theme}>
                     <SelectGroup>
-                      <SelectItem value="all" className="text-xs">
+                      <SelectItem value="all" className="text-sm">
                         All workspaces
                       </SelectItem>
                       {projects.map((p) => (
-                        <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-xs">
+                        <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-sm">
                           {p.name}
                         </SelectItem>
                       ))}
@@ -684,18 +699,18 @@ export function BoardsDashboardPage(): React.ReactElement {
                 value={sortBy}
                 onValueChange={(v) => setSortBy(v as 'updated_desc' | 'created_desc' | 'title_asc')}
               >
-                <SelectTrigger className="h-9 w-36 text-xs" aria-label="Sort boards">
+                <SelectTrigger className="h-10 w-40 text-sm" aria-label="Sort boards">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent data-workspace-theme={theme}>
                   <SelectGroup>
-                    <SelectItem value="updated_desc" className="text-xs">
+                    <SelectItem value="updated_desc" className="text-sm">
                       Recently edited
                     </SelectItem>
-                    <SelectItem value="created_desc" className="text-xs">
+                    <SelectItem value="created_desc" className="text-sm">
                       Newest first
                     </SelectItem>
-                    <SelectItem value="title_asc" className="text-xs">
+                    <SelectItem value="title_asc" className="text-sm">
                       Title A–Z
                     </SelectItem>
                   </SelectGroup>
@@ -705,13 +720,13 @@ export function BoardsDashboardPage(): React.ReactElement {
           </div>
 
           {/* Diagram Kind Pills */}
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by diagram kind">
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by diagram kind">
             <Button
               type="button"
-              size="xs"
+              size="sm"
               variant={selectedKind === 'all' ? 'default' : 'outline'}
               onClick={() => setSelectedKind('all')}
-              className="h-7 rounded-full px-3 text-xs"
+              className="h-8 rounded-full px-3.5 text-[13px]"
             >
               All types
             </Button>
@@ -719,10 +734,10 @@ export function BoardsDashboardPage(): React.ReactElement {
               <Button
                 key={k}
                 type="button"
-                size="xs"
+                size="sm"
                 variant={selectedKind === k ? 'default' : 'outline'}
                 onClick={() => setSelectedKind(k)}
-                className="h-7 rounded-full px-3 text-xs"
+                className="h-8 rounded-full px-3.5 text-[13px]"
               >
                 {lbl}
               </Button>
@@ -748,12 +763,12 @@ export function BoardsDashboardPage(): React.ReactElement {
                 <EmptyMedia variant="icon">
                   <LayersIcon aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyTitle className="text-base">
+                <EmptyTitle className="text-lg">
                   {searchQuery || selectedKind !== 'all' || (!projectId && selectedProjectFilter !== 'all')
                     ? 'No matching boards found'
                     : 'No boards created yet'}
                 </EmptyTitle>
-                <EmptyDescription className="text-xs">
+                <EmptyDescription className="text-sm">
                   {searchQuery || selectedKind !== 'all'
                     ? 'Try clearing your search or choosing another diagram type.'
                     : 'Pick a starter template above or launch a new Discovery Canvas session to sketch your first diagram.'}
@@ -762,7 +777,7 @@ export function BoardsDashboardPage(): React.ReactElement {
               <EmptyContent>
                 <Button
                   type="button"
-                  size="sm"
+                  size="default"
                   onClick={() => void handleStarterCreate(STARTER_CARDS[0])}
                   disabled={Boolean(busyActionId)}
                 >
@@ -801,32 +816,32 @@ export function BoardsDashboardPage(): React.ReactElement {
                       <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1">
                         <Badge
                           variant="secondary"
-                          className="h-5 border border-white/15 bg-slate-900/80 px-1.5 text-[10px] font-medium text-slate-100 backdrop-blur-xs"
+                          className="h-5 border border-white/15 bg-slate-900/80 px-2 text-[11px] font-medium text-slate-100 backdrop-blur-xs"
                         >
                           {DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind}
                         </Badge>
                       </div>
-                      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-slate-950/75 via-transparent to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
-                        <span className="inline-flex items-center gap-1 rounded-md bg-background/95 px-2 py-1 text-[11px] font-medium text-foreground shadow-xs">
+                      <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-end bg-gradient-to-t from-slate-950/75 via-transparent to-transparent p-2.5 opacity-0 transition-opacity group-hover:opacity-100">
+                        <span className="inline-flex items-center gap-1 rounded-md bg-background/95 px-2.5 py-1 text-xs font-medium text-foreground shadow-xs">
                           <span>Open Canvas</span>
-                          <ArrowUpRightIcon className="size-3" aria-hidden="true" />
+                          <ArrowUpRightIcon className="size-3.5" aria-hidden="true" />
                         </span>
                       </div>
                     </button>
 
                     {/* Metadata & Actions */}
-                    <div className="flex flex-1 flex-col gap-2 p-3">
+                    <div className="flex flex-1 flex-col gap-2.5 p-3.5">
                       <div className="flex items-start justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => openBoardInCanvas(board)}
                           className="min-w-0 flex-1 text-left focus-visible:outline-none"
                         >
-                          <h2 className="truncate text-sm font-semibold text-foreground group-hover:text-primary">
+                          <h2 className="truncate text-[15px] font-semibold text-foreground group-hover:text-primary">
                             {board.title}
                           </h2>
-                          <p className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-muted-foreground">
-                            <MessageSquareIcon className="size-3 shrink-0 text-cyan-500" aria-hidden="true" />
+                          <p className="mt-0.5 flex items-center gap-1.5 truncate text-[13px] text-muted-foreground">
+                            <MessageSquareIcon className="size-3.5 shrink-0 text-cyan-500" aria-hidden="true" />
                             <span className="truncate">{board.conversation_title}</span>
                           </p>
                         </button>
@@ -843,19 +858,19 @@ export function BoardsDashboardPage(): React.ReactElement {
                               <MoreHorizontalIcon className="size-4" />
                             </Button>
                           </DropdownMenuTrigger>
-                          <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-52">
+                          <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-56">
                             <DropdownMenuGroup>
-                              <DropdownMenuItem onClick={() => openBoardInCanvas(board)} className="gap-2 text-xs">
-                                <ArrowUpRightIcon className="size-3.5" aria-hidden="true" />
+                              <DropdownMenuItem onClick={() => openBoardInCanvas(board)} className="gap-2 text-sm">
+                                <ArrowUpRightIcon className="size-4" aria-hidden="true" />
                                 <span>Open in Canvas</span>
                               </DropdownMenuItem>
                               {canWrite && (
                                 <DropdownMenuItem
                                   onClick={() => void handleStartNewChatOnBoard(board)}
                                   disabled={busyActionId === `chat-${board.board_uuid}`}
-                                  className="gap-2 text-xs font-medium text-primary"
+                                  className="gap-2 text-sm font-medium text-primary"
                                 >
-                                  <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
+                                  <MessageSquarePlusIcon className="size-4" aria-hidden="true" />
                                   <span>New chat on this board</span>
                                 </DropdownMenuItem>
                               )}
@@ -867,9 +882,9 @@ export function BoardsDashboardPage(): React.ReactElement {
                                   <DropdownMenuItem
                                     onClick={() => void handleDuplicateBoard(board)}
                                     disabled={busyActionId === `dup-${board.board_uuid}`}
-                                    className="gap-2 text-xs"
+                                    className="gap-2 text-sm"
                                   >
-                                    <CopyIcon className="size-3.5" aria-hidden="true" />
+                                    <CopyIcon className="size-4" aria-hidden="true" />
                                     <span>Duplicate</span>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
@@ -877,9 +892,9 @@ export function BoardsDashboardPage(): React.ReactElement {
                                       setBoardToRename(board)
                                       setRenameDraft(board.title)
                                     }}
-                                    className="gap-2 text-xs"
+                                    className="gap-2 text-sm"
                                   >
-                                    <PencilIcon className="size-3.5" aria-hidden="true" />
+                                    <PencilIcon className="size-4" aria-hidden="true" />
                                     <span>Rename</span>
                                   </DropdownMenuItem>
                                 </DropdownMenuGroup>
@@ -887,9 +902,9 @@ export function BoardsDashboardPage(): React.ReactElement {
                                 <DropdownMenuGroup>
                                   <DropdownMenuItem
                                     onClick={() => setBoardToDelete(board)}
-                                    className="gap-2 text-xs text-destructive focus:text-destructive"
+                                    className="gap-2 text-sm text-destructive focus:text-destructive"
                                   >
-                                    <Trash2Icon className="size-3.5" aria-hidden="true" />
+                                    <Trash2Icon className="size-4" aria-hidden="true" />
                                     <span>Delete</span>
                                   </DropdownMenuItem>
                                 </DropdownMenuGroup>
@@ -899,11 +914,11 @@ export function BoardsDashboardPage(): React.ReactElement {
                         </DropdownMenu>
                       </div>
 
-                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
-                        <span className="truncate font-medium text-foreground/75">
+                      <div className="mt-auto flex items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs text-muted-foreground">
+                        <span className="truncate font-medium text-foreground/80">
                           {projectId ? (board.phase === 'system_design' ? 'System Design' : 'Inception') : board.project_name}
                         </span>
-                        <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums">
                           {board.node_count}n · {board.edge_count}e
                           {(board.thread_count ?? 1) > 1 ? ` · ${board.thread_count} chats` : ''}
                           {editedLabel ? ` · ${editedLabel}` : ''}

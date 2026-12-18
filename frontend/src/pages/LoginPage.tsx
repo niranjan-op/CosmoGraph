@@ -153,21 +153,26 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
       ? validatePassword(signupPassword, { minLength: 6 })
       : null
 
+  const rawNext = searchParams.get('next') || ''
+  const safeNextPath =
+    rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/projects'
+
   const handleTabChange = (value: string): void => {
     const nextTab: AuthTab = value === 'signup' ? 'signup' : 'login'
     setTabOverride(nextTab)
     setSuccessMessage(null)
     clearError()
     const targetPath = nextTab === 'signup' ? '/signup' : '/login'
+    const suffix = rawNext ? `?next=${encodeURIComponent(rawNext)}` : ''
     if (location.pathname !== targetPath) {
-      navigate(targetPath, { replace: true })
+      navigate(`${targetPath}${suffix}`, { replace: true })
     }
   }
 
   const finishAuthSuccess = (_method: string, label: string): void => {
-    setSuccessMessage(`${label}. Opening your workspaces...`)
+    setSuccessMessage(`${label}. Redirecting...`)
     window.setTimeout(() => {
-      navigate('/projects')
+      navigate(safeNextPath)
     }, 450)
   }
 

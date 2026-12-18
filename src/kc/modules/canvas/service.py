@@ -324,6 +324,15 @@ def _serialize_session(
 ) -> dict[str, Any]:
     state = _parse_json_obj(row.get("state_json"), _default_session_state())
     state.setdefault("features", [])
+    raw_checkpoints = state.get("turn_checkpoints")
+    if isinstance(raw_checkpoints, list):
+        state["checkpoint_message_uuids"] = [
+            str(cp["human_message_uuid"])
+            for cp in raw_checkpoints
+            if isinstance(cp, dict) and cp.get("human_message_uuid")
+        ]
+    else:
+        state["checkpoint_message_uuids"] = []
     # Never re-surface deprecated phase_transition ("Ready for System Design") cards.
     raw_cards_val = state.get("cards")
     raw_cards = raw_cards_val if isinstance(raw_cards_val, list) else []
@@ -2382,4 +2391,204 @@ async def sync_project_graph_to_postgres(
         "total_nodes": int((counts or {}).get("total_nodes") or 0),
         "total_edges": int((counts or {}).get("total_edges") or 0),
         "warnings": warnings,
+    }
+
+
+def strip_internal_canvas_state(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of a serialized canvas session payload without heavy internal turn checkpoints."""
+    if not isinstance(payload, dict):
+        return payload
+    state = payload.get("state")
+    if isinstance(state, dict) and "turn_checkpoints" in state:
+        clean_state = {k: v for k, v in state.items() if k != "turn_checkpoints"}
+        return {**payload, "state": clean_state}
+    return payload
+
+
+async def rewind_canvas_turn(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+    message_uuid: str,
+    session_uuid: str | None = None,
+    convo_uuid: str | None = None,
+    include_target: bool = True,
+) -> dict[str, Any]:
+    """Rewind a Discovery Canvas thread to `message_uuid`, undoing board & session edits from that turn onward."""
+    p_str = str(project_uuid)
+    u_str = str(user_uuid)
+    sess = await get_or_create_canvas_session(
+        session,
+        project_uuid=p_str,
+        user_uuid=u_str,
+        session_uuid=session_uuid,
+        convo_uuid=convo_uuid,
+        include_all_scenes=True,
+    )
+    resolved_session_uuid = str(sess["session_uuid"])
+    resolved_convo_uuid = str(convo_uuid or sess["convo_uuid"])
+
+    from src.kc.modules.chat.conversations import rewind_conversation_messages
+
+    msg_res = await rewind_conversation_messages(
+        session,
+        project_uuid=p_str,
+        convo_uuid=resolved_convo_uuid,
+        user_uuid=u_str,
+        message_uuid=str(message_uuid),
+        include_target=include_target,
+    )
+    deleted_set = set(msg_res["deleted_message_uuids"])
+    target_str = str(message_uuid)
+
+    state: dict[str, Any] = dict(sess.get("state") or {})
+    raw_checkpoints = [
+        dict(cp)
+        for cp in (state.get("turn_checkpoints") or [])
+        if isinstance(cp, dict) and cp.get("human_message_uuid")
+    ]
+
+    matched_idx: int | None = None
+    for idx, cp in enumerate(raw_checkpoints):
+        cp_msg = str(cp.get("human_message_uuid") or "")
+        if cp_msg in deleted_set or (not include_target and cp_msg == target_str):
+            matched_idx = idx
+            break
+
+    board_edits_reverted = False
+    if matched_idx is not None:
+        cp = raw_checkpoints[matched_idx]
+        kept_checkpoints = raw_checkpoints[:matched_idx]
+        raw_snap_boards = cp.get("boards")
+        snap_boards: dict[str, Any] = raw_snap_boards if isinstance(raw_snap_boards, dict) else {}
+        kept_board_uuids = [
+            str(bid) for bid in (cp.get("board_uuids") or []) if str(bid)
+        ]
+        raw_snap_state = cp.get("state_snapshot")
+        snap_state: dict[str, Any] = raw_snap_state if isinstance(raw_snap_state, dict) else {}
+        next_phase = str(cp.get("phase") or sess.get("phase") or "inception")
+        next_active_board = str(cp.get("active_board_uuid") or "") or (
+            kept_board_uuids[0] if kept_board_uuids else sess.get("active_board_uuid")
+        )
+
+        # Restore each board that existed at checkpoint time.
+        current_board_ids = {str(b["board_uuid"]) for b in (sess.get("boards") or [])}
+        for b_id, b_snap in snap_boards.items():
+            if not isinstance(b_snap, dict):
+                continue
+            sem_idx = b_snap.get("semantic_index_json") if isinstance(b_snap.get("semantic_index_json"), dict) else {}
+            scene_obj = b_snap.get("scene_json") if isinstance(b_snap.get("scene_json"), dict) else {}
+            title_val = str(b_snap.get("title") or "Untitled Board")
+            kind_val = str(b_snap.get("diagram_kind") or "flowchart")
+            phase_val = str(b_snap.get("phase") or "inception")
+            thumb = render_board_thumbnail_svg(sem_idx, diagram_kind=kind_val, title=title_val)
+            if b_id in current_board_ids:
+                await session.execute(
+                    text(
+                        """
+                        UPDATE canvas_boards
+                        SET phase = :phase,
+                            title = :title,
+                            diagram_kind = :kind,
+                            semantic_index_json = CAST(:sem AS jsonb),
+                            scene_json = CAST(:scene AS jsonb),
+                            thumbnail_svg = :thumb,
+                            memory_summary = :mem,
+                            user_memory_notes = :notes,
+                            revision = revision + 1,
+                            updated_at = now()
+                        WHERE board_uuid = :b AND project_uuid = :p
+                        """
+                    ),
+                    {
+                        "phase": phase_val,
+                        "title": title_val,
+                        "kind": kind_val,
+                        "sem": json.dumps(sem_idx, default=str),
+                        "scene": json.dumps(scene_obj, default=str),
+                        "thumb": thumb,
+                        "mem": str(b_snap.get("memory_summary") or ""),
+                        "notes": str(b_snap.get("user_memory_notes") or ""),
+                        "b": b_id,
+                        "p": p_str,
+                    },
+                )
+
+        # Restore session active_board_uuid & phase BEFORE removing any boards created after the checkpoint.
+        restored_state: dict[str, Any] = {
+            **state,
+            "phase_ready": bool(snap_state.get("phase_ready", False)),
+            "vault_ready": bool(snap_state.get("vault_ready", False)),
+            "features": snap_state.get("features") or [],
+            "cards": snap_state.get("cards") or [],
+            "pending_questions": snap_state.get("pending_questions") or [],
+            "turn_checkpoints": kept_checkpoints,
+        }
+        if "dossier" in snap_state and snap_state["dossier"] is not None:
+            restored_state["dossier"] = snap_state["dossier"]
+        if "pending_graph_updates" in snap_state:
+            if snap_state["pending_graph_updates"] is not None:
+                restored_state["pending_graph_updates"] = snap_state["pending_graph_updates"]
+            else:
+                restored_state.pop("pending_graph_updates", None)
+        restored_state.pop("checkpoint_message_uuids", None)
+
+        await session.execute(
+            text(
+                """
+                UPDATE canvas_sessions
+                SET phase = :phase,
+                    active_board_uuid = CAST(:ab AS uuid),
+                    state_json = CAST(:st AS jsonb),
+                    updated_at = now()
+                WHERE session_uuid = :s
+                """
+            ),
+            {
+                "phase": next_phase,
+                "ab": next_active_board if next_active_board in current_board_ids else None,
+                "st": json.dumps(restored_state, default=str),
+                "s": resolved_session_uuid,
+            },
+        )
+
+        # Delete any boards that were newly created after the checkpoint (keeping at least 1 board).
+        kept_set = set(kept_board_uuids)
+        extra_boards = [
+            b_id for b_id in current_board_ids if kept_set and b_id not in kept_set
+        ]
+        if extra_boards and len(current_board_ids) - len(extra_boards) >= 1:
+            await session.execute(
+                text(
+                    """
+                    DELETE FROM canvas_boards
+                    WHERE session_uuid = :s
+                      AND project_uuid = :p
+                      AND board_uuid = ANY(CAST(:ids AS uuid[]))
+                    """
+                ),
+                {"s": resolved_session_uuid, "p": p_str, "ids": extra_boards},
+            )
+
+        board_edits_reverted = True
+
+    if hasattr(session, "commit"):
+        await session.commit()
+    invalidate_project_cache(p_str)
+
+    refreshed = await get_or_create_canvas_session(
+        session,
+        project_uuid=p_str,
+        user_uuid=u_str,
+        session_uuid=resolved_session_uuid,
+        convo_uuid=resolved_convo_uuid,
+        include_all_scenes=True,
+    )
+    return {
+        "session": strip_internal_canvas_state(refreshed),
+        "deleted_count": msg_res["deleted_count"],
+        "deleted_message_uuids": msg_res["deleted_message_uuids"],
+        "restored_prompt": msg_res["restored_prompt"],
+        "board_edits_reverted": board_edits_reverted,
     }
