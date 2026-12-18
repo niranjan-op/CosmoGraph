@@ -34,11 +34,27 @@ def assess(
     unmet = [r.id for r in requirements if r.id not in covered]
     conflicts = list(open_conflicts or [])
     results = results or {}
-    # a complete task with no result entry is treated as criteria-met
-    criteria_met = all(
+    completed_reqs = {
+        req_id
+        for t in tasks
+        if t.status == "complete"
+        and all(c.met for c in (results[t.task_id].criteria if t.task_id in results else []))
+        for req_id in t.owns
+    }
+
+    def _superseded(task: ResearchTask) -> bool:
+        return bool(task.owns) and all(req_id in completed_reqs for req_id in task.owns)
+
+    has_unresolved_failure = any(
+        t.status in ("failed", "blocked") and not _superseded(t)
+        for t in tasks
+    )
+    criteria_met = (not has_unresolved_failure) and all(
         c.met
         for t in tasks
-        if t.status == "complete" and t.task_id in results
+        if t.status in ("complete", "partial")
+        and (t.status == "complete" or not _superseded(t))
+        and t.task_id in results
         for c in results[t.task_id].criteria
     )
 

@@ -13,6 +13,10 @@ class JobCancelledError(RuntimeError):
     """Raised by a worker handler when `jobs.cancel_requested` is set by the user."""
 
 
+class TerminalJobError(RuntimeError):
+    """Raised by a worker handler for non-retryable terminal failures (e.g. corrupt/unsafe archive)."""
+
+
 class TaskRegistry:
     """Tracks in-process detached asyncio tasks keyed by job ID with clean cancel and shutdown."""
 

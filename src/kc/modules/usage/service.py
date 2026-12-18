@@ -472,6 +472,28 @@ async def refund_usage_event(session: AsyncSession, event_uuid: str) -> bool:
                 "kind": row["kind"],
             },
         )
+    # Also refund estimated USD spend_micros so refunded failed calls do not prematurely trip the daily budget breaker.
+    refund_cost = _unit_cost_micros_for_kind(str(row["kind"]), int(row["amount"]))
+    if refund_cost > 0:
+        await session.execute(
+            text(
+                """
+                UPDATE usage
+                SET used = GREATEST(0, used - :amt)
+                WHERE scope_type = :st
+                  AND scope_id = :sid
+                  AND day = :day
+                  AND kind = :kind
+                """
+            ),
+            {
+                "amt": int(refund_cost),
+                "st": "global",
+                "sid": "global",
+                "day": row["day"],
+                "kind": "spend_micros",
+            },
+        )
     return True
 
 
@@ -852,7 +874,7 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
             "doc_upload": settings.user_daily_uploads,
             "web_search": settings.user_daily_web_searches,
             "serp_search": limits["serp_per_day"],
-            "active_research_runs": 1,
+            "active_research_runs": settings.research_max_active_runs_per_user,
             "max_file_size_bytes": MAX_FILE_SIZE,
             "max_messages_per_conversation": settings.chat_max_messages_per_conversation,
             "max_query_chars": settings.chat_max_query_chars,
@@ -880,7 +902,15 @@ async def get_user_usage_summary(session: AsyncSession, user_uuid: str) -> dict[
         "resources": resources,
         "search_limits": limits,
         "web_search_status": {
-            "vertex_enabled": not bool((settings.openrouter_api_key or "").strip()),
+            "vertex_enabled": bool(
+                settings.google_genai_use_vertexai
+                and (
+                    settings.vertex_api_key
+                    or settings.google_api_key
+                    or settings.gemini_api_key
+                    or settings.google_cloud_project
+                )
+            ),
         },
         "global_budget": global_status.get("budget"),
     }

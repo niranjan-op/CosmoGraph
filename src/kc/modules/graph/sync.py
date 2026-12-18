@@ -5,7 +5,7 @@ and `evidence` stay in Postgres.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import text
 
@@ -22,6 +22,18 @@ SET n.type = $type,
     n.name = $name,
     n.status = $status,
     n.aliases = $aliases
+REMOVE n.summary, n.text, n.source_doc_uuids
+"""
+
+BATCH_UPSERT_NODES_CYPHER = """
+UNWIND $rows AS row
+MERGE (n:Node {project_uuid: row.project_uuid, node_uuid: row.node_uuid})
+SET n.type = row.type,
+    n.role = row.role,
+    n.layer = row.layer,
+    n.name = row.name,
+    n.status = row.status,
+    n.aliases = row.aliases
 REMOVE n.summary, n.text, n.source_doc_uuids
 """
 
@@ -42,7 +54,9 @@ DETACH DELETE n
 
 
 def _edge_cypher(rel_type: str) -> str:
-    safe_rel = rel_type if rel_type in ALLOWED_EDGE_TYPES else "REL"
+    if rel_type not in ALLOWED_EDGE_TYPES:
+        raise ValueError(f"Refusing to sync unsupported edge type to AuraDB: {rel_type!r}")
+    safe_rel = rel_type
     return f"""
     MATCH (s:Node {{node_uuid: $src_node, project_uuid: $project_uuid}})
     MATCH (d:Node {{node_uuid: $dst_node, project_uuid: $project_uuid}})
@@ -54,6 +68,52 @@ def _edge_cypher(rel_type: str) -> str:
         r.aspects = $aspects,
         r.status = $status
     """
+
+
+def _batch_edge_cypher(rel_type: str) -> str:
+    if rel_type not in ALLOWED_EDGE_TYPES:
+        raise ValueError(f"Refusing to batch-sync unsupported edge type to AuraDB: {rel_type!r}")
+    safe_rel = rel_type
+    return f"""
+    UNWIND $rows AS row
+    MATCH (s:Node {{node_uuid: row.src_node, project_uuid: row.project_uuid}})
+    MATCH (d:Node {{node_uuid: row.dst_node, project_uuid: row.project_uuid}})
+    MERGE (s)-[r:{safe_rel} {{edge_uuid: row.edge_uuid}}]->(d)
+    SET r.project_uuid = row.project_uuid,
+        r.type = row.type,
+        r.kind = row.kind,
+        r.scope = row.scope,
+        r.aspects = row.aspects,
+        r.status = row.status
+    """
+
+
+def _node_row_params(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "node_uuid": str(payload["node_uuid"]),
+        "project_uuid": str(payload["project_uuid"]),
+        "type": payload.get("type", "Module"),
+        "role": payload.get("role", "Structure"),
+        "layer": payload.get("layer", "What"),
+        "name": payload.get("name", ""),
+        "status": payload.get("status", "agreed"),
+        "aliases": payload.get("aliases") or [],
+    }
+
+
+def _edge_row_params(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    edge_type = str(payload.get("type", "JUSTIFIES"))
+    return edge_type, {
+        "edge_uuid": str(payload["edge_uuid"]),
+        "project_uuid": str(payload["project_uuid"]),
+        "src_node": str(payload["src_node"]),
+        "dst_node": str(payload["dst_node"]),
+        "type": edge_type,
+        "kind": payload.get("kind"),
+        "scope": payload.get("scope"),
+        "aspects": payload.get("aspects") or [],
+        "status": payload.get("status", "agreed"),
+    }
 
 
 async def _apply_change(neo_session: Any, op: str, payload: dict[str, Any]) -> None:
@@ -99,6 +159,14 @@ async def _apply_change(neo_session: Any, op: str, payload: dict[str, Any]) -> N
 
 async def sync_project_to_aura(project_uuid: str) -> dict[str, Any]:
     """Apply pending `graph_changes` rows for `project_uuid` in order and advance `graph_sync_state`."""
+    if not settings.neo4j_enabled:
+        return {
+            "applied": 0,
+            "last_applied_change_id": 0,
+            "skipped": True,
+            "backend": "postgres",
+            "reason": "neo4j_disabled",
+        }
     async with SessionLocal() as pg:
         last_id = (
             await pg.execute(
@@ -127,8 +195,40 @@ async def sync_project_to_aura(project_uuid: str) -> dict[str, Any]:
     try:
         driver = get_driver()
         async with driver.session(database=settings.neo4j_database) as neo:
-            for row in changes:
-                await _apply_change(neo, row["op"], row["payload"])
+            # Batch contiguous runs of >=2 `upsert_node` or same-type `upsert_edge` ops into UNWIND
+            # calls to eliminate WAN round-trip amplification while preserving exact change ordering.
+            i = 0
+            total = len(changes)
+            while i < total:
+                op = changes[i]["op"]
+                if op == "upsert_node":
+                    j = i
+                    while j < total and changes[j]["op"] == "upsert_node":
+                        j += 1
+                    if j - i >= 2:
+                        rows = [_node_row_params(changes[k]["payload"]) for k in range(i, j)]
+                        await neo.run(BATCH_UPSERT_NODES_CYPHER, rows=rows)
+                    else:
+                        await _apply_change(neo, op, changes[i]["payload"])
+                    i = j
+                elif op == "upsert_edge":
+                    first_type = str(changes[i]["payload"].get("type", "JUSTIFIES"))
+                    j = i
+                    while (
+                        j < total
+                        and changes[j]["op"] == "upsert_edge"
+                        and str(changes[j]["payload"].get("type", "JUSTIFIES")) == first_type
+                    ):
+                        j += 1
+                    if j - i >= 2:
+                        rows = [_edge_row_params(changes[k]["payload"])[1] for k in range(i, j)]
+                        await neo.run(cast(Any, _batch_edge_cypher(first_type)), rows=rows)
+                    else:
+                        await _apply_change(neo, op, changes[i]["payload"])
+                    i = j
+                else:
+                    await _apply_change(neo, op, changes[i]["payload"])
+                    i += 1
     except Exception as exc:
         raise AuraUnavailableError(f"Failed to sync changes to AuraDB: {exc}") from exc
 
@@ -152,6 +252,14 @@ async def sync_project_to_aura(project_uuid: str) -> dict[str, Any]:
 
 async def sync_project_to_aura_if_pending(project_uuid: str) -> dict[str, Any]:
     """Sync pending `graph_changes` to Aura only when new changes exist beyond `graph_sync_state`."""
+    if not settings.neo4j_enabled:
+        return {
+            "applied": 0,
+            "last_applied_change_id": 0,
+            "skipped": True,
+            "backend": "postgres",
+            "reason": "neo4j_disabled",
+        }
     async with SessionLocal() as pg:
         row = (
             await pg.execute(
@@ -175,6 +283,14 @@ async def sync_project_to_aura_if_pending(project_uuid: str) -> dict[str, Any]:
 
 async def purge_project_from_aura(project_uuid: str) -> dict[str, Any]:
     """Remove all projected nodes/edges for `project_uuid` from AuraDB and clear `graph_sync_state`."""
+    if not settings.neo4j_enabled:
+        return {
+            "purged": False,
+            "skipped": True,
+            "project_uuid": str(project_uuid),
+            "backend": "postgres",
+            "reason": "neo4j_disabled",
+        }
     try:
         driver = get_driver()
         async with driver.session(database=settings.neo4j_database) as neo:

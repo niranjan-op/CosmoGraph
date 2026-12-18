@@ -285,8 +285,21 @@ def _split_markdown_chunks(doc_uuid: str, rel_path: str, content: str) -> list[d
     sections: list[tuple[str, str]] = []
     heading = rel_path
     buf: list[str] = []
+    in_fence = False
+    fence_marker = ""
     for line in body.splitlines():
-        if line.startswith("#"):
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = marker
+            elif stripped.startswith(fence_marker):
+                in_fence = False
+                fence_marker = ""
+            buf.append(line)
+            continue
+        if not in_fence and re.match(r"^#{1,6}\s+", line):
             if buf:
                 sections.append((heading, "\n".join(buf).strip()))
                 buf = []
@@ -303,7 +316,14 @@ def _split_markdown_chunks(doc_uuid: str, rel_path: str, content: str) -> list[d
             continue
         start = 0
         while start < len(sec_text):
-            piece = sec_text[start : start + _MAX_CHUNK_CHARS].strip()
+            end = min(len(sec_text), start + _MAX_CHUNK_CHARS)
+            if end < len(sec_text):
+                cut = sec_text.rfind("\n", start + _MAX_CHUNK_CHARS // 2, end)
+                if cut <= start:
+                    cut = sec_text.rfind(" ", start + _MAX_CHUNK_CHARS // 2, end)
+                if cut > start:
+                    end = cut
+            piece = sec_text[start:end].strip()
             if piece:
                 text_hash = hashlib.sha256(piece.encode("utf-8")).hexdigest()[:16]
                 chunks.append(
@@ -319,7 +339,7 @@ def _split_markdown_chunks(doc_uuid: str, rel_path: str, content: str) -> list[d
                     }
                 )
                 ordinal += 1
-            start += _MAX_CHUNK_CHARS
+            start = end
     return chunks
 
 
@@ -604,7 +624,7 @@ async def import_project_vault(
                     "ref": ev.ref or ev.filename or "vault-import",
                     "excerpt": ev.excerpt,
                 }
-                for ev in node.evidence[:3]
+                for ev in node.evidence
             ]
             try:
                 res = await create_or_merge_node(

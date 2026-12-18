@@ -22,11 +22,10 @@ from src.kc.modules.ingestion.parsers.models import (
     safe_text,
 )
 
-MAX_FIGURES_PER_DOC = 10
-DEFAULT_MAX_CHUNK_CHARS = 1800
+MAX_FIGURES_PER_DOC = 20
+DEFAULT_MAX_CHUNK_CHARS = 1400
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_TOC_DOT_LEADER_RE = re.compile(r"\.{4,}\s*\d+\s*$")
 _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
 
@@ -38,18 +37,6 @@ def _clean_heading_title(raw: str) -> str:
     ):
         title = title[2:-2].strip()
     return title
-
-
-def _is_toc_block(text: str, heading_path: str) -> bool:
-    """Detect Table of Contents / document index blocks so they don't pollute semantic search."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return True
-    dot_leader_lines = sum(1 for ln in lines if _TOC_DOT_LEADER_RE.search(ln))
-    if dot_leader_lines >= 2 and dot_leader_lines >= len(lines) * 0.5:
-        return True
-    lower_heading = heading_path.lower()
-    return bool(any(tok in lower_heading for tok in ("table of contents", "contents")) and dot_leader_lines >= 1)
 
 
 def _split_markdown_into_blocks(markdown: str) -> list[dict[str, Any]]:
@@ -182,9 +169,9 @@ def _contextualize(heading_path: str, body: str) -> str:
 
 
 def _table_signature(columns: list[str], rows: list[list[str]]) -> str:
-    sample = "|".join(safe_text(c).lower() for c in columns)
-    first_row = "|".join(safe_text(c).lower() for c in (rows[0] if rows else []))
-    return f"{sample}||{first_row}||{len(rows)}"
+    cols_norm = "|".join(safe_text(c).lower() for c in columns)
+    rows_norm = "\n".join("|".join(safe_text(c).lower() for c in row) for row in rows)
+    return hashlib.sha256(f"{cols_norm}||{rows_norm}".encode()).hexdigest()
 
 
 async def _enrich_figures(
@@ -192,9 +179,12 @@ async def _enrich_figures(
     filename: str,
     storage_path: str | None,
 ) -> dict[str, dict[str, Any]]:
-    """Describe up to `MAX_FIGURES_PER_DOC` non-decorative image crops with the vision LLM."""
+    """Describe up to `settings.max_figures_per_doc` non-decorative image crops with the vision LLM."""
+    from src.kc.core.config import settings
+
+    max_figs = max(1, int(getattr(settings, "max_figures_per_doc", MAX_FIGURES_PER_DOC)))
     picture_lookup: dict[str, dict[str, Any]] = {}
-    llm_candidates = [fig for fig in figures if fig.png_bytes and not fig.description][:MAX_FIGURES_PER_DOC]
+    llm_candidates = [fig for fig in figures if fig.png_bytes and not fig.description][:max_figs]
     sem = asyncio.Semaphore(4)
 
     async def _describe_one(fig: ParsedFigure) -> None:
@@ -230,7 +220,8 @@ async def _enrich_figures(
                 entry["doc_kind"] = fig.doc_kind
             if fig.mermaid:
                 entry["mermaid"] = fig.mermaid
-            if fig.needs_raw_image:
+            # Preserve figures beyond the vision budget with `needs_raw_image=True` instead of silently dropping them.
+            if fig.needs_raw_image or (fig.png_bytes and not fig.description):
                 entry["needs_raw_image"] = True
                 if storage_path:
                     entry["storage_path"] = storage_path
@@ -267,7 +258,7 @@ async def build_chunks_from_document(
         if not buf_texts:
             return
         body = "\n\n".join(buf_texts).strip()
-        if body and not _is_toc_block(body, buf_heading):
+        if body:
             raw_records.append(
                 {
                     "kind": "text",
@@ -322,8 +313,6 @@ async def build_chunks_from_document(
             if not text_val:
                 continue
             cur_heading = _current_heading_path()
-            if _is_toc_block(text_val, cur_heading):
-                continue
 
             if buf_texts and buf_heading != cur_heading:
                 _flush_text_buffer()
@@ -362,7 +351,12 @@ async def build_chunks_from_document(
                 extra_text.append(f"```mermaid\n{fig_entry['mermaid']}\n```")
 
             if not extra_embed and not extra_text:
-                continue
+                if fig_entry.get("needs_raw_image"):
+                    stub = f"[Figure {fig.picture_id} on page {page_no} requires visual inspection]"
+                    extra_embed.append(stub)
+                    extra_text.append(stub)
+                else:
+                    continue
 
             embed_body = _contextualize(cur_heading, "\n".join(extra_embed or extra_text))
             text_body = _contextualize(cur_heading, "\n".join(extra_text))
@@ -385,7 +379,6 @@ async def build_chunks_from_document(
     _flush_text_buffer()
 
     seen_hashes: set[str] = set()
-    occurrence_counts: dict[tuple[str, str], int] = {}
     page_para_counters: dict[int, int] = {}
     chunks: list[dict[str, Any]] = []
 
@@ -401,9 +394,7 @@ async def build_chunks_from_document(
         seen_hashes.add(text_hash)
 
         heading_path = rec["heading_path"]
-        key = (heading_path, text_hash)
-        occ = occurrence_counts.get(key, 0)
-        occurrence_counts[key] = occ + 1
+        occ = 0
 
         pages = rec["pages"]
         page_start = pages[0] if pages else 1

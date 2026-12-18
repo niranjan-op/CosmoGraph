@@ -25,21 +25,34 @@ from src.kc.modules.canvas.graph_sync import (
     normalize_graph_node_key,
 )
 from src.kc.modules.canvas.mini_research import run_canvas_mini_research
+from src.kc.modules.canvas.retrieval import (
+    load_canvas_workspace_context,
+    run_canvas_retrieval_tools,
+)
 from src.kc.modules.canvas.schemas import CanvasCard, CanvasDigest, CanvasPhase
 from src.kc.modules.canvas.service import (
     derive_project_title_from_prompt,
     get_or_create_canvas_session,
+    merge_open_questions,
+    update_board_memory,
 )
 from src.kc.modules.canvas.turn_engine import (
     build_canvas_card_from_dict,
     persist_and_emit_diagram,
     run_single_pass_discovery_llm,
+    synthesize_board_memory_fallback,
 )
 from src.kc.modules.chat.agent import (
     _extract_ephemeral_payloads,
     _is_vision_model,
 )
+from src.kc.modules.chat.compaction import (
+    ConversationWindowFullError,
+    assert_conversation_within_window_limit,
+    compact_conversation,
+)
 from src.kc.modules.usage.budget import (
+    AppShutdownError,
     assert_not_shutdown_sync,
     reconcile_llm_token_cost,
     usd_to_micros,
@@ -80,6 +93,431 @@ def _build_multimodal_user_content(
     return content
 
 
+async def _maybe_auto_compact_canvas(
+    *,
+    session: AsyncSession,
+    project_uuid: str,
+    convo_uuid: str,
+    user_uuid: str,
+    mode: Literal["managed", "byok"],
+    model: str | None,
+    byok_api_key: str | None,
+    base_url: str | None,
+    emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+) -> dict[str, Any] | None:
+    """Run best-effort rolling auto-compaction for a canvas conversation after a completed turn."""
+    should_try = isinstance(session, AsyncSession) or (
+        getattr(compact_conversation, "__module__", None) != "src.kc.modules.chat.compaction"
+    )
+    if not should_try:
+        return None
+    try:
+        compact_res = await compact_conversation(
+            session,
+            project_uuid=project_uuid,
+            convo_uuid=convo_uuid,
+            user_uuid=user_uuid,
+            model=model,
+            mode=mode,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            force=False,
+        )
+        if compact_res.get("compacted"):
+            if hasattr(session, "commit"):
+                await session.commit()
+            await emit(
+                "trace",
+                {
+                    "id": "tr-compact",
+                    "kind": "reasoning",
+                    "status": "done",
+                    "title": "Compacted older conversation turns into rolling memory",
+                    "description": (
+                        f"{compact_res.get('newly_compacted_messages', 0)} messages summarized · "
+                        f"{compact_res.get('compacted_message_count', 0)} total compacted"
+                    ),
+                },
+            )
+        return compact_res
+    except AppShutdownError:
+        raise
+    except Exception as compact_exc:  # noqa: BLE001
+        logger.warning("Canvas auto-compaction skipped (%s): %s", convo_uuid, scrub_secrets(str(compact_exc)))
+        if hasattr(session, "rollback"):
+            try:
+                await session.rollback()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return None
+
+
+async def _gather_canvas_evidence(
+    *,
+    session: AsyncSession,
+    user_uuid: str,
+    project_uuid: str,
+    convo_uuid: str,
+    project_name: str,
+    phase: CanvasPhase,
+    query: str,
+    vision: str,
+    board_memory: str = "",
+    effort: Literal["low", "medium", "high"],
+    mode: Literal["managed", "byok"],
+    requested_model: str | None,
+    resolved_model: str,
+    byok_api_key: str | None,
+    base_url: str | None,
+    serp_api_key: str | None,
+    search_limits_override: dict[str, int] | None,
+    web_search: bool,
+    source_scope: list[str],
+    excluded_docs: list[str],
+    docs_meta: dict[str, dict[str, Any]],
+    workspace_manifest: str,
+    has_graph_nodes: bool,
+    recent_messages: list[dict[str, Any]],
+    conversation_summary: str | None,
+    quoted_elements: list[dict[str, Any]] | None,
+    chat_model_override: Any,
+    emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Gather project document/graph retrieval evidence and (when enabled) web mini-research concurrently."""
+    async def _on_trace(step: dict[str, Any]) -> None:
+        await emit("trace", step)
+
+    async def _run_doc_retrieval() -> dict[str, Any] | None:
+        if not source_scope and not has_graph_nodes:
+            return None
+        tool_llm: Any | None = None
+        if chat_model_override is not None:
+            tool_llm = chat_model_override
+        else:
+            try:
+                tool_llm, _ = chat_model_for_request(
+                    mode=mode,
+                    model=requested_model if mode == "byok" else None,
+                    byok_api_key=byok_api_key,
+                    base_url=base_url,
+                    tier=("medium" if effort == "high" else "light"),
+                    max_output_tokens=1024,
+                    reasoning=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Canvas retrieval tool model setup failed (non-fatal): %s", exc)
+        effective_vision = vision
+        if board_memory.strip():
+            effective_vision = (
+                f"{vision}\n\nActive board memory:\n{board_memory.strip()[:600]}"
+                if vision.strip()
+                else f"Active board memory:\n{board_memory.strip()[:600]}"
+            )
+        try:
+            return await run_canvas_retrieval_tools(
+                project_uuid=project_uuid,
+                user_uuid=user_uuid,
+                convo_uuid=convo_uuid,
+                project_name=project_name,
+                phase=phase,
+                query=query,
+                vision=effective_vision,
+                source_scope=source_scope,
+                excluded_docs=excluded_docs,
+                docs_meta=docs_meta,
+                workspace_manifest=workspace_manifest,
+                has_graph_nodes=has_graph_nodes,
+                recent_messages=recent_messages,
+                conversation_summary=conversation_summary,
+                quoted_elements=quoted_elements,
+                effort=effort,
+                mode=mode,
+                model_name=resolved_model,
+                byok_api_key=byok_api_key,
+                base_url=base_url,
+                tool_model=tool_llm,
+                meter_standalone=(isinstance(session, AsyncSession) and mode == "managed"),
+                on_trace=_on_trace,
+            )
+        except AppShutdownError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            err_txt = scrub_secrets(str(exc))
+            logger.warning("Canvas document/graph retrieval failed: %s", err_txt)
+            await emit(
+                "trace",
+                {
+                    "id": "canvas-retrieval-error",
+                    "kind": "step",
+                    "status": "error",
+                    "title": "Project document/graph retrieval failed",
+                    "detail": err_txt[:180],
+                },
+            )
+            return None
+
+    async def _run_web_research() -> dict[str, Any] | None:
+        if not web_search:
+            return None
+        planner_llm: Any | None = None
+        subagent_factory: Any | None = None
+        if chat_model_override is not None:
+            planner_llm = chat_model_override
+            subagent_factory = lambda _step: chat_model_override
+        else:
+            try:
+                planner_llm, _ = chat_model_for_request(
+                    mode=mode,
+                    model=requested_model if mode == "byok" else None,
+                    byok_api_key=byok_api_key,
+                    base_url=base_url,
+                    tier="light",
+                    max_output_tokens=1200,
+                    reasoning=False,
+                )
+
+                def _build_subagent_model(step: Literal["subagent", "subagent_escalated"]) -> Any:
+                    tier_choice: Literal["light", "medium"] = (
+                        "medium" if step == "subagent_escalated" else "light"
+                    )
+                    mdl, _ = chat_model_for_request(
+                        mode=mode,
+                        model=requested_model if mode == "byok" else None,
+                        byok_api_key=byok_api_key,
+                        base_url=base_url,
+                        tier=tier_choice,
+                        max_output_tokens=1800,
+                        reasoning=(step == "subagent_escalated"),
+                    )
+                    return mdl
+
+                subagent_factory = _build_subagent_model
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Canvas mini-research model setup failed (non-fatal): %s", exc)
+        if planner_llm is None or subagent_factory is None:
+            return None
+        try:
+            return await run_canvas_mini_research(
+                session=session,
+                user_uuid=user_uuid,
+                project_uuid=project_uuid,
+                convo_uuid=convo_uuid,
+                project_name=project_name,
+                phase=phase,
+                query=query,
+                vision=vision,
+                effort=effort,
+                mode=mode,
+                model=resolved_model,
+                byok_api_key=byok_api_key,
+                base_url=base_url,
+                serp_api_key=serp_api_key,
+                search_limits_override=search_limits_override,
+                recent_messages=recent_messages,
+                quoted_elements=quoted_elements,
+                source_scope=source_scope,
+                excluded_docs=excluded_docs,
+                docs_meta=docs_meta,
+                planner_model=planner_llm,
+                subagent_model_factory=subagent_factory,
+                on_trace=_on_trace,
+            )
+        except AppShutdownError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            err_txt = scrub_secrets(str(exc))
+            logger.warning("Canvas mini-research wave failed: %s", err_txt)
+            await emit(
+                "trace",
+                {
+                    "id": "canvas-research-error",
+                    "kind": "step",
+                    "status": "error",
+                    "title": "Web research wave failed",
+                    "detail": err_txt[:180],
+                },
+            )
+            return None
+
+    doc_ev, web_ev = await asyncio.gather(_run_doc_retrieval(), _run_web_research())
+    return doc_ev, web_ev
+
+
+async def _resolve_canvas_window(
+    session: AsyncSession,
+    *,
+    sess: dict[str, Any],
+    convo_uuid: str,
+) -> tuple[dict[str, Any], str | None, str | None, int, int]:
+    """Load/validate conversation window state and raise `ConversationWindowFullError` if full."""
+    window_info: dict[str, Any] = dict(sess.get("window") or {})
+    if isinstance(session, AsyncSession):
+        live_window = await assert_conversation_within_window_limit(session, convo_uuid)
+        window_info["summary"] = live_window.get("summary")
+        wm_raw = live_window.get("compacted_through_created_at")
+        window_info["compacted_through_created_at"] = (
+            wm_raw.isoformat() if wm_raw is not None and hasattr(wm_raw, "isoformat") else wm_raw
+        )
+        window_info["compacted_message_count"] = int(live_window.get("compacted_message_count") or 0)
+        window_info["compacted_at"] = live_window.get("compacted_at")
+        window_info["message_count"] = int(live_window.get("total_messages") or 0)
+        window_info["max_messages"] = int(
+            live_window.get("max_messages") or settings.chat_max_messages_per_conversation
+        )
+
+    convo_summary: str | None = (
+        str(window_info["summary"]).strip()
+        if window_info.get("summary") and str(window_info["summary"]).strip()
+        else None
+    )
+    compacted_wm: str | None = (
+        str(window_info["compacted_through_created_at"])
+        if window_info.get("compacted_through_created_at")
+        else None
+    )
+    window_msg_count = int(window_info.get("message_count") or len(sess.get("messages") or []))
+    window_max_msgs = int(window_info.get("max_messages") or settings.chat_max_messages_per_conversation)
+    if window_msg_count >= window_max_msgs:
+        raise ConversationWindowFullError(
+            convo_uuid=convo_uuid,
+            message_count=window_msg_count,
+            max_messages=window_max_msgs,
+            has_summary=bool(convo_summary),
+        )
+    return window_info, convo_summary, compacted_wm, window_msg_count, window_max_msgs
+
+
+def _merge_canvas_visited_resources(
+    state: dict[str, Any],
+    *,
+    ai_uuid: str,
+    doc_visited: list[dict[str, Any]],
+    turn_sources: list[dict[str, Any]],
+    turn_failed: list[dict[str, Any]],
+) -> None:
+    """Merge document, graph, web, and failed-URL items into `state['visited_resources']`."""
+    if not (doc_visited or turn_sources or turn_failed):
+        return
+    existing_visited = [
+        dict(item)
+        for item in (state.get("visited_resources") or [])
+        if isinstance(item, dict)
+    ]
+    by_key: dict[str, dict[str, Any]] = {}
+    ordered_keys: list[str] = []
+    for item in existing_visited:
+        k = str(item.get("url") or item.get("id") or "").strip()
+        if k:
+            by_key[k] = item
+            ordered_keys.append(k)
+
+    for dv in doc_visited:
+        if not isinstance(dv, dict):
+            continue
+        key = str(dv.get("id") or "").strip()
+        if not key:
+            continue
+        entry = {**dv, "message_uuid": ai_uuid}
+        if key in by_key:
+            ordered_keys = [ok for ok in ordered_keys if ok != key]
+        by_key[key] = entry
+        ordered_keys.append(key)
+
+    for src in turn_sources:
+        if not isinstance(src, dict):
+            continue
+        src_type = str(src.get("type") or "url").lower()
+        kind = "web" if src_type == "url" else ("graph" if src_type == "node" else "document")
+        raw_url = str(src.get("url") or "").strip() or None
+        key = str(raw_url or src.get("id") or "").strip()
+        if not key:
+            continue
+        entry = {
+            "id": str(src.get("id") or key),
+            "kind": kind,
+            "title": str(src.get("title") or raw_url or key)[:180],
+            "url": raw_url,
+            "excerpt": str(src.get("excerpt") or "")[:360],
+            "status": "fetched" if kind == "web" else "examined",
+            "message_uuid": ai_uuid,
+        }
+        if key in by_key:
+            ordered_keys = [ok for ok in ordered_keys if ok != key]
+        by_key[key] = entry
+        ordered_keys.append(key)
+
+    for fail in turn_failed:
+        if not isinstance(fail, dict):
+            continue
+        raw_url = str(fail.get("url") or "").strip()
+        if not raw_url:
+            continue
+        entry = {
+            "id": raw_url,
+            "kind": "web",
+            "title": raw_url[:180],
+            "url": raw_url,
+            "excerpt": str(fail.get("error") or fail.get("next_step") or "Access blocked")[:360],
+            "status": "blocked",
+            "http_status": fail.get("http_status"),
+            "error": str(fail.get("error") or "")[:240],
+            "message_uuid": ai_uuid,
+        }
+        if raw_url in by_key:
+            ordered_keys = [ok for ok in ordered_keys if ok != raw_url]
+        by_key[raw_url] = entry
+        ordered_keys.append(raw_url)
+
+    state["visited_resources"] = [by_key[k] for k in ordered_keys[-60:]]
+
+
+async def _persist_board_memory_if_changed(
+    *,
+    session: AsyncSession,
+    project_uuid: str,
+    boards: list[dict[str, Any]],
+    active_board: dict[str, Any] | None,
+    target_board_uuid: str | None,
+    turn_out: Any,
+    emitted_patches: list[dict[str, Any]],
+    clean_query: str,
+) -> dict[str, Any] | None:
+    """Persist updated per-board rolling memory so all threads on this board share context."""
+    target_board_obj = next(
+        (b for b in boards if b.get("board_uuid") == target_board_uuid),
+        active_board,
+    )
+    prev_board_mem = str((target_board_obj or {}).get("memory_summary") or "").strip()
+    model_board_mem = scrub_secrets((getattr(turn_out, "board_memory_update", "") or "").strip())
+    diagram_obj = getattr(turn_out, "diagram", None)
+    diagram_summary_txt = str(getattr(diagram_obj, "summary", "") or "").strip() if diagram_obj else ""
+    next_board_mem = model_board_mem
+    if not next_board_mem and (emitted_patches or (not prev_board_mem and target_board_obj)):
+        next_board_mem = synthesize_board_memory_fallback(
+            target_board_obj,
+            user_query=clean_query,
+            diagram_summary=diagram_summary_txt,
+            existing_memory=prev_board_mem,
+        )
+    if not target_board_uuid or not next_board_mem or next_board_mem == prev_board_mem:
+        return None
+    try:
+        saved_mem = await update_board_memory(
+            session,
+            project_uuid=str(project_uuid),
+            board_uuid=str(target_board_uuid),
+            memory_summary=next_board_mem,
+            commit=False,
+        )
+        if saved_mem and target_board_obj is not None:
+            target_board_obj["memory_summary"] = saved_mem["memory_summary"]
+            target_board_obj["memory_updated_at"] = saved_mem["memory_updated_at"]
+        return saved_mem
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Canvas board memory persist failed (non-fatal): %s", exc)
+        return None
+
+
 async def run_canvas_turn(
     *,
     session: AsyncSession,
@@ -87,10 +525,13 @@ async def run_canvas_turn(
     user_uuid: str,
     query: str,
     turn_id: str | None = None,
+    session_uuid: str | None = None,
+    convo_uuid: str | None = None,
     board_uuid: str | None = None,
     phase: CanvasPhase | None = None,
     digest: CanvasDigest | None = None,
     quoted_elements: list[dict[str, Any]] | None = None,
+    answered_question_ids: list[str] | None = None,
     freehand_snapshot_data_url: str | None = None,
     ephemeral_attachments: list[dict[str, Any]] | None = None,
     mode: Literal["managed", "byok"] = "managed",
@@ -126,14 +567,27 @@ async def run_canvas_turn(
         if inspect.isawaitable(res):
             await res
 
-    sess = await get_or_create_canvas_session(
-        session, project_uuid=str(project_uuid), user_uuid=str(user_uuid)
-    )
-    session_uuid = sess["session_uuid"]
-    convo_uuid = sess["convo_uuid"]
+    if session_uuid or convo_uuid:
+        sess = await get_or_create_canvas_session(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user_uuid),
+            session_uuid=session_uuid,
+            convo_uuid=convo_uuid,
+        )
+    else:
+        sess = await get_or_create_canvas_session(
+            session, project_uuid=str(project_uuid), user_uuid=str(user_uuid)
+        )
+    resolved_session_uuid: str = str(sess["session_uuid"])
+    resolved_convo_uuid: str = str(sess["convo_uuid"])
     active_phase: CanvasPhase = phase or sess["phase"]
     boards: list[dict[str, Any]] = list(sess["boards"])
     state: dict[str, Any] = dict(sess["state"])
+
+    window_info, convo_summary, compacted_wm, window_msg_count, window_max_msgs = await _resolve_canvas_window(
+        session, sess=sess, convo_uuid=resolved_convo_uuid
+    )
 
     target_board_uuid = board_uuid or sess["active_board_uuid"]
     active_board = next((b for b in boards if b["board_uuid"] == target_board_uuid), None)
@@ -223,7 +677,7 @@ async def run_canvas_turn(
         ),
         {
             "m": human_uuid,
-            "c": convo_uuid,
+            "c": resolved_convo_uuid,
             "u": str(user_uuid),
             "content": scrub_secrets(clean_query),
             "mode": mode,
@@ -239,7 +693,7 @@ async def run_canvas_turn(
         ),
         {
             "m": ai_uuid,
-            "c": convo_uuid,
+            "c": resolved_convo_uuid,
             "u": str(user_uuid),
             "mode": mode,
             "model": resolved_model,
@@ -254,7 +708,7 @@ async def run_canvas_turn(
             WHERE session_uuid = :s
             """
         ),
-        {"st": json.dumps(state), "s": session_uuid},
+        {"st": json.dumps(state), "s": resolved_session_uuid},
     )
 
     quota_event_uuid: str | None = None
@@ -274,7 +728,7 @@ async def run_canvas_turn(
         "init",
         {
             "turn_id": ai_uuid,
-            "session_uuid": session_uuid,
+            "session_uuid": resolved_session_uuid,
             "project_uuid": str(project_uuid),
             "project_name": sess["project_name"],
             "human_message_uuid": human_uuid,
@@ -288,11 +742,21 @@ async def run_canvas_turn(
         usd_to_micros(settings.llm_min_cost_per_call_usd) if quota_event_uuid is not None else 0
     )
 
-    recent_messages = list(sess.get("messages") or [])
+    all_loaded_messages = list(sess.get("messages") or [])
+    if compacted_wm:
+        recent_messages = [
+            m
+            for m in all_loaded_messages
+            if not m.get("created_at") or str(m["created_at"]) > compacted_wm
+        ]
+        if not recent_messages:
+            recent_messages = all_loaded_messages[-settings.chat_recent_history_messages :]
+    else:
+        recent_messages = all_loaded_messages
     initial_dossier = load_dossier_from_state(state)
     if not initial_dossier.original_user_prompt:
         first_human = next(
-            (str(m.get("content") or "").strip()[:2000] for m in recent_messages if m.get("type") == "human" and str(m.get("content") or "").strip()),
+            (str(m.get("content") or "").strip()[:2000] for m in all_loaded_messages if m.get("type") == "human" and str(m.get("content") or "").strip()),
             clean_query[:2000],
         )
         initial_dossier = initial_dossier.model_copy(update={"original_user_prompt": first_human})
@@ -321,85 +785,66 @@ async def run_canvas_turn(
             existing_graph_nodes = await load_project_graph_summary(
                 session, project_uuid=str(project_uuid)
             )
-            # End read-only transaction so the pooled DB connection is returned before
-            # long-running mini-research and LLM streaming HTTP calls begin.
-            if isinstance(session, AsyncSession):
-                await session.commit()
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not preload existing graph nodes: %s", exc)
+            logger.warning("Could not preload existing graph nodes: %s", scrub_secrets(str(exc)))
             if hasattr(session, "rollback"):
                 try:
                     await session.rollback()
                 except Exception:  # noqa: BLE001, S110
                     pass
 
-        research_brief: dict[str, Any] | None = None
-        if web_search:
-            async def _on_research_trace(step: dict[str, Any]) -> None:
-                await _emit("trace", step)
+        source_scope, excluded_docs, docs_meta, workspace_manifest = await load_canvas_workspace_context(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=resolved_convo_uuid,
+            user_uuid=str(user_uuid),
+        )
+        # End read-only transaction so the pooled DB connection is returned before
+        # long-running retrieval tools, mini-research, and LLM streaming HTTP calls begin.
+        if isinstance(session, AsyncSession):
+            await session.commit()
 
-            planner_llm: Any | None = None
-            subagent_factory: Any | None = None
-            if chat_model_override is not None:
-                planner_llm = chat_model_override
-                subagent_factory = lambda _step: chat_model_override
-            else:
-                try:
-                    planner_llm, _ = chat_model_for_request(
-                        mode=mode,
-                        model=requested_model if mode == "byok" else None,
-                        byok_api_key=byok_api_key,
-                        base_url=base_url,
-                        tier="light",
-                        max_output_tokens=360,
-                        reasoning=False,
-                    )
-
-                    def _build_subagent_model(step: Literal["subagent", "subagent_escalated"]) -> Any:
-                        tier_choice: Literal["light", "medium"] = (
-                            "medium" if step == "subagent_escalated" else "light"
-                        )
-                        mdl, _ = chat_model_for_request(
-                            mode=mode,
-                            model=requested_model if mode == "byok" else None,
-                            byok_api_key=byok_api_key,
-                            base_url=base_url,
-                            tier=tier_choice,
-                            max_output_tokens=1800,
-                            reasoning=(step == "subagent_escalated"),
-                        )
-                        return mdl
-
-                    subagent_factory = _build_subagent_model
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Canvas mini-research model setup failed (non-fatal): %s", exc)
-
-            if planner_llm is not None and subagent_factory is not None:
-                try:
-                    research_brief = await run_canvas_mini_research(
-                        session=session,
-                        user_uuid=str(user_uuid),
-                        project_uuid=str(project_uuid),
-                        convo_uuid=convo_uuid,
-                        project_name=sess["project_name"],
-                        phase=active_phase,
-                        query=clean_query,
-                        vision=initial_dossier.vision,
-                        effort=effort,
-                        mode=mode,
-                        model=resolved_model,
-                        byok_api_key=byok_api_key,
-                        base_url=base_url,
-                        serp_api_key=serp_api_key,
-                        search_limits_override=search_limits_override,
-                        recent_messages=recent_messages,
-                        quoted_elements=quoted_elements,
-                        planner_model=planner_llm,
-                        subagent_model_factory=subagent_factory,
-                        on_trace=_on_research_trace,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Canvas mini-research wave failed (non-fatal): %s", exc)
+        active_board_memory_parts = [
+            str((active_board or {}).get("user_memory_notes") or "").strip(),
+            str((active_board or {}).get("memory_summary") or "").strip(),
+        ]
+        active_board_memory = "\n\n".join(p for p in active_board_memory_parts if p)
+        existing_open_questions = merge_open_questions(
+            list(state.get("pending_questions") or []),
+            [],
+            answered_ids=answered_question_ids or (),
+            query_text=clean_query,
+        )
+        document_evidence, research_brief = await _gather_canvas_evidence(
+            session=session,
+            user_uuid=str(user_uuid),
+            project_uuid=str(project_uuid),
+            convo_uuid=resolved_convo_uuid,
+            project_name=sess["project_name"],
+            phase=active_phase,
+            query=clean_query,
+            vision=initial_dossier.vision,
+            board_memory=active_board_memory,
+            effort=effort,
+            mode=mode,
+            requested_model=requested_model,
+            resolved_model=resolved_model,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            serp_api_key=serp_api_key,
+            search_limits_override=search_limits_override,
+            web_search=web_search,
+            source_scope=source_scope,
+            excluded_docs=excluded_docs,
+            docs_meta=docs_meta,
+            workspace_manifest=workspace_manifest,
+            has_graph_nodes=bool(existing_graph_nodes),
+            recent_messages=recent_messages,
+            conversation_summary=convo_summary,
+            quoted_elements=quoted_elements,
+            chat_model_override=chat_model_override,
+            emit=_emit,
+        )
 
         turn_out, total_input_tokens, total_output_tokens, streamed_live = await run_single_pass_discovery_llm(
             session=session,
@@ -413,14 +858,24 @@ async def run_canvas_turn(
             quoted_elements=quoted_elements,
             existing_graph_nodes=existing_graph_nodes,
             research_brief=research_brief,
+            workspace_manifest=workspace_manifest or None,
+            document_evidence=document_evidence,
             phase_ready=bool(state.get("phase_ready")),
             vault_ready=bool(state.get("vault_ready")),
+            open_questions=existing_open_questions,
             recent_messages=recent_messages,
+            conversation_summary=convo_summary,
             user_content=multimodal_content,
             clean_query=clean_query,
             effort=effort,
             on_reply_delta=_on_reply_delta,
         )
+        retrieval_metrics = (document_evidence or {}).get("metrics") or {}
+        total_input_tokens += int(retrieval_metrics.get("input_tokens") or 0)
+        total_output_tokens += int(retrieval_metrics.get("output_tokens") or 0)
+        retrieval_llm_calls = int(retrieval_metrics.get("llm_calls") or 0)
+        if mode == "managed" and isinstance(session, AsyncSession) and retrieval_llm_calls > 0:
+            reserved_micros += retrieval_llm_calls * usd_to_micros(settings.llm_min_cost_per_call_usd)
 
         # Let the agent itself set a clean project title on early turns rather than relying on regex string chopping
         if turn_out.project_title and (
@@ -458,7 +913,7 @@ async def run_canvas_turn(
             try:
                 diag_res = await persist_and_emit_diagram(
                     session=session,
-                    session_uuid=session_uuid,
+                    session_uuid=resolved_session_uuid,
                     project_uuid=str(project_uuid),
                     phase=active_phase,
                     boards=boards,
@@ -509,14 +964,33 @@ async def run_canvas_turn(
                 )
             )
 
-        # 4. Emit interactive QuestionDeck immediately
-        emitted_questions = [q.model_dump() for q in turn_out.questions]
+        # 4. Accumulate open questions into persistent queue (resolving any answered on this turn)
+        new_emitted_questions = [q.model_dump() for q in turn_out.questions]
+        target_board_for_q = next(
+            (b for b in boards if b.get("board_uuid") == target_board_uuid),
+            active_board,
+        )
+        emitted_questions = merge_open_questions(
+            existing_open_questions,
+            new_emitted_questions,
+            answered_ids=answered_question_ids or (),
+            query_text=clean_query,
+            board_uuid=str(target_board_uuid) if target_board_uuid else None,
+            board_title=str((target_board_for_q or {}).get("title") or "") or None,
+            message_uuid=ai_uuid,
+        )
         state["pending_questions"] = emitted_questions
-        if emitted_questions:
+        if new_emitted_questions:
             state["pending_questions_message_uuid"] = ai_uuid
-            await _emit("questions", {"questions": emitted_questions, "message_uuid": ai_uuid})
-        else:
-            state.pop("pending_questions_message_uuid", None)
+        if emitted_questions or answered_question_ids:
+            await _emit(
+                "questions",
+                {
+                    "questions": emitted_questions,
+                    "new_count": len(new_emitted_questions),
+                    "message_uuid": ai_uuid,
+                },
+            )
 
         # 5. Stage Knowledge Graph deltas instead of auto-writing after every turn (user clicks Update Graph manually):
         pending_bucket = state.get("pending_graph_updates")
@@ -573,66 +1047,14 @@ async def run_canvas_turn(
 
         turn_sources = list((research_brief or {}).get("sources") or [])
         turn_failed = list((research_brief or {}).get("failed_urls") or [])
-        if turn_sources or turn_failed:
-            existing_visited = [
-                dict(item)
-                for item in (state.get("visited_resources") or [])
-                if isinstance(item, dict)
-            ]
-            by_key: dict[str, dict[str, Any]] = {}
-            ordered_keys: list[str] = []
-            for item in existing_visited:
-                k = str(item.get("url") or item.get("id") or "").strip()
-                if k:
-                    by_key[k] = item
-                    ordered_keys.append(k)
-
-            for src in turn_sources:
-                if not isinstance(src, dict):
-                    continue
-                src_type = str(src.get("type") or "url").lower()
-                kind = "web" if src_type == "url" else ("graph" if src_type == "node" else "document")
-                raw_url = str(src.get("url") or "").strip() or None
-                key = str(raw_url or src.get("id") or "").strip()
-                if not key:
-                    continue
-                entry = {
-                    "id": str(src.get("id") or key),
-                    "kind": kind,
-                    "title": str(src.get("title") or raw_url or key)[:180],
-                    "url": raw_url,
-                    "excerpt": str(src.get("excerpt") or "")[:360],
-                    "status": "fetched" if kind == "web" else "examined",
-                    "message_uuid": ai_uuid,
-                }
-                if key in by_key:
-                    ordered_keys = [ok for ok in ordered_keys if ok != key]
-                by_key[key] = entry
-                ordered_keys.append(key)
-
-            for fail in turn_failed:
-                if not isinstance(fail, dict):
-                    continue
-                raw_url = str(fail.get("url") or "").strip()
-                if not raw_url:
-                    continue
-                entry = {
-                    "id": raw_url,
-                    "kind": "web",
-                    "title": raw_url[:180],
-                    "url": raw_url,
-                    "excerpt": str(fail.get("error") or fail.get("next_step") or "Access blocked")[:360],
-                    "status": "blocked",
-                    "http_status": fail.get("http_status"),
-                    "error": str(fail.get("error") or "")[:240],
-                    "message_uuid": ai_uuid,
-                }
-                if raw_url in by_key:
-                    ordered_keys = [ok for ok in ordered_keys if ok != raw_url]
-                by_key[raw_url] = entry
-                ordered_keys.append(raw_url)
-
-            state["visited_resources"] = [by_key[k] for k in ordered_keys[-60:]]
+        doc_visited = list((document_evidence or {}).get("visited_resources") or [])
+        _merge_canvas_visited_resources(
+            state,
+            ai_uuid=ai_uuid,
+            doc_visited=doc_visited,
+            turn_sources=turn_sources,
+            turn_failed=turn_failed,
+        )
         pending_graph_count = len(state["pending_graph_updates"]["nodes"])
         graph_updates_summary: dict[str, Any] = {
             "synced_nodes": [],
@@ -654,6 +1076,18 @@ async def run_canvas_turn(
         await _emit(
             "trace",
             {"id": "canvas-architect", "kind": "step", "status": "done", "title": "Ready"},
+        )
+
+        # 2b. Persist per-board rolling memory so every chat thread on this board shares context
+        board_memory_payload = await _persist_board_memory_if_changed(
+            session=session,
+            project_uuid=str(project_uuid),
+            boards=boards,
+            active_board=active_board,
+            target_board_uuid=target_board_uuid,
+            turn_out=turn_out,
+            emitted_patches=emitted_patches,
+            clean_query=clean_query,
         )
 
         await session.execute(
@@ -690,7 +1124,7 @@ async def run_canvas_turn(
                 "phase": active_phase,
                 "b": target_board_uuid,
                 "st": json.dumps(state),
-                "s": session_uuid,
+                "s": resolved_session_uuid,
             },
         )
         if session is not None and mode == "managed":
@@ -703,14 +1137,36 @@ async def run_canvas_turn(
         if hasattr(session, "commit"):
             await session.commit()
 
+        # Best-effort rolling auto-compaction (exact same method, thresholds & graph curation as workspace chats).
+        compact_res = await _maybe_auto_compact_canvas(
+            session=session,
+            project_uuid=str(project_uuid),
+            convo_uuid=resolved_convo_uuid,
+            user_uuid=str(user_uuid),
+            mode=mode,
+            model=resolved_model,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+            emit=_emit,
+        )
+
+        final_summary = (compact_res or {}).get("summary") or convo_summary
+        final_compacted_cnt = int(
+            (compact_res or {}).get("compacted_message_count")
+            or window_info.get("compacted_message_count")
+            or 0
+        )
+        final_msg_count = window_msg_count + 2
+
         done_payload = {
-            "session_uuid": session_uuid,
+            "session_uuid": resolved_session_uuid,
             "project_uuid": str(project_uuid),
             "project_name": sess["project_name"],
             "ai_message_uuid": ai_uuid,
             "answer": clean_answer,
             "phase": active_phase,
             "active_board_uuid": target_board_uuid,
+            "board_memory": board_memory_payload,
             "state": state,
             "cards": emitted_cards,
             "patches": emitted_patches,
@@ -719,10 +1175,22 @@ async def run_canvas_turn(
             "web_sources": turn_sources,
             "failed_urls": turn_failed,
             "visited_resources": list(state.get("visited_resources") or []),
+            "compaction": compact_res,
+            "window": {
+                "summary": final_summary,
+                "compacted_message_count": final_compacted_cnt,
+                "compacted_at": (compact_res or {}).get("compacted_at") or window_info.get("compacted_at"),
+                "message_count": final_msg_count,
+                "max_messages": window_max_msgs,
+                "window_full": final_msg_count >= window_max_msgs,
+            },
+            "doc_count": len(source_scope) if source_scope else int(sess.get("doc_count") or 0),
             "metrics": {
-                "llm_calls": 1,
+                "llm_calls": 1 + int(retrieval_metrics.get("llm_calls") or 0),
                 "input_tokens": total_input_tokens,
                 "output_tokens": total_output_tokens,
+                "tool_calls_used": int(retrieval_metrics.get("tool_calls_used") or 0),
+                "document_chunks_retrieved": len((document_evidence or {}).get("chunks") or []),
             },
         }
         await _emit("done", done_payload)

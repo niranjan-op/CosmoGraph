@@ -216,14 +216,18 @@ async def describe_image(
         return await _call_image_llm(data, mime_type, TASK.format(filename=filename), model=model)
     except AppShutdownError:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception as first_exc:  # noqa: BLE001
+        import logging as _logging
+
+        _logging.getLogger(__name__).warning("Primary image description failed for %s: %s", filename, first_exc)
         try:
             label = await _call_image_llm(data, mime_type, RETRY_TASK.format(filename=filename), model=model)
             label.needs_raw_image = True
             return label
         except AppShutdownError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception as retry_exc:  # noqa: BLE001
+            _logging.getLogger(__name__).warning("Retry image description failed for %s: %s", filename, retry_exc)
             return ImageLabel(doc_kind="other", description="", mermaid=None, needs_raw_image=True)
 
 

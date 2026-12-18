@@ -34,7 +34,12 @@ _JUSTIFY_LINK_TYPES = {"JUSTIFIES", "SATISFIES", "RELIES_ON"}
 
 
 def _resolve_backend(backend: str | None) -> Literal["auto", "neo4j", "postgres"]:
-    raw = backend if (backend is not None and backend != "auto") else settings.graph_read_backend
+    if backend is not None and backend != "auto":
+        raw = backend
+    else:
+        if not settings.neo4j_enabled:
+            return "postgres"
+        raw = settings.graph_read_backend
     if raw in ("neo4j", "aura"):
         return "neo4j"
     if raw == "postgres":
@@ -43,7 +48,11 @@ def _resolve_backend(backend: str | None) -> Literal["auto", "neo4j", "postgres"
 
 
 def _should_try_neo4j(resolved_backend: Literal["auto", "neo4j", "postgres"]) -> bool:
-    return resolved_backend in ("auto", "neo4j")
+    if resolved_backend == "postgres":
+        return False
+    if resolved_backend == "neo4j":
+        return True
+    return bool(settings.neo4j_enabled)
 
 
 async def _run_with_backend_fallback[T](
@@ -304,7 +313,7 @@ async def _pg_architecture_lint(
         nid for nid, n in node_map.items() if (n.get("status") or "agreed") == "superseded"
     }
     for e in edges:
-        if e["edge_type"] == "SUPERSEDES":
+        if e["edge_type"] == "SUPERSEDES" and (e.get("scope") or "full") == "full":
             src_status = (node_map.get(e["src_node"], {}).get("status") or "agreed")
             if src_status != "rejected":
                 superseded_ids.add(e["dst_node"])

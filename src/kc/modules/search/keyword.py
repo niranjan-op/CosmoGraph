@@ -1,10 +1,13 @@
 """Project-scoped keyword search (`pg_textsearch` BM25 and `tsvector` fallback) over partitioned `chunks`."""
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
 from sqlalchemy import text
+
+_KEYWORD_TOKEN_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
 
 
 def partition_table_name(project_uuid: str | uuid.UUID) -> tuple[str, str]:
@@ -95,4 +98,26 @@ async def tsvector_search(
             },
         )
     ).all()
-    return [(str(r.chunk_id), float(r.score)) for r in rows if float(r.score) > 0.0]
+    hits = [(str(r.chunk_id), float(r.score)) for r in rows if float(r.score) > 0.0]
+    if hits:
+        return hits
+
+    # Strict websearch AND returned nothing (common when models pass 5+ keywords or filenames):
+    # relax to an OR query across distinct alphanumeric terms so passages matching most terms rank highest.
+    tokens = list(dict.fromkeys(_KEYWORD_TOKEN_RE.findall(clean_q.replace("_", " ").replace("-", " "))))
+    if len(tokens) >= 2:
+        or_query = " OR ".join(tokens[:12])
+        or_rows = (
+            await session.execute(
+                stmt,
+                {
+                    "p": p_str,
+                    "q": or_query,
+                    "has_excluded": has_excluded,
+                    "excluded": excluded_list,
+                    "k": int(k),
+                },
+            )
+        ).all()
+        return [(str(r.chunk_id), float(r.score)) for r in or_rows if float(r.score) > 0.0]
+    return []

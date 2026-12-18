@@ -5,6 +5,7 @@ import {
   CheckCircle2Icon,
   FileTextIcon,
   FolderKanbanIcon,
+  LayoutGridIcon,
   LogOutIcon,
   MessageSquareIcon,
   MoonIcon,
@@ -143,7 +144,7 @@ export function ProjectsPage(): React.ReactElement {
     setSyncing(true)
     setSyncError(null)
     try {
-      await refreshBackendHealth()
+      void refreshBackendHealth()
       const mergedProjects = await syncProjectsWithBackend(user?.idToken, store)
       const next = { ...store, projects: mergedProjects }
       setStore(next)
@@ -377,9 +378,23 @@ export function ProjectsPage(): React.ReactElement {
               <span className="hidden sm:inline">CosmoGraph</span>
             </Link>
             <Separator orientation="vertical" className="hidden h-5 bg-border sm:block" />
-            <span className="truncate rounded-md border border-border bg-card px-2.5 py-0.5 text-[13px] font-medium text-foreground/85">
-              Workspaces
-            </span>
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5">
+              <span
+                aria-current="page"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-xs font-medium text-foreground shadow-2xs ring-1 ring-border/70"
+              >
+                <FolderKanbanIcon className="size-3.5" aria-hidden="true" />
+                <span>Workspaces</span>
+              </span>
+              <Link
+                to="/boards"
+                data-testid="kc-projects-boards-nav"
+                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <LayoutGridIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
+                <span>Boards</span>
+              </Link>
+            </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">

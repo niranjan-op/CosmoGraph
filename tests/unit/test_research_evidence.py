@@ -24,8 +24,10 @@ def test_unknown_evidence_id_dropped():
     assert verify_findings([finding("nope", "quick brown fox")], LEDGER) == []
 
 
-def test_short_quote_only_needs_id():
-    assert len(verify_findings([finding("c1", "unrelated")], LEDGER)) == 1
+def test_short_quote_still_verified_against_source():
+    assert verify_findings([finding("c1", "unrelated")], LEDGER) == []
+    assert verify_findings([finding("c1", "")], LEDGER) == []
+    assert len(verify_findings([finding("c1", "brown fox")], LEDGER)) == 1
 
 
 def test_ledger_dedupes_by_id():

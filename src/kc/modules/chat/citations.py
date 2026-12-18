@@ -140,8 +140,6 @@ def humanize_answer_references(
             return f"({joined})"
         return "" if _is_internal_id_leak(match.group(0)) else match.group(0)
 
-    out = _LABELED_HEX_CLAUSE_RE.sub(_replace_labeled_clause, answer)
-
     known = sorted((re.escape(k) for k in labels if k), key=len, reverse=True)
     known_short_prefixes = sorted(
         (
@@ -164,43 +162,48 @@ def humanize_answer_references(
                 found.append(lbl)
         return _dedupe_labels(found)
 
-    # 1. Bracketed groups made only of identifiers: "[chunk_id=a, chunk_id=b]" -> "(file, p. 2, ¶ 1; …)"
     group_re = re.compile(
         rf"[\[(【]\s*{id_token.replace('(?P<id>', '(?:')}(?:\s*[,;]\s*{id_token.replace('(?P<id>', '(?:')})*\s*[\])】]"
     )
-    out = group_re.sub(lambda m: f"({'; '.join(_labels_for(m.group(0)))})" if _labels_for(m.group(0)) else "", out)
 
-    # 2. Any remaining bare identifiers.
     def _replace_single(m: re.Match[str]) -> str:
         lbl = _resolve_id_or_prefix(m.group("id"))
         if lbl:
             return f"({lbl})"
         return "" if _is_internal_id_leak(m.group(0)) else m.group(0)
 
-    out = single_token_re.sub(_replace_single, out)
+    # Protect fenced code blocks from reference rewriting and whitespace normalization.
+    fence_parts = re.split(r"(```[\s\S]*?```)", answer)
 
-    # 3. Tidy artefacts left behind by removals, double coordinates, and broken wrappers.
-    out = re.sub(
-        r"\(\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2\s*\)",
-        r"(\1, \2)",
-        out,
-    )
-    out = re.sub(
-        r"\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2",
-        r"(\1, \2)",
-        out,
-    )
-    out = re.sub(r"\(([^(),]+),\s*(pp?\.\s*[^()]+)\)\s*\(\1\)", r"(\1, \2)", out)
-    out = re.sub(r"\[\(\s*([^\[\]]+?)\s*\)\]", r"(\1)", out)
-    out = re.sub(r"\(\(\s*([^()]+?)\s*\)\)", r"(\1)", out)
-    out = re.sub(r"\(\s*[;,]\s*", "(", out)
-    out = re.sub(r"\s*[;,]\s*\)", ")", out)
-    out = re.sub(r";\s*;+", ";", out)
-    out = re.sub(r",\s*,+", ",", out)
-    out = re.sub(r"\(\s*[,;]?\s*\)|\[\s*\]", "", out)
-    out = re.sub(r"[ \t]{2,}", " ", out)
-    out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
-    return out.strip()
+    def _humanize_prose(prose: str) -> str:
+        out = _LABELED_HEX_CLAUSE_RE.sub(_replace_labeled_clause, prose)
+        out = group_re.sub(lambda m: f"({'; '.join(_labels_for(m.group(0)))})" if _labels_for(m.group(0)) else "", out)
+        out = single_token_re.sub(_replace_single, out)
+
+        out = re.sub(
+            r"\(\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2\s*\)",
+            r"(\1, \2)",
+            out,
+        )
+        out = re.sub(
+            r"\(\s*([^(),]+),\s*(pp?\.\s*\d+(?:[–-]\d+)?(?:,\s*¶\s*\d+(?:[–-]\d+)?)?)\s*\),\s*\2",
+            r"(\1, \2)",
+            out,
+        )
+        out = re.sub(r"\(([^(),]+),\s*(pp?\.\s*[^()]+)\)\s*\(\1\)", r"(\1, \2)", out)
+        out = re.sub(r"\[\(\s*([^\[\]]+?)\s*\)\]", r"(\1)", out)
+        out = re.sub(r"\(\(\s*([^()]+?)\s*\)\)", r"(\1)", out)
+        out = re.sub(r"\(\s*[;,]\s*", "(", out)
+        out = re.sub(r"\s*[;,]\s*\)", ")", out)
+        out = re.sub(r";\s*;+", ";", out)
+        out = re.sub(r",\s*,+", ",", out)
+        out = re.sub(r"\(\s*[,;]?\s*\)|\[\s*\]", "", out)
+        out = re.sub(r"(?<=\S)[ \t]{2,}", " ", out)
+        out = re.sub(r"[ \t]+([.,;:!?])", r"\1", out)
+        return out
+
+    rebuilt = [part if idx % 2 == 1 else _humanize_prose(part) for idx, part in enumerate(fence_parts)]
+    return "".join(rebuilt).strip()
 
 
 def format_page_paragraph_label(chunk: dict[str, Any]) -> tuple[str, int, int, int, int]:
@@ -240,7 +243,7 @@ def _resolve_node_to_document_citation(
     meta_by_doc: dict[str, dict[str, Any]],
     excluded_set: set[str],
     allowed_docs: set[str] | None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Resolve an internal graph node to its backing source document, page, and paragraph."""
     raw_ev = node.get("evidence")
     evidence_list: list[Any] = list(raw_ev) if isinstance(raw_ev, list) else []
@@ -289,27 +292,44 @@ def _resolve_node_to_document_citation(
             "score": "Document",
         }
 
-    # Fallback when node evidence chunk wasn't in `shown_chunks`: use evidence doc_uuid or first allowed doc
+    # Fallback when node evidence chunk wasn't in `shown_chunks`:
+    # If the node carries explicit document provenance, validate it against allowed/excluded docs.
+    # Otherwise return an honest Knowledge Graph node citation (never fabricate a random PDF or fake p. 1).
     doc_id = str((matched_ev or {}).get("doc_uuid") or node.get("doc_uuid") or "")
-    if not doc_id and meta_by_doc:
-        for candidate_doc_id in meta_by_doc:
-            if candidate_doc_id not in excluded_set and (allowed_docs is None or candidate_doc_id in allowed_docs):
-                doc_id = candidate_doc_id
-                break
     doc_info = meta_by_doc.get(doc_id) or {}
+    filename = str(node.get("filename") or doc_info.get("filename") or "").strip()
+    if not doc_id and not filename:
+        return {
+            "source_kind": "node",
+            "source_id": nid,
+            "doc_uuid": None,
+            "filename": str(node.get("name") or "Knowledge Graph Node"),
+            "heading_path": str(node.get("type") or "Knowledge Graph"),
+            "page_label": "Knowledge Graph",
+            "page_start": None,
+            "page_end": None,
+            "para_start": None,
+            "para_end": None,
+            "excerpt": str(node.get("summary") or node.get("text") or node.get("name") or "")[:240],
+            "score": "Graph",
+        }
+    if doc_id and (doc_id in excluded_set or (allowed_docs is not None and doc_id not in allowed_docs)):
+        return None
     source_id = str((matched_ev or {}).get("ref") or nid)
-    synthetic_chunk = {
-        "page_start": (matched_ev or {}).get("page_start") or node.get("page_start") or 1,
-        "page_end": (matched_ev or {}).get("page_end") or node.get("page_end") or 1,
-        "para_start": (matched_ev or {}).get("para_start") or node.get("para_start") or 1,
-        "para_end": (matched_ev or {}).get("para_end") or node.get("para_end") or 1,
-    }
-    page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(synthetic_chunk)
-    filename = str(
-        node.get("filename")
-        or doc_info.get("filename")
-        or "Document Source"
-    )
+    raw_p_start = (matched_ev or {}).get("page_start") or node.get("page_start")
+    raw_p_end = (matched_ev or {}).get("page_end") or node.get("page_end")
+    raw_para_start = (matched_ev or {}).get("para_start") or node.get("para_start")
+    raw_para_end = (matched_ev or {}).get("para_end") or node.get("para_end")
+    if raw_p_start or raw_para_start:
+        synthetic_chunk = {
+            "page_start": raw_p_start,
+            "page_end": raw_p_end,
+            "para_start": raw_para_start,
+            "para_end": raw_para_end,
+        }
+        page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(synthetic_chunk)
+    else:
+        page_label, p_start, p_end, para_start, para_end = ("", None, None, None, None)
     heading = str(node.get("heading_path") or node.get("name") or "Document Section")
     excerpt = str(
         (matched_ev or {}).get("excerpt")
@@ -322,7 +342,7 @@ def _resolve_node_to_document_citation(
         "source_kind": "chunk",
         "source_id": source_id,
         "doc_uuid": doc_id or None,
-        "filename": filename,
+        "filename": filename or "Document Source",
         "heading_path": heading,
         "page_label": page_label,
         "page_start": p_start,
@@ -428,6 +448,7 @@ def validate_and_build_citations(
         seen_source_ids.add(cid)
         rank += 1
 
+    kept_nodes: list[str] = []
     for nid in accepted_nodes:
         node = shown_nodes[nid]
         resolved = _resolve_node_to_document_citation(
@@ -438,20 +459,25 @@ def validate_and_build_citations(
             excluded_set=excluded_set,
             allowed_docs=allowed_docs,
         )
+        if resolved is None:
+            rejected_nodes.append(nid)
+            continue
+        kept_nodes.append(nid)
         resolved_sid = str(resolved["source_id"])
+        resolved_kind = str(resolved.get("source_kind") or "chunk")
         if resolved_sid in seen_source_ids:
             continue
         seen_source_ids.add(resolved_sid)
         citation_details.append(
             {
-                "citation_id": f"cit-chunk-{rank}",
+                "citation_id": f"cit-{resolved_kind}-{rank}",
                 **resolved,
                 "rank": rank,
             }
         )
         message_sources.append(
             {
-                "source_kind": "chunk",
+                "source_kind": resolved_kind,
                 "source_id": resolved_sid,
                 "rank": rank,
             }
@@ -479,7 +505,7 @@ def validate_and_build_citations(
     return {
         "citations": {
             "chunk_ids": accepted_chunks,
-            "node_uuids": accepted_nodes,
+            "node_uuids": kept_nodes,
             "urls": accepted_urls,
         },
         "rejected_citations": {

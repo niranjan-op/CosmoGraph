@@ -188,3 +188,14 @@ async def test_get_current_user_relinks_verified_email_on_users_email_key_confli
         await auth_mod.get_current_user(creds=creds, session=sess2)
     assert exc_info.value.status_code == 409
 
+    # Explicit local dev-token mode allows dev: tokens to relink existing local email rows
+    monkeypatch.setattr(auth_mod.settings, "allow_dev_auth_tokens", True)
+    dev_creds = HTTPAuthorizationCredentials(
+        scheme="Bearer",
+        credentials="dev:dev_user_1:user@example.com:Example User",
+    )
+    sess3 = _FakeSession(relink_row=existing)
+    row3 = await auth_mod.get_current_user(creds=dev_creds, session=sess3)
+    assert row3["user_uuid"] == "u-123"
+    assert sess3.relink_params is not None and sess3.relink_params["can_relink"] is True
+

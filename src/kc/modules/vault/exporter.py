@@ -554,11 +554,12 @@ async def analyze_vault_graph(project_uuid: str, state: VaultProjectState) -> di
     try:
         lint_res = await graph_analytics.architecture_lint(project_uuid=str(project_uuid))
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Vault export architecture_lint skipped: %s", exc)
+        logger.warning("Vault export architecture_lint failed: %s", exc)
+        lint_res = {"total_findings": 0, "findings": [], "error": scrub_secrets(str(exc))}
     try:
         struct_res = await graph_analytics.structural_importance(project_uuid=str(project_uuid), top_k=12)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Vault export structural_importance skipped: %s", exc)
+        logger.warning("Vault export structural_importance failed: %s", exc)
     return {"lint": lint_res, "structure": struct_res}
 
 
@@ -1154,7 +1155,9 @@ def render_deterministic_vault(
         f"# Architecture Lint Findings — {proj_name}",
         "",
     ]
-    if not findings:
+    if lint.get("error"):
+        lint_lines.append(f"Architecture lint unavailable due to error: {lint['error']}")
+    elif not findings:
         lint_lines.append("No active architectural drift findings detected.")
     else:
         for idx, item in enumerate(findings, start=1):
@@ -1715,8 +1718,8 @@ def _is_truncated_response(msg: Any) -> bool:
 
 
 def _clean_synthesized_markdown(raw: str) -> str:
-    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL)
-    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL)
+    # Only strip leading reasoning `<think>` tags so project docs discussing `<think>` mid-body stay intact.
+    cleaned = re.sub(r"\A\s*<think>.*?</think>\s*", "", raw or "", flags=re.DOTALL)
     cleaned = scrub_secrets(cleaned.strip())
     fence_match = _OUTER_FENCE_RE.match(cleaned)
     if fence_match:
@@ -1898,7 +1901,7 @@ async def synthesize_ai_vault_files(
                 chat_model,
                 system_prompt=_BRIEF_SYSTEM_PROMPT,
                 user_context=brief_ctx,
-                meter_standalone=(mode == "managed" and session is None),
+                meter_standalone=(mode == "managed"),
                 check_cancel=check_cancel,
                 on_initial_done=_consume_reserved_slot,
             )
@@ -1946,7 +1949,7 @@ async def synthesize_ai_vault_files(
                 chat_model,
                 system_prompt=_AGENTS_SYSTEM_PROMPT,
                 user_context=agents_ctx,
-                meter_standalone=(mode == "managed" and session is None),
+                meter_standalone=(mode == "managed"),
                 check_cancel=check_cancel,
                 on_initial_done=_consume_reserved_slot,
             )
@@ -2013,8 +2016,8 @@ async def synthesize_ai_vault_files(
             "edge_count": stats_obj.get("edge_count", len(state.edges)),
             "artifact_count": stats_obj.get("artifact_count", len(state.artifacts)),
         }
-        # Two-pass sync stabilizes exact byte counts between INDEX.md and vault.json.
-        for _ in range(2):
+        # Three-pass sync stabilizes exact byte counts between INDEX.md and vault.json.
+        for _ in range(3):
             updated["INDEX.md"] = build_index_markdown(
                 state,
                 files={k: v for k, v in updated.items() if k != "INDEX.md"},
@@ -2028,18 +2031,5 @@ async def synthesize_ai_vault_files(
                 if p != "vault.json"
             ]
             updated["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
-        updated["INDEX.md"] = build_index_markdown(
-            state,
-            files={k: v for k, v in updated.items() if k != "INDEX.md"},
-            stats=index_stats,
-            node_counts_by_type=node_counts,
-            exported_at=exported_at,
-        )
-        manifest_obj["files"] = [
-            {"path": p, "kind": _file_kind(p), "bytes": len(c.encode("utf-8"))}
-            for p, c in sorted(updated.items())
-            if p != "vault.json"
-        ]
-        updated["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
 
     return updated, ai_meta, warnings

@@ -34,6 +34,12 @@ const DiscoveryCanvasPage = lazy(() =>
   })),
 )
 
+const BoardsDashboardPage = lazy(() =>
+  import('./pages/BoardsDashboardPage').then((mod) => ({
+    default: mod.BoardsDashboardPage,
+  })),
+)
+
 function TitleSync(): null {
   const location = useLocation()
 
@@ -48,6 +54,8 @@ function TitleSync(): null {
       document.title = 'Create Account | CosmoGraph'
     } else if (p === '/projects') {
       document.title = 'Project Workspaces | CosmoGraph'
+    } else if (p === '/boards' || p.endsWith('/boards')) {
+      document.title = 'Boards Studio | CosmoGraph'
     } else if (p === '/canvas/new' || p.endsWith('/canvas')) {
       document.title = 'Discovery Canvas | CosmoGraph'
     } else if (p.endsWith('/knowledge-base')) {
@@ -123,6 +131,7 @@ export function App(): React.ReactElement {
                     element={<LoginPage initialMode="signup" />}
                   />
                   <Route path="/projects" element={<ProjectsPage />} />
+                  <Route path="/boards" element={<BoardsDashboardPage />} />
                   <Route path="/canvas/new" element={<DiscoveryCanvasPage />} />
                   <Route
                     path="/projects/:projectId"
@@ -131,6 +140,10 @@ export function App(): React.ReactElement {
                   <Route
                     path="/projects/:projectId/canvas"
                     element={<DiscoveryCanvasPage />}
+                  />
+                  <Route
+                    path="/projects/:projectId/boards"
+                    element={<BoardsDashboardPage />}
                   />
                   <Route
                     path="/projects/:projectId/knowledge-base"

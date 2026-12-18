@@ -537,21 +537,23 @@ async def test_multi_source_adds_order_of_relevance_question_unless_already_prov
         },
     )
 
-    # Case 1: multiple sources, no priority stated -> caps at 5 and ensures priority question is included.
+    # Case 1: multiple sources -> preserves the model's clarification questions without regex hijacking.
     g1 = build_research_graph(InMemorySaver())
     cfg1 = {"configurable": {"thread_id": "prio-q-1"}}
     p1 = await g1.ainvoke({"question": "Write an SRS for our platform"}, config=cfg1, context=ctx_multi)
     intr = p1["__interrupt__"][0].value
     assert intr["type"] == "clarify"
     assert len(intr["questions"]) == 5
-    assert any("order of relevance" in q.lower() or "priority" in q.lower() for q in intr["questions"])
+    assert intr["questions"] == ["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]
 
     resumed = await g1.ainvoke(
         Command(resume={"answers": ["", "", "", "", "Prioritize spec_v2.pdf over notes.pdf"]}),
         config=cfg1,
         context=ctx_multi,
     )
-    assert resumed["source_priority"] == "Prioritize spec_v2.pdf over notes.pdf"
+    assert resumed["clarifications"] == [
+        {"question": "Q5?", "answer": "Prioritize spec_v2.pdf over notes.pdf"}
+    ]
 
     # Case 2: priority already provided -> does NOT force a clarify interrupt.
     g2 = build_research_graph(InMemorySaver())

@@ -241,7 +241,29 @@ async def test_chat_propose_graph_update_tool_is_gated_and_blocked_in_subagents(
         base_url=None,
         model=None,
     )
-    tools = {t.name: t for t in build_turn_tools(ctx)}
+    # Without a DB session, propose_graph_update must NOT be registered (prevents fake "staged" no-op)
+    tools_no_sess = {t.name for t in build_turn_tools(ctx)}
+    assert "propose_graph_update" not in tools_no_sess
+
+    # With a DB session, propose_graph_update is registered and persists a real pending proposal
+    fake_sess = _ProposalSession()
+    ctx_with_sess = TurnToolContext(
+        project_uuid=ctx.project_uuid,
+        user_uuid=ctx.user_uuid,
+        convo_uuid=ctx.convo_uuid,
+        session=fake_sess,  # type: ignore[arg-type]
+        source_scope=[],
+        excluded_docs=[],
+        search_mode="hybrid",
+        allow_web=False,
+        serp_api_key=None,
+        search_limits_override=None,
+        mode="managed",
+        byok_api_key=None,
+        base_url=None,
+        model=None,
+    )
+    tools = {t.name: t for t in build_turn_tools(ctx_with_sess)}
     assert "propose_graph_update" in tools
 
     out_raw = await tools["propose_graph_update"].ainvoke(
@@ -255,9 +277,10 @@ async def test_chat_propose_graph_update_tool_is_gated_and_blocked_in_subagents(
     assert out["queued"] is True
     assert out["status"] == "pending"
     assert out["node_count"] == 1
+    assert out["proposal_uuid"] != "staged"
 
     # Research subagents must never get propose_graph_update
-    sub_tools = _filter_subagent_tools(ctx, ["propose_graph_update", "search"])
+    sub_tools = _filter_subagent_tools(ctx_with_sess, ["propose_graph_update", "search"])
     assert all(t.name != "propose_graph_update" for t in sub_tools)
 
 

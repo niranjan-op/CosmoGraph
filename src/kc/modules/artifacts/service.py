@@ -202,7 +202,7 @@ async def generate_project_artifact(
                 model=model,
                 byok_api_key=byok_api_key,
                 base_url=base_url,
-                tier="light",
+                tier=settings.artifact_tier,
             )
 
         quota_event_uuid: str | None = None
@@ -265,16 +265,13 @@ async def generate_project_artifact(
 
         try:
             art_sys = (
-                "You are Rustin AI, a sharp, warm, technically rigorous thinking partner and document author. "
+                "You are a sharp, technically rigorous document author. "
                 "Write a clean, well-structured Markdown document grounded strictly in the provided project "
-                "passages and context (and clearly noting any gaps when information is unavailable). "
-                "Always name the exact technical terms, acronyms, and mechanisms first, then clarify them "
-                "in plain language using concise, accurate analogies—never dilute technical concepts into "
-                "vague layman-only prose. Reference source documents naturally with their section, page, "
-                "and paragraph numbers (e.g., `(design.pdf, p. 2, ¶ 1)`), never expose raw internal UUIDs or "
-                "CosmoGraph's underlying database, vector, or graph infrastructure vendor names, "
-                "use clean headings, bullet lists, and tables that render cleanly to .txt, .md, .pdf, and .docx, "
-                "and close with a `## Breaking Down Every Point in Detail` section when covering complex technical topics."
+                "passages and context (clearly noting any gaps when information is unavailable). "
+                "Use exact technical terms, acronyms, and mechanisms, and clarify complex ideas concisely. "
+                "Reference source documents naturally with their section, page, and paragraph numbers "
+                "(e.g., `(design.pdf, p. 2, ¶ 1)`), never expose raw internal UUIDs, and use clean headings, "
+                "bullet lists, and tables that render cleanly to .txt, .md, .pdf, and .docx."
             )
             msg = await ainvoke_metered(
                 chat_model,
@@ -285,7 +282,9 @@ async def generate_project_artifact(
                 session=None,
             )
             content = message_text(msg).strip()
-        except (asyncio.CancelledError, AppShutdownError):
+            if not content:
+                raise RuntimeError("Artifact generation model returned empty content")
+        except BaseException as exc:
             if quota_event_uuid is not None:
                 try:
                     from src.kc.modules.usage.service import refund_usage_event
@@ -295,20 +294,10 @@ async def generate_project_artifact(
                         await session.commit()
                 except Exception as refund_exc:  # noqa: BLE001
                     logger.warning("Artifact quota refund failed: %s", scrub_secrets(str(refund_exc)))
+            if isinstance(exc, (asyncio.CancelledError, AppShutdownError)):
+                raise
+            logger.warning("Artifact LLM generation failed: %s", scrub_secrets(str(exc)))
             raise
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Artifact LLM call fell back to deterministic template: %s", scrub_secrets(str(exc)))
-
-        if not content:
-            node_lines = "\n".join(
-                f"- **{n.get('type')}: {n.get('name')}** ({n.get('status')}) — {n.get('summary') or ''}"
-                for n in (graph.get("nodes") or [])[:8]
-            )
-            content = (
-                f"# {clean_title}\n\n"
-                + (f"## Overview\n{clean_instructions}\n\n" if clean_instructions else "")
-                + f"## Grounded Project Elements\n{node_lines or '- No project elements retrieved'}\n"
-            )
 
     source_refs: dict[str, Any] = {
         "chunk_ids": chunk_ids,
@@ -624,11 +613,7 @@ async def add_artifact_to_knowledge_base(
     if chunks:
         from src.kc.modules.ingestion.parsers.ingestion import _embed_chunks
 
-        try:
-            embeddings = await _embed_chunks(chunks)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Artifact KB embedding fallback used: %s", scrub_secrets(str(exc)))
-            embeddings = [[0.01] * EMBED_DIMS for _ in chunks]
+        embeddings = await _embed_chunks(chunks)
 
         await session.execute(
             text("DELETE FROM chunks WHERE project_uuid = :p AND doc_uuid = :d"),

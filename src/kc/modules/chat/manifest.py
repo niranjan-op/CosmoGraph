@@ -56,43 +56,49 @@ async def build_workspace_manifest(
     profile_row: dict[str, Any] | None = None
 
     if session is not None and hasattr(session, "execute"):
-        try:
-            proj_res = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT name, description
-                        FROM projects
-                        WHERE project_uuid = :p AND deleted_at IS NULL
-                        """
-                    ),
-                    {"p": str(project_uuid)},
-                )
-            ).mappings().first()
-            if proj_res:
-                project_name = str(proj_res.get("name") or "").strip()
-                project_description = str(proj_res.get("description") or "").strip()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Workspace manifest project lookup skipped: %s", exc)
+        from contextlib import nullcontext
 
-        if user_uuid:
-            try:
-                prof_res = (
+        try:
+            sp_proj = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
+            async with sp_proj:
+                proj_res = (
                     await session.execute(
                         text(
                             """
-                            SELECT name, profession, interests, expertise
-                            FROM user_profiles
-                            WHERE user_uuid = :u
+                            SELECT name, description
+                            FROM projects
+                            WHERE project_uuid = :p AND deleted_at IS NULL
                             """
                         ),
-                        {"u": str(user_uuid)},
+                        {"p": str(project_uuid)},
                     )
                 ).mappings().first()
-                if prof_res:
-                    profile_row = dict(prof_res)
+                if proj_res:
+                    project_name = str(proj_res.get("name") or "").strip()
+                    project_description = str(proj_res.get("description") or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Workspace manifest project lookup skipped: %s", exc)
+
+        if user_uuid:
+            try:
+                sp_prof = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
+                async with sp_prof:
+                    prof_res = (
+                        await session.execute(
+                            text(
+                                """
+                                SELECT name, profession, interests, expertise
+                                FROM user_profiles
+                                WHERE user_uuid = :u
+                                """
+                            ),
+                            {"u": str(user_uuid)},
+                        )
+                    ).mappings().first()
+                    if prof_res:
+                        profile_row = dict(prof_res)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Workspace manifest user_profiles lookup skipped: %s", exc)
+                logger.warning("Workspace manifest user_profiles lookup skipped: %s", exc)
 
     lines: list[str] = []
     lines.append(f"Project: {project_name or str(project_uuid)}")
@@ -129,12 +135,16 @@ async def build_workspace_manifest(
         filename = str(meta.get("filename") or doc_id).strip()
         doc_kind = str(meta.get("doc_kind") or "other").strip()
         raw_pages = meta.get("page_count")
-        page_str = f"{int(raw_pages)} pages" if isinstance(raw_pages, (int, float)) and int(raw_pages) > 0 else "1 page"
+        meta_bits = [doc_kind]
+        if isinstance(raw_pages, (int, float)) and int(raw_pages) > 0:
+            p_cnt = int(raw_pages)
+            meta_bits.append(f"{p_cnt} {'page' if p_cnt == 1 else 'pages'}")
+        meta_str = ", ".join(meta_bits)
         raw_desc = str(meta.get("description") or "").strip()
         if raw_desc:
             desc = _truncate(raw_desc, MAX_FILE_DESCRIPTION_CHARS)
-            lines.append(f"- {filename} ({doc_kind}, {page_str}): {desc}")
+            lines.append(f"- {filename} ({meta_str}): {desc}")
         else:
-            lines.append(f"- {filename} ({doc_kind}, {page_str})")
+            lines.append(f"- {filename} ({meta_str})")
 
     return "\n".join(lines)

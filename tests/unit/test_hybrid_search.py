@@ -167,6 +167,95 @@ async def test_vector_chunk_search_uses_relaxed_order_and_materialized_cte_when_
     assert any("WITH relaxed AS MATERIALIZED" in s and "ORDER BY dist ASC" in s for s in executed_sql)
 
 
+async def test_tsvector_search_relaxes_to_or_query_when_strict_and_returns_empty():
+    queries_seen: list[str] = []
+
+    class FakeRow:
+        def __init__(self, chunk_id: str, score: float):
+            self.chunk_id = chunk_id
+            self.score = score
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return self._rows
+
+    class FakeSession:
+        async def execute(self, stmt, params=None):
+            q = str((params or {}).get("q", ""))
+            queries_seen.append(q)
+            if " OR " in q:
+                return FakeResult([FakeRow("c-or-hit", 0.42)])
+            return FakeResult([])
+
+    hits = await keyword.tsvector_search(FakeSession(), str(uuid.uuid4()), "halflife guide BKT DINA", k=5)
+
+    assert hits == [("c-or-hit", 0.42)]
+    assert len(queries_seen) == 2
+    assert queries_seen[0] == "halflife guide BKT DINA"
+    assert " OR " in queries_seen[1]
+
+
+async def test_keyword_mode_falls_back_to_vector_and_wildcard_to_leading_chunks(monkeypatch):
+    async def empty_kw(*args, **kwargs):
+        return [], "tsvector"
+
+    async def fake_vec(*args, **kwargs):
+        return [("c-vec", 0.88)]
+
+    async def fake_leading(*args, **kwargs):
+        return [("c-lead", 1.0)]
+
+    class FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class FakeSession:
+        async def execute(self, stmt, params=None):
+            cids = (params or {}).get("cids") or []
+            return FakeResult(
+                [
+                    {
+                        "chunk_id": cid,
+                        "doc_uuid": "00000000-0000-0000-0000-000000000001",
+                        "ordinal": 0,
+                        "kind": "text",
+                        "heading_path": "Intro",
+                        "page_start": 1,
+                        "page_end": 1,
+                        "text": f"text for {cid}",
+                        "payload": {},
+                        "node_uuid": None,
+                    }
+                    for cid in cids
+                ]
+            )
+
+    monkeypatch.setattr(hybrid, "keyword_chunk_search", empty_kw)
+    monkeypatch.setattr(hybrid, "vector_chunk_search", fake_vec)
+    monkeypatch.setattr(hybrid, "embed_query", lambda _q: _async_val([0.1] * 768))
+
+    pid = str(uuid.uuid4())
+    # Explicit keyword mode must return [] when keyword search has no matches (no silent switch to vector or leading chunks)
+    kw_miss = await hybrid.search_chunks(FakeSession(), pid, "bkt_dina_halflife_guide.md", k=5, search_mode="keyword")
+    assert kw_miss == []
+
+    wildcard_miss = await hybrid.search_chunks(FakeSession(), pid, "*", k=5, search_mode="keyword")
+    assert wildcard_miss == []
+
+
+async def _async_val(v):
+    return v
+
+
 async def test_search_nodes_by_vector_accepts_null_embed_model_and_filters_allowed():
     from src.kc.modules.search import graph_rag
 

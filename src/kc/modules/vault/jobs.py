@@ -287,8 +287,9 @@ async def run_vault_import_job(job: dict[str, Any]) -> None:
             model=payload.get("model"),
         )
     except VaultArchiveError as exc:
-        await mark_failed_terminal(job_id, scrub_secrets(str(exc)))
-        return
+        from src.kc.modules.ingestion.parsers.parse import TerminalJobError
+
+        raise TerminalJobError(scrub_secrets(str(exc))) from exc
 
 
 def launch_detached_vault_import_job(

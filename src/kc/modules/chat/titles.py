@@ -18,7 +18,7 @@ from src.kc.core.models import (
     message_text,
     resolve_model,
 )
-from src.kc.modules.usage.budget import reserve_managed_llm_call
+from src.kc.modules.usage.budget import AppShutdownError, reserve_managed_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -172,9 +172,11 @@ async def generate_conversation_title(
         else:
             spec = resolve_model(tier="light", set_name=active_managed_set())
             chat_model = build_chat_model(spec, max_output_tokens=28, reasoning=False)
+    except AppShutdownError:
+        raise
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Title generator model unavailable; using fallback title: %s", scrub_secrets(str(exc)))
-        return _fallback_title_from_query(clean_query)
+        logger.warning("Title generator model unavailable (%s)", scrub_secrets(str(exc)))
+        return ""
 
     snippet = (assistant_answer or "").strip()[:360]
     prompt_text = f"User prompt: {clean_query[:600]}"
@@ -198,7 +200,9 @@ async def generate_conversation_title(
         raw_title = message_text(msg).strip()
         if raw_title:
             return sanitize_chat_title(raw_title, clean_query)
+    except AppShutdownError:
+        raise
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Chat title model failed (%s); using fallback title", scrub_secrets(str(exc)))
+        logger.warning("Chat title model failed (%s)", scrub_secrets(str(exc)))
 
-    return _fallback_title_from_query(clean_query)
+    return ""

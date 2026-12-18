@@ -58,6 +58,8 @@ class FakeUploadSession:
             def all(self):
                 return self._rows
 
+        if "FROM project_members" in sql:
+            return _Res("owner")
         if "SELECT daily_uploads FROM projects" in sql:
             return _Res(25)
         if "INSERT INTO usage (scope_type, scope_id" in sql:
@@ -140,8 +142,11 @@ CONTENT = {
 }
 
 
+TEST_PROJECT_UUID = "11111111-1111-1111-1111-111111111111"
+
+
 def upload(name, data, mime):
-    return client.post("/upload", params={"project_uuid": "proj-1"}, files={"file": (name, data, mime)})
+    return client.post("/upload", params={"project_uuid": TEST_PROJECT_UUID}, files={"file": (name, data, mime)})
 
 
 @pytest.mark.parametrize("ext", MIME)

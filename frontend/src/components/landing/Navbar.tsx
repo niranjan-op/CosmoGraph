@@ -52,8 +52,8 @@ export function Navbar({
 
   return (
     <header
-      className={`pt-safe sticky top-0 z-50 transition-all duration-200 ${isScrolled
-        ? 'border-b border-border/80 bg-background/85 backdrop-blur-xl'
+      className={`pt-safe sticky top-0 z-50 transition-colors duration-150 ${isScrolled
+        ? 'border-b border-border/80 bg-background/95'
         : 'border-b border-transparent bg-transparent'
         }`}
     >
@@ -158,7 +158,7 @@ export function Navbar({
               <Button
                 variant="outline"
                 size="icon"
-                className="lg:hidden border-border/80 bg-card/80 backdrop-blur-md"
+                className="lg:hidden border-border/80 bg-card"
                 aria-label="Open navigation menu"
               >
                 <MenuIcon />
@@ -167,7 +167,7 @@ export function Navbar({
             <SheetContent
               side="right"
               data-landing-theme={themeMode}
-              className="border-border/80 bg-popover/95 backdrop-blur-xl"
+              className="w-[min(20rem,88dvw)] max-w-[88dvw] border-border/80 bg-popover"
             >
               <SheetHeader className="text-left">
                 <SheetTitle className="flex items-center gap-2.5 text-base font-semibold">
@@ -179,14 +179,14 @@ export function Navbar({
                 </SheetDescription>
               </SheetHeader>
               <Separator className="bg-border/70" />
-              <nav aria-label="Mobile Navigation" className="px-4 pt-2">
-                <ul className="flex flex-col gap-1 list-none m-0 p-0">
+              <nav aria-label="Mobile Navigation" className="overflow-y-auto px-4 pt-2">
+                <ul className="m-0 flex list-none flex-col gap-1 p-0">
                   {NAV_LINKS.map((item) => (
                     <li key={item.href}>
                       <SheetClose asChild>
                         <a
                           href={item.href}
-                          className="flex items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
+                          className="flex min-h-11 items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
                         >
                           <span>{item.label}</span>
                         </a>
@@ -199,7 +199,7 @@ export function Navbar({
                         href="https://github.com/niranjan-op/The-Brain"
                         target="_blank"
                         rel="noreferrer"
-                        className="flex items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
+                        className="flex min-h-11 items-center justify-between rounded-lg px-3 py-2.5 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted"
                       >
                         <span>GitHub Repository</span>
                       </a>
@@ -210,14 +210,14 @@ export function Navbar({
               <div className="mt-auto flex flex-col gap-2.5 p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
                 {!user && (
                   <SheetClose asChild>
-                    <Button asChild variant="outline" className="w-full">
+                    <Button asChild variant="outline" className="h-11 w-full">
                       <Link to="/login">Sign in</Link>
                     </Button>
                   </SheetClose>
                 )}
                 <SheetClose asChild>
                   <Button asChild size="pill" className="w-full justify-between">
-                    <Link to={user ? '/projects' : '/login'}>
+                    <Link to={user ? '/projects' : '/signup'}>
                       <span>{user ? 'Open workspace' : 'Start a project'}</span>
                       <span
                         aria-hidden="true"

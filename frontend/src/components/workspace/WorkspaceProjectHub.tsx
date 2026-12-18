@@ -10,6 +10,7 @@ import {
   type StagedAttachment,
 } from '@/components/chat/ChatComposer'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Spinner } from '@/components/ui/spinner'
 import type { ModelSetsResponse } from '@/lib/api'
@@ -24,6 +25,7 @@ import type {
 } from '@/lib/workspaceStore'
 import {
   WorkspaceConversationList,
+  type ConversationKindFilter,
   type ConversationVisibilityFilter,
 } from './WorkspaceConversationList'
 
@@ -84,6 +86,9 @@ export interface WorkspaceProjectHubProps {
   onConvoSearchQueryChange: (query: string) => void
   convoVisibilityFilter: ConversationVisibilityFilter
   onConvoVisibilityFilterChange: (filter: ConversationVisibilityFilter) => void
+  convoKindFilter?: ConversationKindFilter
+  onConvoKindFilterChange?: (filter: ConversationKindFilter) => void
+  onStartNewCanvas?: () => void
   renamingConvoUuid: string | null
   titleDraft: string
   onTitleDraftChange: (title: string) => void
@@ -152,6 +157,9 @@ export function WorkspaceProjectHub({
   onConvoSearchQueryChange,
   convoVisibilityFilter,
   onConvoVisibilityFilterChange,
+  convoKindFilter = 'all',
+  onConvoKindFilterChange,
+  onStartNewCanvas,
   renamingConvoUuid,
   titleDraft,
   onTitleDraftChange,
@@ -282,7 +290,7 @@ export function WorkspaceProjectHub({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <h2 className="text-sm font-semibold tracking-tight text-foreground">
-                Previous chats
+                Previous conversations
               </h2>
               <Badge
                 variant="secondary"
@@ -291,6 +299,18 @@ export function WorkspaceProjectHub({
                 {totalChatsCount}
               </Badge>
             </div>
+            {onStartNewCanvas && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={onStartNewCanvas}
+                data-testid="kc-hub-new-canvas-btn"
+                className="gap-1.5 text-xs"
+              >
+                <span>New Canvas Idea</span>
+              </Button>
+            )}
           </div>
 
           <WorkspaceConversationList
@@ -302,6 +322,8 @@ export function WorkspaceProjectHub({
             onSearchQueryChange={onConvoSearchQueryChange}
             visibilityFilter={convoVisibilityFilter}
             onVisibilityFilterChange={onConvoVisibilityFilterChange}
+            kindFilter={convoKindFilter}
+            onKindFilterChange={onConvoKindFilterChange}
             renamingConvoUuid={renamingConvoUuid}
             titleDraft={titleDraft}
             onTitleDraftChange={onTitleDraftChange}

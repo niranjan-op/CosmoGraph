@@ -365,10 +365,9 @@ def test_strengthened_prompts_include_cot_tot_cove_and_onboarding():
         build_reasoning_effort_directive,
     )
 
-    assert "Tree of Thoughts" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "Chain of Thought" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "Chain-of-Verification" in SIMPLE_AGENT_SYSTEM_PROMPT
-    assert "tree_of_thoughts" in SIMPLE_AGENT_SYSTEM_PROMPT
+    assert "tree_of_thoughts" not in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "<conversation_and_onboarding>" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "<workspace_manifest>" in SIMPLE_AGENT_SYSTEM_PROMPT
     assert "Breaking Down Every Point in Detail" not in SIMPLE_AGENT_SYSTEM_PROMPT
@@ -379,10 +378,10 @@ def test_strengthened_prompts_include_cot_tot_cove_and_onboarding():
     assert 'effort="low"' in low_dir
     assert 'effort="medium"' in med_dir
     assert 'effort="high"' in high_dir
-    assert "tree_of_thoughts" in high_dir
+    assert "tree_of_thoughts" not in high_dir
 
 
-async def test_tree_of_thoughts_does_not_bypass_citation_gate_and_emits_trace(monkeypatch):
+async def test_citation_gate_rejects_uncited_project_claim_and_allows_verified_retry(monkeypatch):
     async def fake_search_chunks(session, project_uuid, query, *, k=12, excluded_docs=None, search_mode="hybrid"):
         return [
             {
@@ -406,25 +405,7 @@ async def test_tree_of_thoughts_does_not_bypass_citation_gate_and_emits_trace(mo
 
     model = ScriptedChatModel(
         responses=[
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {
-                        "name": "tree_of_thoughts",
-                        "args": {
-                            "problem": "Check queue design constraints",
-                            "branches": [
-                                {"id": "A", "hypothesis": "Single transactional queue", "verdict": "MAYBE"},
-                                {"id": "B", "hypothesis": "External broker", "verdict": "MAYBE"},
-                            ],
-                            "selected_branch": "VERIFY_FIRST",
-                            "cot_steps": ["Search queue constraint", "Evaluate conflict"],
-                        },
-                        "id": "tot-1",
-                    }
-                ],
-            ),
-            # Uncited project claim after ToT only -> citation gate MUST still reject once
+            # Uncited project claim -> citation gate MUST reject once
             _submit_call(
                 answer="The system uses a single transactional queue.",
                 cited_chunk_ids=[],
@@ -460,7 +441,6 @@ async def test_tree_of_thoughts_does_not_bypass_citation_gate_and_emits_trace(mo
 
     assert res.citation_retry_used is True
     assert res.answer.cited_chunk_ids == ["tot-chunk-1"]
-    assert any("ToT" in str(t.get("title") or "") for t in traces)
 
 
 async def test_run_agentic_turn_injects_effort_directive(monkeypatch):

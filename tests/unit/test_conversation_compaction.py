@@ -356,7 +356,7 @@ async def test_rolling_compaction_triggers_preserves_recent_and_handles_fallback
     assert "#1" in first_prompt and "#6" in first_prompt
     assert "#7" not in first_prompt
 
-    # Char-based trigger with fallback when LLM raises a non-shutdown error
+    # Char-based trigger: when LLM fails on background compaction (force=False), do NOT fabricate a fallback or advance pointer
     long_msgs = _make_messages(8, body_prefix="Constraint notes " + ("x" * 900))
     char_sess = InMemoryCompactionSession(initial_messages=long_msgs, summary="## Goals & Context\nZero extra VMs.")
 
@@ -369,10 +369,9 @@ async def test_rolling_compaction_triggers_preserves_recent_and_handles_fallback
         mode="byok",
         force=False,
     )
-    assert fb_res["compacted"] is True
-    assert fb_res["newly_compacted_messages"] == 2
-    assert "Zero extra VMs." in (fb_res["summary"] or "")
-    assert "Earlier Turn Highlights" in (fb_res["summary"] or "")
+    assert fb_res["compacted"] is False
+    assert fb_res["newly_compacted_messages"] == 0
+    assert char_sess.convo["compacted_through_created_at"] is None
 
     # Shutdown error must NOT be swallowed into fallback
     with pytest.raises(AppShutdownError):
@@ -502,7 +501,11 @@ async def test_manual_compact_and_carry_over_routes(monkeypatch):
             AIMessage(
                 content="## Goals & Context\nMigrating thread cleanly with summary preserved.",
                 usage_metadata={"input_tokens": 60, "output_tokens": 20, "total_tokens": 80},
-            )
+            ),
+            AIMessage(
+                content="## Goals & Context\nMigrating thread cleanly with summary preserved (all messages carried over).",
+                usage_metadata={"input_tokens": 80, "output_tokens": 25, "total_tokens": 105},
+            ),
         ]
     )
     monkeypatch.setattr(compaction, "chat_model_for_request", lambda **kw: (route_model, "nvidia/nemotron-3.5-lightning:free"))

@@ -47,18 +47,29 @@ def _normalize_image_bytes(raw_bytes: bytes) -> bytes | None:
         return None
 
 
-def parse_txt(data: bytes, filename: str, doc_uuid: str, max_chars: int = 2000) -> dict[str, Any]:
+def parse_txt(data: bytes, filename: str, doc_uuid: str, max_chars: int = 1400) -> dict[str, Any]:
     text_content = data.decode("utf-8", errors="replace").strip()
     raw_paragraphs = [p.strip() for p in text_content.split("\n\n") if p.strip()]
     if not raw_paragraphs and text_content:
         raw_paragraphs = [text_content]
 
-    seen_para: set[str] = set()
+    # Split oversized single paragraphs so chunks stay within the 512-token embedding window.
     paragraphs: list[str] = []
     for p in raw_paragraphs:
-        if p not in seen_para:
-            seen_para.add(p)
+        if len(p) <= max_chars:
             paragraphs.append(p)
+        else:
+            start = 0
+            while start < len(p):
+                end = min(len(p), start + max_chars)
+                if end < len(p):
+                    cut = p.rfind(" ", start + max_chars // 2, end)
+                    if cut > start:
+                        end = cut
+                piece = p[start:end].strip()
+                if piece:
+                    paragraphs.append(piece)
+                start = end
 
     grouped: list[tuple[str, int, int]] = []
     current: list[str] = []
@@ -110,7 +121,7 @@ def parse_txt(data: bytes, filename: str, doc_uuid: str, max_chars: int = 2000) 
     }
 
 
-def parse_csv(data: bytes, filename: str, doc_uuid: str, rows_per_chunk: int = 50) -> dict[str, Any]:
+def parse_csv(data: bytes, filename: str, doc_uuid: str, rows_per_chunk: int = 20) -> dict[str, Any]:
     decoded = data.decode("utf-8", errors="replace")
     reader = list(csv.reader(io.StringIO(decoded)))
     if not reader:
@@ -126,13 +137,9 @@ def parse_csv(data: bytes, filename: str, doc_uuid: str, rows_per_chunk: int = 5
     data_rows = [[safe_text(cell) for cell in row] for row in reader[1:] if any(safe_text(c) for c in row)]
 
     chunks: list[dict[str, Any]] = []
-    header_line = "| " + " | ".join(headers) + " |"
-    sep_line = "| " + " | ".join(["---"] * len(headers)) + " |"
-
     for start in range(0, max(1, len(data_rows)), rows_per_chunk):
         batch = data_rows[start : start + rows_per_chunk]
-        md_rows = ["| " + " | ".join(r) + " |" for r in batch]
-        md_table = "\n".join([header_line, sep_line, *md_rows])
+        md_table = format_markdown_table(headers, batch)
         body = f"[Table: {filename} (rows {start + 1}-{start + len(batch)})]\n{md_table}"
         text_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
         ordinal = len(chunks)

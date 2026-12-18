@@ -90,6 +90,34 @@ async def test_search_files_all_foreign_returns_empty(monkeypatch):
     assert called is False
 
 
+async def test_search_files_empty_list_searches_all_ticked_docs(monkeypatch):
+    calls: list[dict[str, Any]] = []
+
+    async def fake_search_chunks(session, project_uuid, query, *, k=12, excluded_docs=None, search_mode="hybrid"):
+        calls.append({"query": query, "excluded_docs": list(excluded_docs or [])})
+        return [{"chunk_id": "c1", "doc_uuid": "doc-A", "text": "Matched text"}]
+
+    class _DummySessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(tools_mod, "search_chunks", fake_search_chunks)
+    monkeypatch.setattr(tools_mod, "SessionLocal", lambda: _DummySessionCtx())
+
+    ctx = _make_ctx(source_scope=["doc-A", "doc-B"], excluded_docs=["doc-X"])
+    search_tool = _tool_by_name(build_turn_tools(ctx), "search")
+
+    raw = await search_tool.ainvoke({"query": "overview", "files": []})
+    parsed = json.loads(raw)
+
+    assert len(parsed) == 1
+    assert len(calls) == 1
+    assert calls[0]["excluded_docs"] == ["doc-X"]
+
+
 async def test_semantic_mode_maps_to_vector(monkeypatch):
     seen_modes: list[str] = []
 
@@ -264,87 +292,10 @@ async def test_results_indexed_for_citations(monkeypatch):
     assert ctx.shown_chunks["chunk-99"]["doc_uuid"] == "doc-A"
 
 
-async def test_tree_of_thoughts_prunes_impossible_and_enforces_cap():
+async def test_tree_of_thoughts_tool_removed():
     ctx = _make_ctx()
-    tot_tool = _tool_by_name(build_turn_tools(ctx), "tree_of_thoughts")
-
-    raw = await tot_tool.ainvoke(
-        {
-            "problem": "Evaluate swapping the job queue to an external broker",
-            "branches": [
-                {
-                    "id": "A",
-                    "hypothesis": "Adopt external broker directly",
-                    "verdict": "IMPOSSIBLE",
-                    "evidence_or_risk": "Violates zero-extra-infra budget cap",
-                },
-                {
-                    "id": "B",
-                    "hypothesis": "Tune existing transactional job table",
-                    "verdict": "SURE",
-                    "evidence_or_risk": "Preserves atomic transactions and budget",
-                },
-                {
-                    "id": "C",
-                    "hypothesis": "Check whether throughput limits require partitioning",
-                    "verdict": "MAYBE",
-                    "evidence_or_risk": "Need to check peak load figures in docs",
-                    "next_check": "search(query='peak throughput job queue')",
-                },
-            ],
-            "selected_branch": "B",
-            "cot_steps": ["Check peak throughput", "Verify constraints", "Recommend incremental tuning"],
-        }
-    )
-    parsed = json.loads(raw)
-
-    assert parsed["branch_count"] == 3
-    assert parsed["verdict_counts"] == {"SURE": 1, "MAYBE": 1, "IMPOSSIBLE": 1}
-    assert [b["id"] for b in parsed["kept_branches"]] == ["B", "C"]
-    assert [b["id"] for b in parsed["pruned_branches"]] == ["A"]
-    assert len(parsed["pending_verifications"]) == 1
-    assert parsed["pending_verifications"][0]["branch_id"] == "C"
-    assert ctx.shown_chunks == {}
-    assert ctx.shown_nodes == {}
-
-    # Trace metadata & summary render cleanly for the UI Trace accordion
-    kind, run_title, done_title, hint = tools_mod._tool_trace_meta(
-        "tree_of_thoughts", {"problem": "Evaluate swapping the job queue"}
-    )
-    assert kind == "reasoning"
-    assert "Tree of Thoughts" in run_title
-    assert "ToT" in done_title
-    assert "job queue" in hint
-
-    desc, preview = tools_mod._summarize_tool_result("tree_of_thoughts", {}, parsed, 2)
-    assert "3 branches (1 SURE, 1 MAYBE, 1 IMPOSSIBLE)" in desc
-    assert "Selected: B" in desc
-    assert preview is not None and "[IMPOSSIBLE] A:" in preview
-
-    # Second distinct call succeeds; third hits per-tool cap (2)
-    second = await tot_tool.ainvoke(
-        {
-            "problem": "Second check",
-            "branches": [
-                {"id": "A", "hypothesis": "H1", "verdict": "SURE"},
-                {"id": "B", "hypothesis": "H2", "verdict": "IMPOSSIBLE"},
-            ],
-            "selected_branch": "A",
-        }
-    )
-    assert not second.startswith("LIMIT_REACHED")
-
-    third = await tot_tool.ainvoke(
-        {
-            "problem": "Third check",
-            "branches": [
-                {"id": "A", "hypothesis": "H1", "verdict": "SURE"},
-                {"id": "B", "hypothesis": "H2", "verdict": "IMPOSSIBLE"},
-            ],
-            "selected_branch": "A",
-        }
-    )
-    assert third.startswith("LIMIT_REACHED:")
+    names = {t.name for t in build_turn_tools(ctx)}
+    assert "tree_of_thoughts" not in names
 
 
 def test_search_args_accept_free_model_spellings_of_files():

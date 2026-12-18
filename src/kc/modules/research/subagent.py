@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import ainvoke_metered
 from src.kc.modules.chat.tools import (
+    _GRAPH_TOOL_SCHEMAS,
     TurnToolContext,
     build_turn_tools,
     execute_tool_calls,
@@ -43,8 +44,8 @@ from src.kc.modules.research.schema import (
 
 SUBMIT_FINDINGS_TOOL = "submit_findings"
 
-_NON_GRAPH_TOOL_NAMES = frozenset({"search", "web_search", "web_fetch", "create_document", "tree_of_thoughts", "propose_graph_update"})
-_FORBIDDEN_SUBAGENT_TOOLS = frozenset({"create_document", "tree_of_thoughts", "propose_graph_update"})
+_ALLOWED_GRAPH_TOOL_NAMES = frozenset(_GRAPH_TOOL_SCHEMAS.keys())
+_FORBIDDEN_SUBAGENT_TOOLS = frozenset({"create_document", "propose_graph_update"})
 
 
 def _make_submit_findings_tool() -> StructuredTool:
@@ -100,7 +101,7 @@ def _filter_subagent_tools(ctx: TurnToolContext, allowed_entries: list[str]) -> 
         elif name == "web_fetch":
             if "web_fetch" in allowed and ctx.allow_web:
                 filtered.append(tool)
-        elif name not in _NON_GRAPH_TOOL_NAMES and "graph_search_tools" in allowed:
+        elif name in _ALLOWED_GRAPH_TOOL_NAMES and "graph_search_tools" in allowed:
             filtered.append(tool)
     return filtered
 
@@ -377,7 +378,8 @@ async def _run_attempt(
 
         non_submit_msgs = [m for m in tool_messages if m.name != SUBMIT_FINDINGS_TOOL]
         if non_submit_msgs and all(
-            str(m.content).startswith(("LIMIT_REACHED:", "ERROR: URL ")) for m in non_submit_msgs
+            m.status == "error" or str(m.content).startswith(("LIMIT_REACHED:", "ERROR: URL "))
+            for m in non_submit_msgs
         ):
             fruitless_rounds += 1
             if fruitless_rounds >= 2:
@@ -489,7 +491,17 @@ async def run_subagent(
     active_ctx = ctx
     escalated = False
 
-    if raw_result is None:
+    attempt_1_evidence = ledger_from_tool_context(ctx)
+    zero_verified_1 = False
+    if raw_result is not None and raw_result.findings:
+        v1, _dr1, _s1 = verify_findings_detailed(
+            raw_result.findings, _with_upstream(attempt_1_evidence, effective_upstream or None)
+        )
+        if not v1:
+            zero_verified_1 = True
+            fail_reason = "all submitted findings failed evidence verification"
+
+    if raw_result is None or zero_verified_1:
         escalated = True
         await emit(
             "subagent_escalated",
@@ -521,7 +533,12 @@ async def run_subagent(
         combined_ledger = _with_upstream(evidence, effective_upstream or None)
         verified, drop_reasons, _samples = verify_findings_detailed(raw_result.findings, combined_ledger)
         dropped_findings = len(raw_result.findings) - len(verified)
-        final_result = raw_result.model_copy(update={"task_id": task.task_id, "findings": verified})
+        effective_status = raw_result.status
+        if raw_result.findings and not verified and effective_status == "complete":
+            effective_status = "partial"
+        final_result = raw_result.model_copy(
+            update={"task_id": task.task_id, "status": effective_status, "findings": verified}
+        )
 
     await emit(
         "subagent_finished",

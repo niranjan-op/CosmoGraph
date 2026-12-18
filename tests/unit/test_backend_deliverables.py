@@ -203,13 +203,13 @@ async def test_chat_title_generation_openrouter_1b_fallback_and_sanitization(mon
     assert gen == "Idempotent Outbox Architecture"
     assert len(scripted.calls) == 1
 
-    # Total upstream failure degrades cleanly to sanitized deterministic fallback (<= 4 words) without raising
+    # Total upstream failure returns empty string instead of persisting truncated user prompt
     failing_model = ScriptedChatModel(responses=[TimeoutError("all models timed out")])
     fallback = await titles.generate_conversation_title(
         user_query="How do circuit breakers protect downstream payment APIs from cascading failures?",
         model=failing_model,
     )
-    assert fallback == "How do circuit breakers"
+    assert fallback == ""
 
 
 # ---------------------------------------------------------------------------
@@ -626,13 +626,12 @@ async def test_post_artifact_prompt_only_and_export_txt_route(monkeypatch):
 
 
 def test_rustin_ai_personality_in_prompts():
-    core = prompts.AGENT_CORE_PROMPT
+    core = prompts.SIMPLE_AGENT_SYSTEM_PROMPT
     assert "Rustin AI" in core
-    assert "thinking partner" in core
     assert "Knowledge Graph" in core
-    assert "create_document" in prompts.AGENT_TOOL_SYSTEM_PROMPT
-    # Contrast example & tool examples must not prime internal DB vendor names
-    examples_slice = prompts.AGENT_TOOL_PHASE_PROMPT.lower()
+    assert "create_document" in core
+    # Prompt examples must not prime internal DB vendor names
+    examples_slice = core.lower()
     assert "postgresql" not in examples_slice
     assert "pgvector" not in examples_slice
 

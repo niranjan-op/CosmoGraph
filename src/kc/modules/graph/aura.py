@@ -40,9 +40,10 @@ class AuraUnavailableError(RuntimeError):
 
 
 def is_aura_configured() -> bool:
-    """Return True when all required Neo4j AuraDB connection settings are populated."""
+    """Return True when Neo4j AuraDB is enabled and all required connection settings are populated."""
     return bool(
-        (settings.neo4j_uri or "").strip()
+        settings.neo4j_enabled
+        and (settings.neo4j_uri or "").strip()
         and (settings.neo4j_username or "").strip()
         and (settings.neo4j_password or "").strip()
     )
@@ -50,6 +51,8 @@ def is_aura_configured() -> bool:
 
 def get_driver() -> AsyncDriver:
     global _DRIVER
+    if not settings.neo4j_enabled:
+        raise AuraUnavailableError("Neo4j AuraDB is disabled (set NEO4J_ENABLED=true to enable)")
     if _DRIVER is not None:
         return _DRIVER
     if not is_aura_configured():

@@ -106,13 +106,6 @@ def _tool_trace_meta(t_name: str, t_args: dict[str, Any]) -> tuple[str, str, str
         or t_args.get("src_node_name")
         or ""
     ).strip()
-    if t_name == "tree_of_thoughts":
-        return (
-            "reasoning",
-            "Exploring reasoning branches (Tree of Thoughts)",
-            "Evaluated reasoning branches (ToT)",
-            hint[:120],
-        )
     if t_name in ("web_search", "web_fetch", "fetch_web_page"):
         running = "Reading web page" if t_name in ("web_fetch", "fetch_web_page") else "Searching the web"
         return "web_search", running, f"Executed web lookup ({t_name})", hint[:120]
@@ -152,37 +145,6 @@ def _summarize_tool_result(
     if not isinstance(t_result, dict):
         arg_txt = json.dumps(t_args, default=str)[:100]
         return (f"{arg_txt} · {elapsed_ms} ms" if arg_txt else f"{elapsed_ms} ms"), None
-
-    if t_name == "tree_of_thoughts":
-        counts = t_result.get("verdict_counts") or {}
-        total_b = int(t_result.get("branch_count") or 0)
-        selected = str(t_result.get("selected_branch") or "").strip()
-        summary_bits = [f"{total_b} branches"]
-        verdict_bits = [
-            f"{counts[k]} {k}"
-            for k in ("SURE", "MAYBE", "IMPOSSIBLE")
-            if isinstance(counts, dict) and int(counts.get(k) or 0) > 0
-        ]
-        if verdict_bits:
-            summary_bits[0] = f"{total_b} branches ({', '.join(verdict_bits)})"
-        if selected:
-            summary_bits.append(f"Selected: {selected}")
-        desc = f"{' · '.join(summary_bits)} · {elapsed_ms} ms"
-
-        preview_lines_tot: list[str] = []
-        problem_txt = str(t_result.get("problem") or "").strip()
-        if problem_txt:
-            preview_lines_tot.append(f"Problem: {problem_txt}")
-        for branch in (t_result.get("kept_branches") or []) + (t_result.get("pruned_branches") or []):
-            if isinstance(branch, dict):
-                b_id = str(branch.get("id") or "?")
-                verdict = str(branch.get("verdict") or "?")
-                hyp = str(branch.get("hypothesis") or "").strip()
-                preview_lines_tot.append(f"[{verdict}] {b_id}: {hyp}")
-        cot_steps = [str(s).strip() for s in (t_result.get("cot_steps") or []) if str(s).strip()]
-        if cot_steps:
-            preview_lines_tot.append("CoT: " + " -> ".join(cot_steps[:5]))
-        return desc, ("\n".join(preview_lines_tot)[:600] if preview_lines_tot else None)
 
     parts: list[str] = []
     if isinstance(t_result.get("chunks"), list):
@@ -226,22 +188,34 @@ class _SearchArgs(BaseModel):
     query: str = Field(description="Search query over the ticked project documents")
     mode: Literal["hybrid", "keyword", "semantic"] = Field(
         default="hybrid",
-        description="Retrieval mode: 'hybrid' (default), 'keyword' (exact terms), or 'semantic' (vector similarity)",
+        description="Retrieval mode: 'hybrid' (strongly preferred default for summaries & questions), 'semantic' (conceptual), or 'keyword' (exact error codes/identifiers only)",
     )
     files: list[str] | None = Field(
         default=None,
-        description="Optional list of ticked document UUIDs to restrict search to; omit to search all ticked files",
+        description="Optional list of ticked filenames or document UUIDs to restrict search to; omit to search all ticked files",
     )
     k: int = Field(default=12, description="Number of passages to retrieve (1-15)")
 
     @field_validator("files", mode="before")
     @classmethod
     def _lenient_files(cls, value: Any) -> Any:
-        # Free models often send "None"/"null"/"" for an omitted list, or one id as a bare string.
+        # Free models often send "None"/"null"/""/[] for an omitted list, JSON array strings, or one id as a bare string.
         if value is None or (isinstance(value, str) and value.strip().lower() in ("", "none", "null", "[]")):
             return None
         if isinstance(value, str):
-            return [part.strip() for part in value.split(",") if part.strip()]
+            stripped = value.strip()
+            if stripped.startswith("["):
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, list):
+                        cleaned = [str(part).strip() for part in loaded if str(part).strip()]
+                        return cleaned or None
+                except ValueError:
+                    pass
+            return [part.strip() for part in stripped.split(",") if part.strip()] or None
+        if isinstance(value, list):
+            cleaned = [str(part).strip() for part in value if str(part).strip()]
+            return cleaned or None
         return value
 
 
@@ -326,42 +300,6 @@ class _ProposeGraphUpdateArgs(BaseModel):
     )
 
 
-class _ThoughtBranch(BaseModel):
-    id: str = Field(description="Short branch label such as 'A', 'B', or 'C'")
-    hypothesis: str = Field(description="Distinct reasoning hypothesis, interpretation, or candidate path")
-    verdict: Literal["SURE", "MAYBE", "IMPOSSIBLE"] = Field(
-        description=(
-            "Tree-of-Thoughts evaluation against current evidence: "
-            "'SURE' (directly verified), 'MAYBE' (plausible, needs verification), "
-            "or 'IMPOSSIBLE' (contradicted by evidence or constraints; prune)"
-        )
-    )
-    evidence_or_risk: str = Field(
-        default="",
-        description="Supporting evidence, constraint conflict, or key risk for this branch",
-    )
-    next_check: str | None = Field(
-        default=None,
-        description="Specific tool call or check to resolve this branch if verdict is 'MAYBE'",
-    )
-
-
-class _TreeOfThoughtsArgs(BaseModel):
-    problem: str = Field(description="Concise statement of the complex problem, ambiguity, or decision")
-    branches: list[_ThoughtBranch] = Field(
-        min_length=2,
-        max_length=4,
-        description="2 to 4 genuinely distinct candidate reasoning branches evaluated with SURE/MAYBE/IMPOSSIBLE",
-    )
-    selected_branch: str = Field(
-        description="Winning branch ID to follow, or 'VERIFY_FIRST' if a MAYBE branch requires a tool call first"
-    )
-    cot_steps: list[str] = Field(
-        default_factory=list,
-        description="Ordered linear Chain-of-Thought steps along the selected reasoning path",
-    )
-
-
 _GRAPH_TOOL_SCHEMAS: dict[str, type[BaseModel]] = {
     "search_nodes": _SearchNodesArgs,
     "get_node_neighbours": _NodeUuidArgs,
@@ -443,7 +381,7 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
 
         scope_set = {str(d) for d in ctx.source_scope}
         effective_excluded = list(ctx.excluded_docs)
-        if files is not None:
+        if files:
             filename_to_ids: dict[str, list[str]] = {}
             for doc_id in scope_set:
                 fname = str((ctx.docs_meta.get(doc_id) or {}).get("filename") or "").strip().lower()
@@ -458,10 +396,19 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                     allowed_subset.add(token)
                 elif token.lower() in filename_to_ids:
                     allowed_subset.update(filename_to_ids[token.lower()])
+                elif "," in token:
+                    # Support comma-separated file strings without breaking filenames that contain commas.
+                    for part in (p.strip() for p in token.split(",") if p.strip()):
+                        if part in scope_set:
+                            allowed_subset.add(part)
+                        elif part.lower() in filename_to_ids:
+                            allowed_subset.update(filename_to_ids[part.lower()])
+            if not allowed_subset and len(files) > 1:
+                rejoined = ", ".join(str(f).strip() for f in files if str(f).strip()).lower()
+                if rejoined in filename_to_ids:
+                    allowed_subset.update(filename_to_ids[rejoined])
             if not allowed_subset:
                 out_str = "[]"
-                ctx.seen.add(key)
-                ctx._seen_results[key] = out_str
                 ctx.tool_outputs.append({"tool": "search", "args": norm_args, "result": []})
                 return out_str
             extra_excluded = [d for d in ctx.source_scope if str(d) not in allowed_subset]
@@ -612,8 +559,9 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
 
             ctx.tool_outputs.append({"tool": "web_search", "args": norm_args, "result": t_result})
             out_str = json.dumps(t_result, default=str)
-            ctx.seen.add(key)
-            ctx._seen_results[key] = out_str
+            if "error" not in t_result:
+                ctx.seen.add(key)
+                ctx._seen_results[key] = out_str
             return out_str
 
         def _norm_allow_url(u: str) -> str:
@@ -759,8 +707,9 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
 
             ctx.tool_outputs.append({"tool": "create_document", "args": norm_args, "result": t_result})
             out_str = json.dumps(t_result, default=str)
-            ctx.seen.add(key)
-            ctx._seen_results[key] = out_str
+            if "error" not in t_result:
+                ctx.seen.add(key)
+                ctx._seen_results[key] = out_str
             return out_str
 
         tools.append(
@@ -776,127 +725,37 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             )
         )
 
-    async def _run_tree_of_thoughts(
-        problem: str,
-        branches: list[Any],
-        selected_branch: str,
-        cot_steps: list[str] | None = None,
-    ) -> str:
-        serialized_branches: list[dict[str, Any]] = []
-        for idx, raw_branch in enumerate(branches[:4]):
-            if isinstance(raw_branch, _ThoughtBranch):
-                b = raw_branch.model_dump()
-            elif isinstance(raw_branch, dict):
-                b = dict(raw_branch)
-            else:
-                b = {"id": chr(65 + idx), "hypothesis": str(raw_branch), "verdict": "MAYBE"}
-            verdict_norm = str(b.get("verdict") or "MAYBE").strip().upper()
-            if verdict_norm not in ("SURE", "MAYBE", "IMPOSSIBLE"):
-                verdict_norm = "MAYBE"
-            serialized_branches.append(
-                {
-                    "id": str(b.get("id") or chr(65 + idx)).strip(),
-                    "hypothesis": str(b.get("hypothesis") or "").strip(),
-                    "verdict": verdict_norm,
-                    "evidence_or_risk": str(b.get("evidence_or_risk") or "").strip(),
-                    "next_check": str(b.get("next_check") or "").strip() or None,
-                }
+    if ctx.session is not None and hasattr(ctx.session, "execute"):
+        async def _run_propose_graph_update(
+            title: str,
+            summary: str = "",
+            nodes: list[dict[str, Any]] | None = None,
+            edges: list[dict[str, Any]] | None = None,
+        ) -> str:
+            from src.kc.modules.graph.curation import (
+                create_pending_proposal,
+                normalize_chat_tool_proposal_items,
             )
 
-        clean_steps = [str(s).strip() for s in (cot_steps or []) if str(s).strip()][:8]
-        norm_args: dict[str, Any] = {
-            "problem": (problem or "").strip(),
-            "branches": serialized_branches,
-            "selected_branch": (selected_branch or "").strip(),
-            "cot_steps": clean_steps,
-        }
-        key = _call_key("tree_of_thoughts", norm_args)
-        if key in ctx.seen:
-            return ctx._seen_results[key]
+            clean_nodes, clean_edges = normalize_chat_tool_proposal_items(nodes or [], edges or [])
+            if not clean_nodes and not clean_edges:
+                return json.dumps({"queued": False, "error": "Provide at least one valid node or edge."})
+            norm_args: dict[str, Any] = {
+                "title": (title or "Proposed Graph Update").strip()[:160],
+                "summary": (summary or "").strip()[:400],
+                "nodes": clean_nodes,
+                "edges": clean_edges,
+            }
+            key = _call_key("propose_graph_update", norm_args)
+            if key in ctx.seen:
+                return ctx._seen_results[key]
+            limit_msg = _check_caps(ctx, tool_name="propose_graph_update", bucket="propose_graph_update")
+            if limit_msg is not None:
+                return limit_msg
+            ctx.calls_by_tool["propose_graph_update"] += 1
 
-        limit_msg = _check_caps(ctx, tool_name="tree_of_thoughts", bucket="tree_of_thoughts")
-        if limit_msg is not None:
-            return limit_msg
-
-        ctx.calls_by_tool["tree_of_thoughts"] += 1
-        kept = [b for b in serialized_branches if b["verdict"] != "IMPOSSIBLE"]
-        pruned = [b for b in serialized_branches if b["verdict"] == "IMPOSSIBLE"]
-        pending_checks = [
-            {"branch_id": b["id"], "next_check": b["next_check"] or b["hypothesis"]}
-            for b in kept
-            if b["verdict"] == "MAYBE"
-        ]
-        verdict_counts = {
-            "SURE": sum(1 for b in serialized_branches if b["verdict"] == "SURE"),
-            "MAYBE": sum(1 for b in serialized_branches if b["verdict"] == "MAYBE"),
-            "IMPOSSIBLE": len(pruned),
-        }
-        t_result: dict[str, Any] = {
-            "problem": norm_args["problem"],
-            "branch_count": len(serialized_branches),
-            "verdict_counts": verdict_counts,
-            "selected_branch": norm_args["selected_branch"],
-            "kept_branches": kept,
-            "pruned_branches": pruned,
-            "pending_verifications": pending_checks,
-            "cot_steps": clean_steps,
-            "guidance": (
-                "Resolve pending MAYBE verifications with targeted retrieval/graph tools before calling submit_answer."
-                if pending_checks
-                else "Proceed along the selected branch using Chain-of-Thought and Chain-of-Verification, then call submit_answer."
-            ),
-        }
-        ctx.tool_outputs.append({"tool": "tree_of_thoughts", "args": norm_args, "result": t_result})
-        out_str = json.dumps(t_result, default=str)
-        ctx.seen.add(key)
-        ctx._seen_results[key] = out_str
-        return out_str
-
-    tools.append(
-        StructuredTool.from_function(
-            coroutine=_run_tree_of_thoughts,
-            name="tree_of_thoughts",
-            description=(
-                "Structured Tree-of-Thoughts (ToT) + Chain-of-Thought (CoT) deliberation scratchpad for complex, "
-                "multi-hop, ambiguous, comparative, or architectural-proposal questions. Propose 2-4 distinct "
-                "hypotheses, score each as SURE/MAYBE/IMPOSSIBLE, prune dead ends, and lay out linear CoT steps. "
-                "Do NOT call this for greetings, capability questions, or simple direct lookups."
-            ),
-            args_schema=_TreeOfThoughtsArgs,
-        )
-    )
-
-    async def _run_propose_graph_update(
-        title: str,
-        summary: str = "",
-        nodes: list[dict[str, Any]] | None = None,
-        edges: list[dict[str, Any]] | None = None,
-    ) -> str:
-        from src.kc.modules.graph.curation import (
-            create_pending_proposal,
-            normalize_chat_tool_proposal_items,
-        )
-
-        clean_nodes, clean_edges = normalize_chat_tool_proposal_items(nodes or [], edges or [])
-        if not clean_nodes and not clean_edges:
-            return json.dumps({"queued": False, "error": "Provide at least one valid node or edge."})
-        norm_args: dict[str, Any] = {
-            "title": (title or "Proposed Graph Update").strip()[:160],
-            "summary": (summary or "").strip()[:400],
-            "nodes": clean_nodes,
-            "edges": clean_edges,
-        }
-        key = _call_key("propose_graph_update", norm_args)
-        if key in ctx.seen:
-            return ctx._seen_results[key]
-        limit_msg = _check_caps(ctx, tool_name="propose_graph_update", bucket="propose_graph_update")
-        if limit_msg is not None:
-            return limit_msg
-        ctx.calls_by_tool["propose_graph_update"] += 1
-
-        proposal_res: dict[str, Any] | None = None
-        try:
-            if ctx.session is not None and isinstance(ctx.session, AsyncSession):
+            assert ctx.session is not None
+            try:
                 proposal_res = await create_pending_proposal(
                     ctx.session,
                     project_uuid=ctx.project_uuid,
@@ -911,44 +770,36 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                     },
                     created_by=ctx.user_uuid,
                 )
-            else:
-                proposal_res = {
-                    "proposal_uuid": "staged",
-                    "status": "pending",
-                    "title": norm_args["title"],
-                    "nodes": clean_nodes,
-                    "edges": clean_edges,
-                }
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("propose_graph_update failed: %s", scrub_secrets(str(exc)))
-            return json.dumps({"queued": False, "error": scrub_secrets(str(exc))[:200]})
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("propose_graph_update failed: %s", scrub_secrets(str(exc)))
+                return json.dumps({"queued": False, "error": scrub_secrets(str(exc))[:200]})
 
-        t_result = {
-            "queued": True,
-            "proposal_uuid": (proposal_res or {}).get("proposal_uuid"),
-            "status": "pending",
-            "title": norm_args["title"],
-            "node_count": len(clean_nodes),
-            "edge_count": len(clean_edges),
-            "note": "Queued as a pending Knowledge Graph proposal for explicit user approval (no direct graph write).",
-        }
-        ctx.tool_outputs.append({"tool": "propose_graph_update", "args": norm_args, "result": t_result})
-        out_str = json.dumps(t_result, default=str)
-        ctx.seen.add(key)
-        ctx._seen_results[key] = out_str
-        return out_str
+            t_result = {
+                "queued": True,
+                "proposal_uuid": (proposal_res or {}).get("proposal_uuid"),
+                "status": "pending",
+                "title": norm_args["title"],
+                "node_count": len(clean_nodes),
+                "edge_count": len(clean_edges),
+                "note": "Queued as a pending Knowledge Graph proposal for explicit user approval (no direct graph write).",
+            }
+            ctx.tool_outputs.append({"tool": "propose_graph_update", "args": norm_args, "result": t_result})
+            out_str = json.dumps(t_result, default=str)
+            ctx.seen.add(key)
+            ctx._seen_results[key] = out_str
+            return out_str
 
-    tools.append(
-        StructuredTool.from_function(
-            coroutine=_run_propose_graph_update,
-            name="propose_graph_update",
-            description=(
-                "Queue a pending Knowledge Graph proposal (never mutates the graph directly) ONLY when the user "
-                "explicitly states a firm architectural decision, constraint, requirement, or pivot to record."
-            ),
-            args_schema=_ProposeGraphUpdateArgs,
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_run_propose_graph_update,
+                name="propose_graph_update",
+                description=(
+                    "Queue a pending Knowledge Graph proposal (never mutates the graph directly) ONLY when the user "
+                    "explicitly states a firm architectural decision, constraint, requirement, or pivot to record."
+                ),
+                args_schema=_ProposeGraphUpdateArgs,
+            )
         )
-    )
 
     return tools
 

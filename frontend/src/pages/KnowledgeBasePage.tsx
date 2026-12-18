@@ -68,12 +68,16 @@ import {
   fetchProjectDocumentsApi,
   fetchProjectJobsApi,
   getEffectiveIdToken,
+  kbStatsQueryKey,
+  projectArtifactsQueryKey,
+  projectJobsQueryKey,
   type ArtifactExportFormat,
   type ArtifactRecord,
   type DocumentChunkRecord,
   type JobStatusRecord,
   type KnowledgeBaseStatsRecord,
 } from '../lib/api'
+import { getCachedQuery } from '../lib/queryCache'
 import {
   enqueueWorkspaceDocuments,
   loadWorkspaceState,
@@ -96,7 +100,24 @@ export function KnowledgeBasePage(): React.ReactElement {
   const { user } = useAuth()
 
   const [store, setStore] = useState(() => loadWorkspaceState())
-  const [loading, setLoading] = useState(true)
+  const initialCachedArtifacts = useMemo(
+    () => (projectId ? getCachedQuery<ArtifactRecord[]>(projectArtifactsQueryKey(projectId)) : null),
+    [projectId],
+  )
+  const initialCachedJobs = useMemo(
+    () => (projectId ? getCachedQuery<JobStatusRecord[]>(projectJobsQueryKey(projectId, true)) : null),
+    [projectId],
+  )
+  const initialCachedKbStats = useMemo(
+    () => (projectId ? getCachedQuery<KnowledgeBaseStatsRecord>(kbStatsQueryKey(projectId)) : null),
+    [projectId],
+  )
+  const hasWarmKbCache = Boolean(
+    projectId &&
+      store.projects.some((p) => p.project_uuid === projectId) &&
+      (initialCachedKbStats !== null || initialCachedArtifacts !== null),
+  )
+  const [loading, setLoading] = useState(() => !hasWarmKbCache)
   const [pageError, setPageError] = useState<string | null>(null)
   const [statusBanner, setStatusBanner] = useState<{
     kind: 'ok' | 'err'
@@ -109,7 +130,7 @@ export function KnowledgeBasePage(): React.ReactElement {
   // Upload & background jobs state
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [uploading, setUploading] = useState(false)
-  const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
+  const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>(() => initialCachedJobs || [])
   const [cancellingJobId, setCancellingJobId] = useState<string | null>(null)
   const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
   const [vaultInitialTab, setVaultInitialTab] = useState<'export' | 'import'>('export')
@@ -140,11 +161,11 @@ export function KnowledgeBasePage(): React.ReactElement {
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null)
 
   // Project artifacts (can be promoted into Knowledge Base)
-  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([])
+  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>(() => initialCachedArtifacts || [])
   const [promotingArtifactId, setPromotingArtifactId] = useState<string | null>(null)
 
   // Corpus stats
-  const [kbStats, setKbStats] = useState<KnowledgeBaseStatsRecord | null>(null)
+  const [kbStats, setKbStats] = useState<KnowledgeBaseStatsRecord | null>(() => initialCachedKbStats)
 
   const updateStore = (updater: (prev: typeof store) => typeof store): void => {
     setStore((prev) => {
@@ -206,7 +227,13 @@ export function KnowledgeBasePage(): React.ReactElement {
       return
     }
     let cancelled = false
-    setLoading(true)
+    const cachedKb = getCachedQuery<KnowledgeBaseStatsRecord>(kbStatsQueryKey(projectId))
+    const cachedArts = getCachedQuery<ArtifactRecord[]>(projectArtifactsQueryKey(projectId))
+    if (cachedKb) setKbStats(cachedKb)
+    if (cachedArts) setArtifacts(cachedArts)
+    if (!cachedKb && !cachedArts) {
+      setLoading(true)
+    }
     setPageError(null)
     const token = getEffectiveIdToken(user?.idToken)
     if (!token) {

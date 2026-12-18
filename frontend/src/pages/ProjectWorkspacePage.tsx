@@ -175,6 +175,7 @@ import {
   cancelConversationMessageApi,
   cancelJobApi,
   compactConversationApi,
+  createCanvasSessionApi,
   createConversationApi,
   createProjectInviteApi,
   createResearchRunApi,
@@ -579,6 +580,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [convoVisibilityFilter, setConvoVisibilityFilter] = useState<
     'all' | 'shared' | 'private'
   >('all')
+  const [convoKindFilter, setConvoKindFilter] = useState<
+    'all' | 'normal' | 'canvas'
+  >('all')
 
   const filteredConversations = useMemo(() => {
     const q = convoSearchQuery.trim().toLowerCase()
@@ -586,10 +590,14 @@ export function ProjectWorkspacePage(): React.ReactElement {
       if (convoVisibilityFilter !== 'all' && c.visibility !== convoVisibilityFilter) {
         return false
       }
+      const cKind = c.kind ?? 'normal'
+      if (convoKindFilter !== 'all' && cKind !== convoKindFilter) {
+        return false
+      }
       if (!q) return true
       return c.title.toLowerCase().includes(q)
     })
-  }, [projectConversations, convoSearchQuery, convoVisibilityFilter])
+  }, [projectConversations, convoSearchQuery, convoVisibilityFilter, convoKindFilter])
 
   // Ensure activeConvoUuid stays valid when switching projects
   const activeConversation: WorkspaceConversation | undefined = useMemo(() => {
@@ -1408,10 +1416,40 @@ export function ProjectWorkspacePage(): React.ReactElement {
   }, [project, summaryStatus, hasActiveSummaryJob, user?.idToken, applySummaryUpdate])
 
   const handleSelectConversation = (convoUuid: string): void => {
+    const target = projectConversations.find((c) => c.convo_uuid === convoUuid)
+    if (target?.kind === 'canvas' && project) {
+      if (!isDesktopLayout) setMobileLeftOpen(false)
+      navigate(`/projects/${project.project_uuid}/canvas?convo=${encodeURIComponent(convoUuid)}`)
+      return
+    }
     setIsDraftConvo(false)
     setActiveConvoUuid(convoUuid)
     setLeftPaneMode('chats')
     if (!isDesktopLayout) setMobileLeftOpen(false)
+  }
+
+  const handleStartNewCanvas = async (): Promise<void> => {
+    if (!project) return
+    const token = getEffectiveIdToken(user?.idToken)
+    if (!token) {
+      navigate(`/projects/${project.project_uuid}/canvas`)
+      return
+    }
+    setWorkspaceError(null)
+    try {
+      const created = await createCanvasSessionApi(token, project.project_uuid, {
+        title: `Canvas Idea — ${project.name}`,
+        visibility: 'shared',
+        template_id: 'blank',
+      })
+      navigate(
+        `/projects/${project.project_uuid}/canvas?convo=${encodeURIComponent(created.convo_uuid)}`,
+      )
+    } catch (err) {
+      setWorkspaceError(
+        err instanceof Error ? err.message : 'Unable to start a new Canvas session.',
+      )
+    }
   }
 
   const handleCompactConversation = async (): Promise<void> => {
@@ -3522,6 +3560,8 @@ export function ProjectWorkspacePage(): React.ReactElement {
       onConvoSearchQueryChange={setConvoSearchQuery}
       convoVisibilityFilter={convoVisibilityFilter}
       onConvoVisibilityFilterChange={setConvoVisibilityFilter}
+      convoKindFilter={convoKindFilter}
+      onConvoKindFilterChange={setConvoKindFilter}
       renamingConvoUuid={renamingSidebarConvoUuid}
       titleDraft={convoTitleDraft}
       onTitleDraftChange={setConvoTitleDraft}
@@ -3546,6 +3586,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }
       isConversationWorking={isConversationWorking}
       onStartNewChat={handleStartNewConversation}
+      onStartNewCanvas={() => {
+        void handleStartNewCanvas()
+      }}
     />
   )
 
@@ -4318,6 +4361,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
                   onConvoSearchQueryChange={setConvoSearchQuery}
                   convoVisibilityFilter={convoVisibilityFilter}
                   onConvoVisibilityFilterChange={setConvoVisibilityFilter}
+                  convoKindFilter={convoKindFilter}
+                  onConvoKindFilterChange={setConvoKindFilter}
+                  onStartNewCanvas={() => {
+                    void handleStartNewCanvas()
+                  }}
                   renamingConvoUuid={renamingSidebarConvoUuid}
                   titleDraft={convoTitleDraft}
                   onTitleDraftChange={setConvoTitleDraft}

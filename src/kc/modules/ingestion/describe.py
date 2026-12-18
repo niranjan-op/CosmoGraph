@@ -76,5 +76,5 @@ async def describe_document(
     except AppShutdownError:
         raise
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Document description fallback for %s: %s", filename, scrub_secrets(str(exc)))
+        logger.warning("Document description fallback for %s: %s", filename, scrub_secrets(str(exc)))
         return fallback

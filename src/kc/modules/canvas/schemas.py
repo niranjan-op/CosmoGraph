@@ -92,7 +92,7 @@ def maybe_parse_json_list(val: Any) -> Any:
                 if isinstance(parsed, list):
                     return parsed
             except ValueError:
-                pass
+                return val
         if stripped:
             return [stripped]
         return []
@@ -100,32 +100,12 @@ def maybe_parse_json_list(val: Any) -> Any:
 
 
 def infer_semantic_node_kind(raw_id: str, label: str, explicit_kind: str | None = None) -> SemanticNodeKind:
-    """Infer an architectural semantic node kind from explicit kind or naming signals."""
+    """Resolve an explicit semantic node kind or known synonym, defaulting to `process` without regex overrides."""
     cleaned_kind = (explicit_kind or "").strip().lower()
-    if cleaned_kind in _VALID_NODE_KINDS and cleaned_kind != "process":
+    if cleaned_kind in _VALID_NODE_KINDS:
         return cleaned_kind  # type: ignore[return-value]
-    if cleaned_kind in _NODE_KIND_SYNONYMS and _NODE_KIND_SYNONYMS[cleaned_kind] != "process":
+    if cleaned_kind in _NODE_KIND_SYNONYMS:
         return _NODE_KIND_SYNONYMS[cleaned_kind]  # type: ignore[return-value]
-
-    haystack = f"{raw_id} {label}".lower()
-    if "?" in label or re.search(r"\b(check|verify|valid|approve|pass|eligible|match\?|decision|if |whether|branch|gate|enough|exists)\b", haystack):
-        return "decision"
-    if re.search(r"\b(db|database|postgres|supabase|redis|cache|store|storage|bucket|s3|catalog|repository|warehouse|profile store|ledger|index|table)\b", haystack):
-        return "store"
-    if re.search(r"\b(stripe|oauth|google|github|twilio|sendgrid|resend|email service|sms|webhook|third[- ]?party|external|payment gateway|openai|llm api|provider)\b", haystack):
-        return "external"
-    if re.search(
-        r"\b(user|student|learner|tutor|teacher|admin|customer|recruiter|buyer|seller|guest|stakeholder|member|owner|visitor|patient|doctor|driver|rider)\b",
-        haystack,
-    ) and not re.search(
-        r"\b(sign[- ]?up|login|search|browse|select|book|create|upload|submit|pay|track|consume|learn|recommend|assess|match|place|support|feedback)\b",
-        haystack,
-    ):
-        return "actor"
-    if re.search(r"\b(cloud run|vercel|aws|gcp|docker|kubernetes|worker|cron|edge|cdn|lambda|container|server)\b", haystack):
-        return "runtime"
-    if re.search(r"\b(api|gateway|service|engine|dashboard|web app|mobile app|frontend|backend|auth service|scheduler|notifier)\b", haystack):
-        return "module"
     return "process"
 
 
@@ -157,15 +137,11 @@ class SemanticNode(BaseModel):
             nid = slug_semantic_id(raw_id, "node")
             lbl = humanize_semantic_label(label)
             if raw_kind in _VALID_NODE_KINDS:
-                resolved_kind: SemanticNodeKind = (
-                    infer_semantic_node_kind(nid, lbl, raw_kind)
-                    if raw_kind == "process"
-                    else raw_kind  # type: ignore[assignment]
-                )
+                resolved_kind: SemanticNodeKind = raw_kind  # type: ignore[assignment]
             elif raw_kind in _NODE_KIND_SYNONYMS:
                 resolved_kind = _NODE_KIND_SYNONYMS[raw_kind]  # type: ignore[assignment]
             else:
-                resolved_kind = infer_semantic_node_kind(nid, lbl, None)
+                resolved_kind = "process"
             d["id"] = nid
             d["label"] = lbl
             d["kind"] = resolved_kind
@@ -191,22 +167,25 @@ class SemanticEdge(BaseModel):
     @classmethod
     def _coerce_edge(cls, data: Any) -> Any:
         if isinstance(data, str):
-            # Support "a -> b", "a --> b : label", "a -> b (label)"
-            m = re.match(r"^\s*([^\-\s>]+)\s*-+>\s*([^:\(\s]+)(?:\s*(?::|\()\s*([^\)]+?)\)?\s*)?$", data.strip())
+            # Support "my-node -> other-node", "a --> b : label", "a -> b (label)"
+            m = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*-+>\s*([A-Za-z0-9_.-]+)(?:\s*(?::|\()\s*([^\)]+?)\)?\s*)?$", data.strip())
             if m:
-                src = slug_semantic_id(m.group(1), "src")
-                dst = slug_semantic_id(m.group(2), "dst")
-                lbl = (m.group(3) or "").strip()[:80]
-                return {"id": slug_semantic_id(f"{src}_to_{dst}", "edge"), "source": src, "target": dst, "label": lbl}
+                src = slug_semantic_id(m.group(1), "")
+                dst = slug_semantic_id(m.group(2), "")
+                if src and dst:
+                    lbl = (m.group(3) or "").strip()[:80]
+                    return {"id": slug_semantic_id(f"{src}_to_{dst}", "edge"), "source": src, "target": dst, "label": lbl}
         if isinstance(data, (list, tuple)) and len(data) >= 2:
-            src = slug_semantic_id(str(data[0]), "src")
-            dst = slug_semantic_id(str(data[1]), "dst")
+            src = slug_semantic_id(str(data[0]), "")
+            dst = slug_semantic_id(str(data[1]), "")
             lbl = str(data[2]).strip()[:80] if len(data) >= 3 and data[2] is not None else ""
             return {"id": slug_semantic_id(f"{src}_to_{dst}", "edge"), "source": src, "target": dst, "label": lbl}
         if isinstance(data, dict):
             d = dict(data)
-            src = slug_semantic_id(str(d.get("source") or d.get("from") or d.get("src") or d.get("from_id") or ""), "src")
-            dst = slug_semantic_id(str(d.get("target") or d.get("to") or d.get("dst") or d.get("to_id") or d.get("target_id") or ""), "dst")
+            raw_src = str(d.get("source") or d.get("from") or d.get("src") or d.get("from_id") or "").strip()
+            raw_dst = str(d.get("target") or d.get("to") or d.get("dst") or d.get("to_id") or d.get("target_id") or "").strip()
+            src = slug_semantic_id(raw_src, "") if raw_src else ""
+            dst = slug_semantic_id(raw_dst, "") if raw_dst else ""
             d["source"] = src
             d["target"] = dst
             d["id"] = slug_semantic_id(str(d.get("id") or f"{src}_to_{dst}"), "edge")
@@ -376,6 +355,10 @@ class DiscoveryQuestion(BaseModel):
     allow_other: bool = True
     other_placeholder: str = Field(default="Something else...", max_length=80)
     options: list[QuestionOption] = Field(default_factory=list)
+    board_uuid: str | None = None
+    board_title: str | None = None
+    message_uuid: str | None = None
+    asked_at: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -444,12 +427,50 @@ class CreateBoardRequest(BaseModel):
     phase: CanvasPhase = "inception"
     title: str = Field(..., min_length=1, max_length=100)
     diagram_kind: DiagramKind = "flowchart"
+    session_uuid: str | None = None
+    convo_uuid: str | None = None
+
+
+class BatchBoardSpec(BaseModel):
+    phase: CanvasPhase = "inception"
+    title: str = Field(..., min_length=1, max_length=100)
+    diagram_kind: DiagramKind = "flowchart"
+
+
+class BatchCreateBoardsRequest(BaseModel):
+    template_id: Literal["blank", "product_starter", "system_blueprint"] | None = None
+    boards: list[BatchBoardSpec] = Field(default_factory=list, max_length=3)
+    session_uuid: str | None = None
+    convo_uuid: str | None = None
+
+
+class DuplicateBoardRequest(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class CreateCanvasSessionRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+    visibility: Literal["shared", "private"] = "shared"
+    template_id: Literal["blank", "product_starter", "system_blueprint"] = "blank"
+    board_title: str | None = Field(default=None, max_length=100)
+    diagram_kind: DiagramKind | None = None
+    carry_over_from_convo_uuid: str | None = None
+
+
+class CreateCanvasThreadRequest(BaseModel):
+    session_uuid: str | None = None
+    board_uuid: str | None = None
+    title: str | None = Field(default=None, max_length=120)
+    visibility: Literal["shared", "private"] = "shared"
+    carry_over_from_convo_uuid: str | None = None
 
 
 class SaveBoardRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=100)
     scene_json: dict[str, Any] | None = None
     semantic_index_json: dict[str, Any] | None = None
+    memory_summary: str | None = Field(default=None, max_length=2000)
+    user_memory_notes: str | None = Field(default=None, max_length=2000)
     expected_revision: int | None = None
     force: bool = False
 
@@ -465,10 +486,13 @@ class CanvasActionRequest(BaseModel):
     ]
     phase: CanvasPhase | None = None
     board_uuid: str | None = None
+    session_uuid: str | None = None
+    convo_uuid: str | None = None
     card_id: str | None = None
     option_id: str | None = None
     feature_id: str | None = None
     feature_status: FeatureStatus | None = None
+    question_ids: list[str] = Field(default_factory=list)
 
 
 class QuotedCanvasElement(BaseModel):
@@ -484,10 +508,13 @@ class QuotedCanvasElement(BaseModel):
 
 class CanvasTurnRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=12_000)
+    session_uuid: str | None = None
+    convo_uuid: str | None = None
     board_uuid: str | None = None
     phase: CanvasPhase | None = None
     digest: CanvasDigest | None = None
     quoted_elements: list[QuotedCanvasElement] = Field(default_factory=list)
+    answered_question_ids: list[str] = Field(default_factory=list)
     freehand_snapshot_data_url: str | None = None
     ephemeral_attachments: list[CanvasEphemeralAttachment] = Field(default_factory=list)
     mode: Literal["managed", "byok"] = "managed"

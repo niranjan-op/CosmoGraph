@@ -1,9 +1,62 @@
 import React from 'react'
 import { Link } from 'react-router'
-import { DatabaseIcon, MessageSquareIcon, NetworkIcon, PenToolIcon } from 'lucide-react'
+import { DatabaseIcon, LayoutGridIcon, MessageSquareIcon, NetworkIcon, PenToolIcon } from 'lucide-react'
+import {
+  fetchConversationsApi,
+  fetchKnowledgeBaseStatsApi,
+  fetchProjectArtifactsApi,
+  fetchProjectDocumentsApi,
+  fetchProjectGraphApi,
+  fetchProjectJobsApi,
+  fetchProjectSummaryApi,
+  getEffectiveIdToken,
+  getProjectCanvasApi,
+  listBoardsDashboardApi,
+  listCanvasSessionsApi,
+} from '@/lib/api'
 import { cn } from '@/lib/utils'
 
-export type WorkspaceViewMode = 'workspace' | 'canvas' | 'graph' | 'knowledge-base'
+export type WorkspaceViewMode = 'workspace' | 'canvas' | 'boards' | 'graph' | 'knowledge-base'
+
+const prefetchedRoutes = new Set<string>()
+function prefetchRouteAndData(view: WorkspaceViewMode, projectId: string): void {
+  if (!prefetchedRoutes.has(view)) {
+    prefetchedRoutes.add(view)
+    if (view === 'canvas') {
+      void import('../../pages/DiscoveryCanvasPage')
+      void import('../canvas/ExcalidrawBoard')
+    } else if (view === 'boards') {
+      void import('../../pages/BoardsDashboardPage')
+    } else if (view === 'workspace') {
+      void import('../../pages/ProjectWorkspacePage')
+    } else if (view === 'knowledge-base') {
+      void import('../../pages/KnowledgeBasePage')
+    } else if (view === 'graph') {
+      void import('../knowledge-graph/KnowledgeGraphSection')
+    }
+  }
+
+  const token = getEffectiveIdToken()
+  if (!token || !projectId) return
+
+  if (view === 'canvas') {
+    void getProjectCanvasApi(token, projectId, { lazy: true }).catch(() => {})
+    void listCanvasSessionsApi(token, projectId).catch(() => {})
+  } else if (view === 'boards') {
+    void listBoardsDashboardApi(token, { projectUuid: projectId, sort: 'updated_desc' }).catch(() => {})
+  } else if (view === 'workspace') {
+    void fetchProjectDocumentsApi(token, projectId).catch(() => {})
+    void fetchConversationsApi(token, projectId).catch(() => {})
+    void fetchProjectSummaryApi(token, projectId).catch(() => {})
+  } else if (view === 'graph') {
+    void fetchProjectGraphApi(token, projectId).catch(() => {})
+  } else if (view === 'knowledge-base') {
+    void fetchProjectDocumentsApi(token, projectId).catch(() => {})
+    void fetchProjectArtifactsApi(token, projectId).catch(() => {})
+    void fetchProjectJobsApi(token, projectId, true).catch(() => {})
+    void fetchKnowledgeBaseStatsApi(token, projectId).catch(() => {})
+  }
+}
 
 export interface WorkspaceModeNavProps {
   projectId: string
@@ -31,6 +84,7 @@ export function WorkspaceModeNav({
 
   const workspaceHref = `/projects/${projectId}`
   const canvasHref = `/projects/${projectId}/canvas`
+  const boardsHref = `/projects/${projectId}/boards`
   const graphHref = `/projects/${projectId}?view=graph`
   const kbHref = `/projects/${projectId}/knowledge-base`
 
@@ -60,6 +114,8 @@ export function WorkspaceModeNav({
       ) : (
         <Link
           to={workspaceHref}
+          onMouseEnter={() => prefetchRouteAndData('workspace', projectId)}
+          onFocus={() => prefetchRouteAndData('workspace', projectId)}
           aria-current={activeView === 'workspace' ? 'page' : undefined}
           data-testid="kc-nav-workspace"
           className={cn(
@@ -74,6 +130,8 @@ export function WorkspaceModeNav({
 
       <Link
         to={canvasHref}
+        onMouseEnter={() => prefetchRouteAndData('canvas', projectId)}
+        onFocus={() => prefetchRouteAndData('canvas', projectId)}
         aria-current={activeView === 'canvas' ? 'page' : undefined}
         data-testid="kc-nav-canvas"
         className={cn(
@@ -85,10 +143,27 @@ export function WorkspaceModeNav({
         <span className="hidden sm:inline">Canvas</span>
       </Link>
 
+      <Link
+        to={boardsHref}
+        onMouseEnter={() => prefetchRouteAndData('boards', projectId)}
+        onFocus={() => prefetchRouteAndData('boards', projectId)}
+        aria-current={activeView === 'boards' ? 'page' : undefined}
+        data-testid="kc-nav-boards"
+        className={cn(
+          itemBase,
+          activeView === 'boards' ? itemActive : itemIdle,
+        )}
+      >
+        <LayoutGridIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="hidden sm:inline">Boards</span>
+      </Link>
+
       {onSelectWorkspaceView ? (
         <button
           type="button"
           onClick={() => onSelectWorkspaceView('graph')}
+          onMouseEnter={() => prefetchRouteAndData('graph', projectId)}
+          onFocus={() => prefetchRouteAndData('graph', projectId)}
           aria-current={activeView === 'graph' ? 'page' : undefined}
           data-testid="kc-nav-graph"
           className={cn(
@@ -107,6 +182,8 @@ export function WorkspaceModeNav({
       ) : (
         <Link
           to={graphHref}
+          onMouseEnter={() => prefetchRouteAndData('graph', projectId)}
+          onFocus={() => prefetchRouteAndData('graph', projectId)}
           aria-current={activeView === 'graph' ? 'page' : undefined}
           data-testid="kc-nav-graph"
           className={cn(
@@ -126,6 +203,8 @@ export function WorkspaceModeNav({
 
       <Link
         to={kbHref}
+        onMouseEnter={() => prefetchRouteAndData('knowledge-base', projectId)}
+        onFocus={() => prefetchRouteAndData('knowledge-base', projectId)}
         aria-current={activeView === 'knowledge-base' ? 'page' : undefined}
         data-testid="kc-nav-knowledge-base"
         className={cn(

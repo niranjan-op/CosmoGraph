@@ -16,17 +16,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import ainvoke_metered
 from src.kc.modules.chat.citations import humanize_answer_references
 from src.kc.modules.chat.manifest import build_workspace_manifest
 from src.kc.modules.chat.tools import TurnToolContext
 from src.kc.modules.research import events
-from src.kc.modules.research.deslop import (
-    clean_document_title,
-    deslop_markdown,
-    infer_document_genre,
-    strip_internal_report_sections,
-)
 from src.kc.modules.research.evidence import _lookup_ledger_item
 from src.kc.modules.research.policy import Step, model_for_step
 from src.kc.modules.research.prompts import (
@@ -78,17 +73,6 @@ def _get_run_semaphore(run_uuid: str) -> asyncio.Semaphore:
 
 def _drop_run_semaphore(run_uuid: str) -> None:
     _RUN_SEMAPHORES.pop(run_uuid, None)
-
-
-_PRIORITY_HINT_RE = re.compile(
-    r"\b(priority|prioritiz\w*|precedence|order of relevance|relevance order|"
-    r"supersede\w*|authoritative|source\s+ranking|conflicting\s+sources?|if\s+sources?\s+conflict)\b",
-    re.IGNORECASE,
-)
-_DEFAULT_PRIORITY_QUESTION = (
-    "If sources contain conflicting information, what order of relevance or source priority "
-    "should take precedence?"
-)
 
 
 class AnalyseOutput(BaseModel):
@@ -457,6 +441,15 @@ def _validate_followup_tasks(
             )
         )
 
+    val_copies = dedupe_ownership(val_copies)
+    if len(existing_tasks) + len(val_copies) > settings.research_max_tasks:
+        logger.warning(
+            "Follow-up tasks rejected: %d existing + %d new exceeds research_max_tasks=%d",
+            len(existing_tasks),
+            len(val_copies),
+            settings.research_max_tasks,
+        )
+        return []
     violations = validate_plan(
         unmet_requirements,
         val_copies,
@@ -464,8 +457,14 @@ def _validate_followup_tasks(
         existing_tasks=existing_tasks,
     )
     if violations:
+        logger.warning(
+            "Follow-up tasks rejected due to plan violations: %s",
+            "; ".join(f"{v.rule}: {v.detail}" for v in violations),
+        )
         return []
-    return filtered
+    # Return deduplicated follow-ups preserving original depends_on refs
+    owns_by_id = {t.task_id: t.owns for t in val_copies}
+    return [t.model_copy(update={"owns": owns_by_id.get(t.task_id, t.owns)}) for t in filtered]
 
 
 def _render_report_markdown(
@@ -527,18 +526,6 @@ async def _analyse_node(
 
     questions = [q.strip() for q in out.questions if q and q.strip()][:5]
     source_priority: str | None = (out.source_priority or "").strip() or None
-    if source_priority is None and _PRIORITY_HINT_RE.search(question_str):
-        # User already stated source priority / order of relevance directly in their prompt.
-        source_priority = question_str.strip()
-
-    has_multiple_sources = len(ctx.source_scope) >= 2 or (len(ctx.source_scope) >= 1 and ctx.web_enabled)
-    if (
-        source_priority is None
-        and has_multiple_sources
-        and not any(_PRIORITY_HINT_RE.search(q) for q in questions)
-    ):
-        # Guarantee an order-of-relevance question (within the 5-question cap) when multiple sources exist.
-        questions = [*questions[:4], _DEFAULT_PRIORITY_QUESTION] if len(questions) >= 5 else [*questions, _DEFAULT_PRIORITY_QUESTION]
 
     await events.emit(
         ctx.run_uuid,
@@ -569,10 +556,6 @@ async def _clarify_node(state: ResearchState, runtime: Runtime[ResearchContext])
     resume_val = interrupt({"type": "clarify", "questions": questions})
     clarifications = _normalize_clarifications(questions, resume_val)
     source_priority = state.get("source_priority")
-    for item in clarifications:
-        if _PRIORITY_HINT_RE.search(item.get("question", "")) and item.get("answer", "").strip():
-            source_priority = item["answer"].strip()
-            break
     await events.emit(
         ctx.run_uuid,
         "clarify_completed",
@@ -717,7 +700,7 @@ async def _validate_node(
         except AppShutdownError as exc:
             return await _global_cap_command(ctx, exc, return_node="validate")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Advisory plan_qa skipped after error: %s", exc)
+            logger.warning("Advisory plan_qa skipped after error: %s", scrub_secrets(str(exc)))
 
     all_violations = [*det_violations, *qa_violations]
     should_repair = bool(all_violations) and repair_round < settings.research_max_repair_rounds
@@ -1290,9 +1273,9 @@ async def _write_report_node(
                 drafted_req_ids.add(req.id)
 
     gaps = list(draft.evidence_gaps)
-    existing_gaps_blob = "\n".join(gaps)
+    existing_gap_req_ids = {rid.upper() for rid in re.findall(r"\bR\d+\b", "\n".join(gaps), flags=re.IGNORECASE)}
     for req in unmet_reqs:
-        if req.id not in drafted_req_ids and req.id not in existing_gaps_blob:
+        if req.id not in drafted_req_ids and req.id.upper() not in existing_gap_req_ids:
             gaps.append(f"{req.id}: {req.text} (limited source coverage)")
 
     # Drop conflicts that the user explicitly resolved; keep unresolved conflicts documented.
@@ -1370,44 +1353,65 @@ async def _verify_report_node(
             }
         )
 
-    # The executive summary has no per-sentence citations, so it is verified in the same call against
-    # the evidence that survived the ledger gate. With no surviving evidence it has no support.
-    summary_sentences = (
-        [t for t in re.split(r"(?<=[.!?])\s+", draft.executive_summary.strip()) if t] if candidates else []
-    )
+    # Split executive summary on sentence boundaries while avoiding common abbreviations (`Dr.`, `e.g.`, `i.e.`, `vs.`).
+    raw_summary = draft.executive_summary.strip()
+    summary_sentences: list[str] = []
+    if candidates and raw_summary:
+        _abbrevs = ("dr.", "mr.", "mrs.", "ms.", "prof.", "sr.", "jr.", "vs.", "etc.", "fig.", "no.", "st.", "al.", "e.g.", "i.e.")
+        for part in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])", raw_summary):
+            t = part.strip()
+            if not t:
+                continue
+            if summary_sentences and summary_sentences[-1].lower().endswith(_abbrevs):
+                summary_sentences[-1] = f"{summary_sentences[-1]} {t}"
+            else:
+                summary_sentences.append(t)
     summary_evidence_ids = sorted({str(eid) for c in candidates for eid in c["evidence_ids"]})  # type: ignore[union-attr]
 
     # Step 2: Light-tier LLM verification with reasoning=False (Ruling 2).
     llm_calls = 0
     rejected_pairs: set[tuple[int, int]] = set()
+    verification_skipped = False
+    verification_error: str | None = None
     if candidates:
-        verify_model = _build_model("verify", ctx, reasoning=False, max_output_tokens=4096)
-        try:
-            ver_out = await invoke_structured(
-                verify_model,
-                ReportVerificationOutput,
-                [
-                    SystemMessage(content=REPORT_VERIFIER_SYSTEM_PROMPT),
-                    HumanMessage(
-                        content=build_report_verifier_prompt(
-                            candidates=candidates,
-                            ledger=ledger,
-                            summary_sentences=summary_sentences,
-                            summary_evidence_ids=summary_evidence_ids,
-                        )
-                    ),
-                ],
-                session=ctx.session,
-                meter_standalone=ctx.meter_global,
-            )
-            llm_calls = 1
-            for verdict in ver_out.verdicts:
-                if not verdict.supported:
-                    rejected_pairs.add((verdict.section_index, verdict.sentence_index))
-        except AppShutdownError as exc:
-            return await _global_cap_command(ctx, exc, return_node="verify_report")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Report LLM verifier fell back to ledger gate after error: %s", exc)
+        verify_model = _build_model("verify", ctx, reasoning=False, max_output_tokens=8192)
+        verify_messages = [
+            SystemMessage(content=REPORT_VERIFIER_SYSTEM_PROMPT),
+            HumanMessage(
+                content=build_report_verifier_prompt(
+                    candidates=candidates,
+                    ledger=ledger,
+                    summary_sentences=summary_sentences,
+                    summary_evidence_ids=summary_evidence_ids,
+                )
+            ),
+        ]
+        for attempt in range(2):
+            try:
+                ver_out = await invoke_structured(
+                    verify_model,
+                    ReportVerificationOutput,
+                    verify_messages,
+                    session=ctx.session,
+                    meter_standalone=ctx.meter_global,
+                )
+                llm_calls += 1
+                for verdict in ver_out.verdicts:
+                    if not verdict.supported:
+                        rejected_pairs.add((verdict.section_index, verdict.sentence_index))
+                verification_skipped = False
+                verification_error = None
+                break
+            except AppShutdownError as exc:
+                return await _global_cap_command(ctx, exc, return_node="verify_report")
+            except Exception as exc:  # noqa: BLE001
+                verification_skipped = True
+                verification_error = scrub_secrets(str(exc))
+                logger.warning(
+                    "Report LLM verifier attempt %d failed: %s",
+                    attempt + 1,
+                    verification_error,
+                )
 
     verified_sections: list[dict[str, Any]] = []
     used_evidence_ids: set[str] = set()
@@ -1478,6 +1482,8 @@ async def _verify_report_node(
         "conflicts": list(draft.conflicts),
         "citations": citations,
         "markdown": markdown,
+        "verification_skipped": verification_skipped,
+        **({"verification_error": verification_error} if verification_error else {}),
     }
     await events.emit(
         ctx.run_uuid,
@@ -1486,33 +1492,32 @@ async def _verify_report_node(
             "kept_sentences": kept_count,
             "removed_sentences": removed_count,
             "citation_count": len(citations),
+            "verification_skipped": verification_skipped,
         },
     )
     return {"draft_report": verified_report, "llm_calls": llm_calls}
 
 
-def _render_clean_deliverable_fallback(
+def _render_verified_deliverable(
     *,
     title: str,
     executive_summary: str,
     sections: list[dict[str, Any]],
 ) -> str:
-    """Deterministic fallback deliverable when the LLM polish pass is unavailable."""
+    """Render verified structured sections directly as clean Markdown without regex prose mutation."""
     parts: list[str] = []
     if title.strip():
         parts.append(f"# {title.strip()}")
     if executive_summary.strip():
         parts.append(f"## Executive Summary\n\n{executive_summary.strip()}")
     for sec in sections:
-        heading = re.sub(r"^R\d+\s*[:\-–—]\s*", "", str(sec.get("heading") or "").strip(), flags=re.IGNORECASE)
+        heading = str(sec.get("heading") or "").strip()
         sents = [str(s.get("text") or "").strip() for s in (sec.get("sentences") or []) if str(s.get("text") or "").strip()]
         if not sents:
             continue
-        # Group into readable 3-sentence paragraphs instead of one giant wall of text.
-        paragraphs = [" ".join(sents[i : i + 3]) for i in range(0, len(sents), 3)]
-        body = "\n\n".join(paragraphs)
+        body = " ".join(sents)
         parts.append(f"## {heading or 'Overview'}\n\n{body}")
-    return deslop_markdown(strip_internal_report_sections("\n\n".join(parts)))
+    return "\n\n".join(parts).strip()
 
 
 async def _polish_report_node(
@@ -1525,17 +1530,15 @@ async def _polish_report_node(
     clarifications = list(state.get("clarifications") or [])
     verified_sections = list(report.get("sections") or [])
     summary = str(report.get("executive_summary") or "").strip()
-    raw_title = str(report.get("title") or question_str or "Technical Report")
-    genre = infer_document_genre(question_str, raw_title, clarifications)
-    clean_title = clean_document_title(raw_title, fallback=raw_title or genre)
+    clean_title = " ".join(str(report.get("title") or question_str or "Technical Report").split()).strip("# ") or "Technical Report"
 
-    deliverable_md = _render_clean_deliverable_fallback(
+    deliverable_md = _render_verified_deliverable(
         title=clean_title,
         executive_summary=summary,
         sections=verified_sections,
     )
     subtitle = ""
-    doc_type = genre
+    doc_type = "Technical Report"
     used_llm = False
     llm_calls = 0
 
@@ -1556,7 +1559,7 @@ async def _polish_report_node(
                             content=build_report_polish_prompt(
                                 question=question_str,
                                 title=clean_title,
-                                document_type=genre,
+                                document_type=doc_type,
                                 executive_summary=summary,
                                 sections=verified_sections,
                                 clarifications=clarifications,
@@ -1567,14 +1570,13 @@ async def _polish_report_node(
                     meter_standalone=ctx.meter_global,
                 )
                 llm_calls = 1
-                candidate_body = deslop_markdown(strip_internal_report_sections(polished.markdown))
+                candidate_body = (polished.markdown or "").strip()
                 if candidate_body:
-                    clean_title = clean_document_title(polished.title or clean_title, fallback=clean_title)
-                    subtitle = deslop_markdown(polished.subtitle or "").strip()
+                    clean_title = (polished.title or "").strip() or clean_title
+                    subtitle = (polished.subtitle or "").strip()
                     if subtitle.lower() == clean_title.lower():
                         subtitle = ""
-                    doc_type = (polished.document_type or "").strip() or genre
-                    # Ensure Markdown begins with a single clean H1 title for standalone `.md` & preview.
+                    doc_type = (polished.document_type or "").strip() or doc_type
                     first_line = candidate_body.splitlines()[0].strip() if candidate_body else ""
                     if first_line.startswith("# "):
                         deliverable_md = candidate_body
@@ -1584,7 +1586,7 @@ async def _polish_report_node(
             except AppShutdownError as exc:
                 return await _global_cap_command(ctx, exc, return_node="polish_report")
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Report polish pass fell back to deterministic formatting: %s", exc)
+                logger.warning("Report polish pass failed; using verified structured deliverable: %s", scrub_secrets(str(exc)))
 
     updated_report = {
         **report,

@@ -37,7 +37,10 @@ Only propose items clearly stated in the text and include a verbatim quote for e
 
 class ProposedNode(BaseModel):
     name: str = Field(description="Short canonical entity title (2-6 words)")
-    type: Literal["Decision", "Alternative", "Constraint", "Requirement", "Assumption", "Question", "Module", "DataStore"]
+    type: Literal[
+        "Decision", "Alternative", "Constraint", "Requirement", "Assumption",
+        "Question", "Module", "DataStore", "DataObject", "Runtime", "ExternalEntity",
+    ]
     status: Literal["open", "agreed", "deferred", "rejected", "superseded", "resolved"] = "agreed"
     summary: str = Field(description="One-sentence summary of the entity")
     description: str = Field(default="", description="Detailed rationale or context")
@@ -138,38 +141,89 @@ async def approve_graph_proposal(
             action="create_new" if node.get("force_new") else "check",
         )
         if res.get("status") == "duplicate_candidates" and res.get("candidates"):
-            target_uuid = str(res["candidates"][0]["node_uuid"])
-            res = await create_or_merge_node(
-                project_uuid=str(project_uuid),
-                node_type=n_type,
-                name=name,
-                summary=str(node.get("summary") or quote),
-                body_text=str(node.get("description") or node.get("summary") or quote),
-                aliases=list(node.get("aliases") or []),
-                status=node.get("status"),
-                created_by=str(user_uuid),
-                convo_uuid=str(convo_uuid) if convo_uuid else None,
-                evidence=ev,
-                action="merge_into",
-                merge_into_uuid=target_uuid,
-            )
+            if res.get("match_kind") == "exact":
+                target_uuid = str(res["candidates"][0]["node_uuid"])
+                res = await create_or_merge_node(
+                    project_uuid=str(project_uuid),
+                    node_type=n_type,
+                    name=name,
+                    summary=str(node.get("summary") or quote),
+                    body_text=str(node.get("description") or node.get("summary") or quote),
+                    aliases=list(node.get("aliases") or []),
+                    status=node.get("status"),
+                    created_by=str(user_uuid),
+                    convo_uuid=str(convo_uuid) if convo_uuid else None,
+                    evidence=ev,
+                    action="merge_into",
+                    merge_into_uuid=target_uuid,
+                )
+            else:
+                res = await create_or_merge_node(
+                    project_uuid=str(project_uuid),
+                    node_type=n_type,
+                    name=name,
+                    summary=str(node.get("summary") or quote),
+                    body_text=str(node.get("description") or node.get("summary") or quote),
+                    aliases=list(node.get("aliases") or []),
+                    status=node.get("status"),
+                    created_by=str(user_uuid),
+                    convo_uuid=str(convo_uuid) if convo_uuid else None,
+                    evidence=ev,
+                    action="create_new",
+                )
         node_uuid = str(res["node_uuid"])
         name_to_uuid[name.lower()] = node_uuid
         created_nodes.append({"name": name, "node_uuid": node_uuid, "result": res.get("status")})
 
+    # Preload existing project nodes so edges referencing existing nodes by name resolve cleanly.
+    if edges:
+        from sqlalchemy import text as _sqla_text
+
+        from src.kc.core.db import SessionLocal
+
+        try:
+            async with SessionLocal() as lookup_sess:
+                rows = (
+                    await lookup_sess.execute(
+                        _sqla_text("SELECT node_uuid, name, aliases FROM nodes WHERE project_uuid = CAST(:p AS uuid)"),
+                        {"p": str(project_uuid)},
+                    )
+                ).mappings().all()
+                for r in rows:
+                    nu = str(r["node_uuid"])
+                    nm = str(r["name"] or "").strip().lower()
+                    if nm and nm not in name_to_uuid:
+                        name_to_uuid[nm] = nu
+                    for al in r.get("aliases") or []:
+                        alk = str(al).strip().lower()
+                        if alk and alk not in name_to_uuid:
+                            name_to_uuid[alk] = nu
+        except Exception as lookup_exc:  # noqa: BLE001
+            logger.debug("Existing node lookup skipped during proposal approval: %s", lookup_exc)
+
     created_edges: list[dict[str, Any]] = []
+    skipped_edges: list[str] = []
     for edge in edges or []:
         e_type = str(edge.get("type") or "")
         if e_type not in ALLOWED_EDGE_TYPES:
+            skipped_edges.append(f"invalid_type:{e_type}")
             continue
         src_uuid = str(edge.get("src_uuid") or name_to_uuid.get(str(edge.get("src_name") or "").strip().lower()) or "")
         dst_uuid = str(edge.get("dst_uuid") or name_to_uuid.get(str(edge.get("dst_name") or "").strip().lower()) or "")
         if not src_uuid or not dst_uuid or src_uuid == dst_uuid:
+            skipped_edges.append(f"unresolved:{edge.get('src_name') or edge.get('src_uuid')}->{edge.get('dst_name') or edge.get('dst_uuid')}")
             continue
         scope: Literal["full", "partial"] | None = None
         aspects = [str(a) for a in (edge.get("aspects") or []) if str(a).strip()]
         if e_type == "SUPERSEDES":
-            scope = "partial" if edge.get("scope") == "partial" and aspects else "full"
+            raw_scope = str(edge.get("scope") or "full").strip().lower()
+            if raw_scope == "partial":
+                if not aspects:
+                    skipped_edges.append(f"partial_supersedes_missing_aspects:{src_uuid}->{dst_uuid}")
+                    continue
+                scope = "partial"
+            else:
+                scope = "full"
         quote = str(edge.get("quote") or f"{e_type} approved from chat")[:300]
         edge_res = await create_edge(
             project_uuid=str(project_uuid),
@@ -189,11 +243,12 @@ async def approve_graph_proposal(
     try:
         sync_res = await sync_project_to_aura(str(project_uuid))
         synced = int(sync_res.get("applied", 0))
-    except AuraUnavailableError:
-        pass
+    except AuraUnavailableError as exc:
+        logger.warning("Aura sync deferred after proposal approval for %s: %s", project_uuid, exc)
 
     return {
         "nodes_committed": created_nodes,
         "edges_committed": created_edges,
+        "skipped_edges": skipped_edges,
         "aura_synced": synced,
     }

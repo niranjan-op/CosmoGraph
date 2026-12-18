@@ -311,10 +311,10 @@ async def get_circuit_breaker_status(
             elif not tripped_mem:
                 _set_cache_state(day=today, tripped=False, reason_code=None, reason_detail=None)
         except (OSError, TimeoutError, SQLAlchemyError, RuntimeError, AttributeError) as exc:
-            logger.debug("Circuit breaker DB status check fell back to in-memory state: %s", exc)
+            logger.error("Circuit breaker DB status check failed; falling back to in-memory state: %s", exc)
 
     spent_total_usd = round(
-        min(daily_limit_usd, fixed_infra_usd + (spend_micros / USD_TO_MICROS)),
+        fixed_infra_usd + (spend_micros / USD_TO_MICROS),
         4,
     )
     pct = round(min(100.0, (spent_total_usd / daily_limit_usd) * 100.0), 2) if daily_limit_usd > 0 else 100.0

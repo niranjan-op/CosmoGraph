@@ -30,6 +30,23 @@ ProviderName = Literal["openrouter", "vertex", "gemini_api"]
 class ModelSpec:
     provider: ProviderName
     model: str
+    supports_vision: bool = False
+
+
+def model_supports_vision(model_id: str | None) -> bool:
+    """Return whether `model_id` is configured as a vision-capable model."""
+    clean = (model_id or "").strip()
+    if not clean:
+        return False
+    vision_ids: set[str] = {settings.image_model.strip()}
+    for tiers in settings.model_sets.values():
+        v_id = (tiers.get("vision") or "").strip()
+        if v_id:
+            vision_ids.add(v_id)
+    if clean in vision_ids:
+        return True
+    low = clean.lower()
+    return any(tok in low for tok in ("-vl", "vl:", "vision"))
 
 
 class ModelNotAllowedError(ValueError):
@@ -54,7 +71,12 @@ def resolve_model(*, tier: Tier | Literal["vision"], set_name: SetName) -> Model
     family = settings.model_sets.get(set_name)
     if not family or tier not in family:
         raise KeyError(f"Unknown model set/tier: {set_name!r}/{tier!r}")
-    return ModelSpec(provider=_provider_for_set(set_name), model=family[tier])
+    model_id = family[tier]
+    return ModelSpec(
+        provider=_provider_for_set(set_name),
+        model=model_id,
+        supports_vision=(tier == "vision" or model_supports_vision(model_id)),
+    )
 
 
 def catalog() -> dict[str, ModelSpec]:
@@ -62,10 +84,15 @@ def catalog() -> dict[str, ModelSpec]:
     out: dict[str, ModelSpec] = {}
     for set_name, tiers in settings.model_sets.items():
         provider = _provider_for_set(set_name)
-        for model_id in tiers.values():
+        vision_id = (tiers.get("vision") or "").strip()
+        for tier_name, model_id in tiers.items():
             clean_id = (model_id or "").strip()
             if clean_id and clean_id not in out:
-                out[clean_id] = ModelSpec(provider=provider, model=clean_id)
+                out[clean_id] = ModelSpec(
+                    provider=provider,
+                    model=clean_id,
+                    supports_vision=(tier_name == "vision" or clean_id == vision_id or model_supports_vision(clean_id)),
+                )
     return out
 
 
@@ -93,15 +120,16 @@ def build_chat_model(
     and return empty content (`finish_reason=length`)."""
     if spec.provider == "openrouter":
         clean_key = (api_key if api_key is not None else (settings.openrouter_api_key or "")).strip()
-        if clean_key:
-            register_secret_for_redaction(clean_key)
+        if not clean_key:
+            raise ValueError("OPENROUTER_API_KEY is required for OpenRouter chat models")
+        register_secret_for_redaction(clean_key)
         effective_base = (base_url or settings.openrouter_base_url).rstrip("/")
         kwargs: dict[str, Any] = {
             "model": spec.model,
             "base_url": effective_base,
-            "api_key": SecretStr(clean_key or "missing-key"),
+            "api_key": SecretStr(clean_key),
             "timeout": 120.0,
-            "max_retries": 2,
+            "max_retries": 0,
         }
         if max_output_tokens is not None:
             kwargs["max_tokens"] = int(max_output_tokens)
@@ -183,8 +211,9 @@ def chat_model_for_request(
             clean_base_url and "openrouter.ai" in clean_base_url.lower()
         )
         if is_openrouter:
-            model_id = requested or settings.model_sets["nvidia"][tier]
-            spec = ModelSpec("openrouter", model_id)
+            default_family = settings.model_sets.get("nvidia") or next(iter(settings.model_sets.values()), {})
+            model_id = requested or default_family.get(tier) or settings.chat_model
+            spec = ModelSpec("openrouter", model_id, supports_vision=model_supports_vision(model_id))
             return (
                 build_chat_model(
                     spec,
@@ -196,15 +225,17 @@ def chat_model_for_request(
                 ),
                 model_id,
             )
-        model_id = requested or settings.model_sets.get("gemini", {}).get(tier, "gemini-3.1-flash-lite")
+        model_id = requested or settings.model_sets.get("gemini", {}).get(tier) or settings.chat_model
         provider: ProviderName = "vertex" if clean_key.startswith("AQ.") else "gemini_api"
-        spec = ModelSpec(provider, model_id)
+        spec = ModelSpec(provider, model_id, supports_vision=model_supports_vision(model_id))
         return (
             build_chat_model(
                 spec,
                 api_key=clean_key,
                 base_url=clean_base_url,
                 max_output_tokens=max_output_tokens,
+                reasoning=reasoning,
+                reasoning_effort=reasoning_effort,
             ),
             model_id,
         )

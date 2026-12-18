@@ -606,8 +606,12 @@ async def path_between(
 
     raw_backend = (backend or "auto").strip().lower()
     if raw_backend == "auto":
-        raw_backend = (settings.graph_read_backend or "auto").strip().lower()
-    if raw_backend in ("neo4j", "aura", "auto"):
+        raw_backend = (
+            "postgres"
+            if not settings.neo4j_enabled
+            else (settings.graph_read_backend or "auto").strip().lower()
+        )
+    if raw_backend in ("neo4j", "aura") or (raw_backend == "auto" and settings.neo4j_enabled):
         try:
             await sync.sync_project_to_aura_if_pending(str(project_uuid))
             raw_steps = await neo4j_reads.neo4j_path_between(

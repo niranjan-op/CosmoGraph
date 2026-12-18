@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
-from src.kc.core.models import chat_model_for_request
+from src.kc.core.models import chat_model_for_request, model_supports_vision
 from src.kc.modules.chat.citations import (
     CITATION_CLOSE,
     CITATION_OPEN,
@@ -82,13 +82,12 @@ _RAW_TOOL_CALL_RE = re.compile(
 
 
 def _strip_raw_tool_calls(text_val: str) -> tuple[str, bool]:
-    """Remove leaked raw `[TOOL ...]` pseudo-calls from model output."""
+    """Remove leaked raw `[TOOL ...]` pseudo-calls from model output without breaking indentation."""
     if not _RAW_TOOL_CALL_RE.search(text_val):
         return text_val, False
     cleaned = _RAW_TOOL_CALL_RE.sub("", text_val)
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     return cleaned.strip(), True
 
 
@@ -271,26 +270,10 @@ def _history_to_messages(history: list[dict[str, Any]]) -> list[BaseMessage]:
 
 _MAX_EPHEMERAL_FILES = 5
 _MAX_EPHEMERAL_TOTAL_CHARS = 24000
-_VISION_MODEL_HINTS = (
-    "gemini",
-    "-vl",
-    "vl:",
-    "vision",
-    "gpt-4o",
-    "gpt-4.1",
-    "gpt-5",
-    "claude-3",
-    "claude-4",
-    "claude-sonnet",
-    "claude-opus",
-    "pixtral",
-    "llava",
-)
 
 
 def _is_vision_model(model_id: str | None) -> bool:
-    low = (model_id or "").strip().lower()
-    return any(hint in low for hint in _VISION_MODEL_HINTS)
+    return model_supports_vision(model_id)
 
 
 def _extract_ephemeral_payloads(
@@ -421,11 +404,10 @@ async def run_agentic_turn(
         register_secret_for_redaction(effective_serp)
 
     ephemeral_text_items, ephemeral_image_items = _extract_ephemeral_payloads(ephemeral_attachments)
-    # `medium` maps to vision-capable models in both managed suites (nemotron-3.5-super-vl / gemini-3.8-flash).
     effective_tier: Literal["light", "medium"] = "medium" if ephemeral_image_items else "light"
     # If the user attached a temporary image on a managed text-only model, upgrade this turn to the vision-capable tier.
     requested_model = model
-    if ephemeral_image_items and mode == "managed" and requested_model and not _is_vision_model(requested_model):
+    if ephemeral_image_items and mode == "managed" and requested_model and not model_supports_vision(requested_model):
         requested_model = None
 
     chat_model, resolved_model = chat_model_for_request(
@@ -435,6 +417,7 @@ async def run_agentic_turn(
         base_url=base_url,
         tier=effective_tier,
         max_output_tokens=settings.chat_max_output_tokens,
+        reasoning_effort=effort,
     )
 
     trace_steps: list[dict[str, Any]] = []
@@ -684,14 +667,10 @@ async def run_agentic_turn(
             structured.answer = cleaned_answer
 
         if not structured.answer.strip():
-            structured.answer = (
-                _empty_scope_fallback_message(docs_meta)
-                if (empty_project_scope and not ephemeral_block)
-                else (
-                    "I checked the selected files, but I could not find enough grounded information "
-                    "to answer that reliably—try selecting another document or sharing a bit more detail!"
-                )
-            )
+            if empty_project_scope and not ephemeral_block:
+                structured.answer = _empty_scope_fallback_message(docs_meta)
+            else:
+                raise RuntimeError("The model returned an empty answer. Please retry or switch models.")
 
         structured.answer = humanize_answer_references(
             structured.answer,
@@ -742,34 +721,40 @@ async def run_agentic_turn(
         generated_title: str | None = None
         if session is not None and hasattr(session, "execute") and convo_uuid is not None:
             try:
-                title_row = (
-                    await session.execute(
-                        text("SELECT title FROM conversations WHERE convo_uuid = :c"),
-                        {"c": str(convo_uuid)},
-                    )
-                ).mappings().first()
-                if title_row is not None and is_default_conversation_title(title_row.get("title"), clean_query):
-                    candidate_title = await generate_conversation_title(
-                        user_query=clean_query,
-                        assistant_answer=structured.answer,
-                        mode=mode,
-                        byok_api_key=byok_api_key,
-                        base_url=base_url,
-                    )
-                    if candidate_title and candidate_title != title_row.get("title"):
+                from contextlib import nullcontext
+
+                sp = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
+                async with sp:
+                    title_row = (
                         await session.execute(
-                            text(
-                                """
-                                UPDATE conversations
-                                SET title = :t, updated_at = now()
-                                WHERE convo_uuid = :c
-                                """
-                            ),
-                            {"t": candidate_title, "c": str(convo_uuid)},
+                            text("SELECT title FROM conversations WHERE convo_uuid = :c"),
+                            {"c": str(convo_uuid)},
                         )
-                        generated_title = candidate_title
+                    ).mappings().first()
+                    if title_row is not None and is_default_conversation_title(title_row.get("title"), clean_query):
+                        candidate_title = await generate_conversation_title(
+                            user_query=clean_query,
+                            assistant_answer=structured.answer,
+                            mode=mode,
+                            byok_api_key=byok_api_key,
+                            base_url=base_url,
+                        )
+                        if candidate_title and candidate_title != title_row.get("title"):
+                            await session.execute(
+                                text(
+                                    """
+                                    UPDATE conversations
+                                    SET title = :t, updated_at = now()
+                                    WHERE convo_uuid = :c
+                                    """
+                                ),
+                                {"t": candidate_title, "c": str(convo_uuid)},
+                            )
+                            generated_title = candidate_title
+            except AppShutdownError:
+                raise
             except Exception as title_exc:  # noqa: BLE001
-                logger.debug(
+                logger.warning(
                     "Best-effort chat title generation skipped (%s): %s",
                     convo_uuid,
                     scrub_secrets(str(title_exc)),
@@ -786,17 +771,21 @@ async def run_agentic_turn(
         compact_res: dict[str, Any] | None = None
         if session is not None and hasattr(session, "execute") and convo_uuid is not None:
             try:
-                compact_res = await compact_conversation(
-                    session,
-                    project_uuid=project_uuid,
-                    convo_uuid=convo_uuid,
-                    user_uuid=user_uuid,
-                    model=resolved_model,
-                    mode=mode,
-                    byok_api_key=byok_api_key,
-                    base_url=base_url,
-                    force=False,
-                )
+                from contextlib import nullcontext
+
+                sp_compact = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
+                async with sp_compact:
+                    compact_res = await compact_conversation(
+                        session,
+                        project_uuid=project_uuid,
+                        convo_uuid=convo_uuid,
+                        user_uuid=user_uuid,
+                        model=resolved_model,
+                        mode=mode,
+                        byok_api_key=byok_api_key,
+                        base_url=base_url,
+                        force=False,
+                    )
                 if compact_res.get("compacted"):
                     await _emit_trace(
                         {

@@ -264,6 +264,7 @@ async def test_sync_project_to_aura_applies_changes_and_updates_sync_state(monke
         def session(self, **kwargs):
             return FakeNeoSession()
 
+    monkeypatch.setattr(sync.settings, "neo4j_enabled", True)
     monkeypatch.setattr(sync, "SessionLocal", lambda: FakePgSession())
     monkeypatch.setattr(sync, "get_driver", lambda: FakeNeoDriver())
 
@@ -272,6 +273,75 @@ async def test_sync_project_to_aura_applies_changes_and_updates_sync_state(monke
     assert result["last_applied_change_id"] == 11
     assert len(cypher_calls) == 2
     assert any("INSERT INTO graph_sync_state" in sql for sql, _ in sql_calls)
+
+
+async def test_sync_project_to_aura_batches_contiguous_node_upserts(monkeypatch):
+    cypher_calls: list[tuple[str, dict]] = []
+
+    class FakePgResult:
+        def __init__(self, rows=None, scalar=None):
+            self._rows = rows or []
+            self._scalar = scalar
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+        def scalar_one_or_none(self):
+            return self._scalar
+
+    class FakePgSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "SELECT last_applied_change_id" in sql:
+                return FakePgResult(scalar=0)
+            if "FROM graph_changes" in sql:
+                return FakePgResult(
+                    rows=[
+                        {
+                            "change_id": idx + 1,
+                            "op": "upsert_node",
+                            "payload": {"node_uuid": f"n{idx}", "project_uuid": "p1", "name": f"Node {idx}"},
+                        }
+                        for idx in range(5)
+                    ]
+                )
+            return FakePgResult()
+
+        async def commit(self):
+            pass
+
+    class FakeNeoSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def run(self, query, **params):
+            cypher_calls.append((query.strip(), params))
+
+    class FakeNeoDriver:
+        def session(self, **kwargs):
+            return FakeNeoSession()
+
+    monkeypatch.setattr(sync.settings, "neo4j_enabled", True)
+    monkeypatch.setattr(sync, "SessionLocal", lambda: FakePgSession())
+    monkeypatch.setattr(sync, "get_driver", lambda: FakeNeoDriver())
+
+    result = await sync.sync_project_to_aura("p1")
+    assert result["applied"] == 5
+    assert len(cypher_calls) == 1
+    assert "UNWIND $rows AS row" in cypher_calls[0][0]
+    assert len(cypher_calls[0][1]["rows"]) == 5
 
 
 async def test_read_tools_filters_excluded_source_nodes(monkeypatch):
@@ -523,6 +593,40 @@ async def test_expand_subgraph_enforces_seed_first_and_neighbour_caps(monkeypatc
     assert len(hydrated_requested_ids) == 1
     assert set(hydrated_requested_ids[0]) == set(node_ids)
 
+
+
+async def test_neo4j_disabled_skips_aura_driver_sync_and_purge(monkeypatch):
+    monkeypatch.setattr(aura.settings, "neo4j_enabled", False)
+    monkeypatch.setattr(aura.settings, "neo4j_uri", "neo4j+s://example.databases.neo4j.io")
+    monkeypatch.setattr(aura.settings, "neo4j_username", "neo4j")
+    monkeypatch.setattr(aura.settings, "neo4j_password", "secret")
+
+    assert aura.is_aura_configured() is False
+    with pytest.raises(aura.AuraUnavailableError, match="NEO4J_ENABLED=true"):
+        aura.get_driver()
+
+    def should_not_touch_db():
+        raise AssertionError("Postgres graph_changes should not be queried when Neo4j is disabled")
+
+    def should_not_touch_driver():
+        raise AssertionError("Neo4j driver should not be requested when Neo4j is disabled")
+
+    monkeypatch.setattr(sync, "SessionLocal", should_not_touch_db)
+    monkeypatch.setattr(sync, "get_driver", should_not_touch_driver)
+
+    sync_res = await sync.sync_project_to_aura("p1")
+    assert sync_res["skipped"] is True
+    assert sync_res["applied"] == 0
+    assert sync_res["backend"] == "postgres"
+
+    pending_res = await sync.sync_project_to_aura_if_pending("p1")
+    assert pending_res["skipped"] is True
+    assert pending_res["backend"] == "postgres"
+
+    purge_res = await sync.purge_project_from_aura("p1")
+    assert purge_res["purged"] is False
+    assert purge_res["skipped"] is True
+    assert purge_res["backend"] == "postgres"
 
 
 async def _async_val(v):

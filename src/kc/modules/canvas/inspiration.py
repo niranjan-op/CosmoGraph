@@ -4,15 +4,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from src.kc.modules.usage.budget import AppShutdownError
-from src.kc.modules.usage.service import QuotaExceededError
-from src.kc.modules.websearch.service import (
-    WebSearchRestrictedError,
-    route_and_execute_web_search,
-)
-
 logger = logging.getLogger(__name__)
 
 CURATED_UI_INSPIRATION: list[dict[str, Any]] = [
@@ -136,59 +127,4 @@ def search_curated_inspiration(
         scored.append((score, dict(item)))
 
     scored.sort(key=lambda pair: (-pair[0], pair[1]["title"]))
-    # Always return top matches (even if score == 0, return general foundational UI kits)
-    return [item for _score, item in scored[: max(1, min(limit, 8))]]
-
-
-async def search_inspiration_and_examples(
-    *,
-    session: AsyncSession | None,
-    user_uuid: str,
-    project_uuid: str,
-    query: str,
-    tags: list[str] | None = None,
-    include_web: bool = True,
-    mode: str = "managed",
-    serp_api_key: str | None = None,
-    search_limits_override: dict[str, int] | None = None,
-    limit: int = 4,
-) -> dict[str, Any]:
-    """Search curated UI components plus optional live web search for real-world product/design examples."""
-    curated = search_curated_inspiration(query, tags=tags, limit=limit)
-    web_results: list[dict[str, Any]] = []
-    web_status = "skipped"
-
-    if include_web and session is not None and query.strip():
-        try:
-            res = await route_and_execute_web_search(
-                session=session,
-                user_uuid=user_uuid,
-                project_uuid=project_uuid,
-                query=query.strip(),
-                mode="byok" if mode == "byok" else "managed",
-                serp_api_key=serp_api_key,
-                search_limits_override=search_limits_override,
-            )
-            raw_items = list(res.get("results") or [])
-            for item in raw_items[:limit]:
-                if isinstance(item, dict) and item.get("url"):
-                    web_results.append(
-                        {
-                            "title": str(item.get("title") or item.get("url")),
-                            "url": str(item.get("url")),
-                            "snippet": str(item.get("snippet") or item.get("content") or "")[:240],
-                            "source": str(res.get("source") or "web"),
-                        }
-                    )
-            web_status = "ok"
-        except (WebSearchRestrictedError, QuotaExceededError, AppShutdownError) as exc:
-            web_status = f"unavailable:{type(exc).__name__}"
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Canvas web inspiration search degraded gracefully: %s", exc)
-            web_status = "error"
-
-    return {
-        "curated": curated,
-        "web_results": web_results,
-        "web_status": web_status,
-    }
+    return [item for score, item in scored if score > 0][: max(1, min(limit, 8))]

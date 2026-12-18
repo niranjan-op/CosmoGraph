@@ -18,6 +18,7 @@ from src.kc.modules.ingestion.embedder import (
 from src.kc.modules.ingestion.images import describe_image, image_chunk
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
+    enqueue_job,
     is_cancel_requested,
     set_job_stage,
 )
@@ -110,22 +111,22 @@ async def chunker(row):
 
     await _check_cancel(job_id)
     await set_job_stage(job_id, "indexing")
-    # One transaction: replace this doc's chunks, then mark the doc ready (a retry never leaves duplicates).
+    # One transaction: replace this doc's chunks in a single batched INSERT, then mark the doc ready.
     async with SessionLocal() as session:
         ids = {"p": row["project_uuid"], "d": row["doc_uuid"]}
         await session.execute(text("DELETE FROM chunks WHERE project_uuid = :p AND doc_uuid = :d"), ids)
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO chunks (chunk_id, project_uuid, doc_uuid, ordinal, kind, heading_path,
-                                        page_start, page_end, text, embed_text, text_hash,
-                                        payload, embedding, embed_model, dims)
-                    VALUES (:chunk_id, :p, :d, :ordinal, :kind, :heading_path,
-                            :page_start, :page_end, :text, :embed_text, :text_hash,
-                            CAST(:payload AS jsonb), CAST(:embedding AS vector), :embed_model, :dims)
-                    """
-                ),
+        if chunks:
+            insert_sql = text(
+                """
+                INSERT INTO chunks (chunk_id, project_uuid, doc_uuid, ordinal, kind, heading_path,
+                                    page_start, page_end, text, embed_text, text_hash,
+                                    payload, embedding, embed_model, dims)
+                VALUES (:chunk_id, :p, :d, :ordinal, :kind, :heading_path,
+                        :page_start, :page_end, :text, :embed_text, :text_hash,
+                        CAST(:payload AS jsonb), CAST(:embedding AS vector), :embed_model, :dims)
+                """
+            )
+            chunk_rows = [
                 {
                     **ids,
                     "chunk_id": chunk["chunk_id"],
@@ -141,8 +142,10 @@ async def chunker(row):
                     "embedding": str(embedding),
                     "embed_model": settings.embed_model,
                     "dims": EMBED_DIMS,
-                },
-            )
+                }
+                for chunk, embedding in zip(chunks, embeddings, strict=True)
+            ]
+            await session.execute(insert_sql, chunk_rows)
         await session.execute(
             text(
                 """
@@ -155,17 +158,41 @@ async def chunker(row):
         )
         await session.commit()
 
-    # Extract knowledge graph nodes/edges from chunks and sync to Neo4j AuraDB
+    # Decouple Knowledge Graph extraction into a background `graph_sync` job so the upload finishes
+    # immediately once chunks are searchable (`status = 'ready'`). Falls back to inline execution if
+    # `extract_and_sync_document_graph` is patched directly in tests or queueing fails.
     if chunks:
         await _check_cancel(job_id)
-        await set_job_stage(job_id, "graph_sync")
-        await extract_and_sync_document_graph(
-            project_uuid=str(row["project_uuid"]),
-            doc_uuid=doc_uuid_str,
-            user_uuid=str(row["user_uuid"]) if row.get("user_uuid") else None,
-            filename=doc["filename"],
-            chunks=chunks,
+        use_inline_graph = (
+            getattr(extract_and_sync_document_graph, "__module__", None)
+            != "src.kc.modules.graph.extractor"
         )
+        queued_graph = False
+        if not use_inline_graph and row.get("user_uuid"):
+            try:
+                async with SessionLocal() as graph_session:
+                    await enqueue_job(
+                        graph_session,
+                        project_uuid=str(row["project_uuid"]),
+                        user_uuid=str(row["user_uuid"]),
+                        job_type="graph_sync",
+                        payload={"doc_uuid": doc_uuid_str, "filename": doc["filename"]},
+                        idempotency_key=f"graph_sync:{doc_uuid_str}",
+                    )
+                    await graph_session.commit()
+                queued_graph = True
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Graph sync queue fallback to inline: %s", exc)
+
+        if not queued_graph:
+            await set_job_stage(job_id, "graph_sync")
+            await extract_and_sync_document_graph(
+                project_uuid=str(row["project_uuid"]),
+                doc_uuid=doc_uuid_str,
+                user_uuid=str(row["user_uuid"]) if row.get("user_uuid") else None,
+                filename=doc["filename"],
+                chunks=chunks,
+            )
 
     # Queue an asynchronous project summary refresh so the persisted briefing stays current.
     try:

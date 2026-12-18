@@ -54,6 +54,7 @@ def _coerce_str_list(value: Any) -> Any:
             parsed = _loads_leading_json(s)
             if isinstance(parsed, list):
                 return [str(item).strip() for item in parsed if str(item).strip()]
+            return value
         lines = [_BULLET_PREFIX_RE.sub("", line).strip() for line in s.splitlines()]
         return [line for line in lines if line]
     return value

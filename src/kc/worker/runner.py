@@ -2,16 +2,20 @@ import asyncio
 import logging
 import time
 
+from src.kc.core.cache import invalidate_project_cache, read_response_cache
 from src.kc.core.config import settings
 from src.kc.modules.artifacts.service import run_artifact_job
 from src.kc.modules.chat.project_summary import run_project_summary_job
+from src.kc.modules.graph.extractor import run_document_graph_sync_job
 from src.kc.modules.graph.garden import run_graph_garden_job
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
+    TerminalJobError,
     claim,
     complete,
     fail,
     mark_cancelled,
+    mark_failed_terminal,
     reap,
     renew_lease,
     requeue_without_penalty,
@@ -50,7 +54,7 @@ async def _run_with_heartbeat(handler, job, worker_id: str) -> None:
             try:
                 state = await renew_lease(job["job_id"], worker_id)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Lease renewal failed for job %s: %s", job["job_id"], exc)
+                logger.warning("Lease renewal failed for job %s: %s", job["job_id"], exc)
                 continue
             if state == "ok":
                 continue
@@ -74,6 +78,7 @@ async def _run_ingest(job):
 
 HANDLERS = {
     "ingest": _run_ingest,
+    "graph_sync": run_document_graph_sync_job,
     "research": run_research_job,
     "artifact": run_artifact_job,
     "vault_export": run_vault_export_job,
@@ -94,9 +99,14 @@ async def run_worker(
     except Exception as exc:  # noqa: BLE001
         logger.warning("Worker checkpointer setup skipped/failed: %s", exc)
 
+    last_maintenance_at = 0.0
+    idle_streak = 0
+
     while not (stop and stop.is_set()):
+        now_mono = time.monotonic()
+        run_maintenance = exit_when_empty or (now_mono - last_maintenance_at >= 30.0)
         try:
-            status = await get_circuit_breaker_status(bypass_cache=True)
+            status = await get_circuit_breaker_status(bypass_cache=run_maintenance)
             if status.get("shutdown"):
                 logger.warning("Worker stopping due to global daily limit (%s)", status.get("reason_code"))
                 if exit_when_empty:
@@ -104,28 +114,38 @@ async def run_worker(
                 await asyncio.sleep(60)
                 continue
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Worker circuit breaker check failed: %s", exc)
+            logger.warning("Worker circuit breaker check failed (failing closed): %s", exc)
+            if exit_when_empty:
+                return
+            await asyncio.sleep(5)
+            continue
 
-        # Scheduler-tick requeue: resume paused managed deep-research runs whose daily reset has passed.
-        try:
-            await requeue_due_paused_runs()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Paused research run requeue check failed: %s", exc)
+        if run_maintenance:
+            last_maintenance_at = now_mono
+            # Scheduler-tick requeue: resume paused managed deep-research runs whose daily reset has passed.
+            try:
+                await requeue_due_paused_runs()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Paused research run requeue check failed: %s", exc)
 
         if exit_when_empty:
             job = await claim(worker_id)
         else:
             try:
-                await reap()
+                if run_maintenance:
+                    await reap()
                 job = await claim(worker_id)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Worker reap/claim failed: %s", exc)
                 await asyncio.sleep(3)
                 continue
         if job is None:
             if exit_when_empty:
                 return
-            await asyncio.sleep(2)
+            idle_streak = min(idle_streak + 1, 3)
+            await asyncio.sleep(2.0 if idle_streak == 1 else 5.0)
             continue
+        idle_streak = 0
 
         try:
             await consume_global_resource(
@@ -156,6 +176,9 @@ async def run_worker(
         except JobCancelledError as exc:
             logger.info("Job %s cancelled by user: %s", job["job_id"], exc)
             await mark_cancelled(job["job_id"], str(exc) or "Cancelled by user")
+        except TerminalJobError as exc:
+            logger.warning("Job %s failed terminally: %s", job["job_id"], exc)
+            await mark_failed_terminal(job["job_id"], str(exc) or "Terminal job failure")
         except AppShutdownError as exc:
             logger.warning("Worker hit daily shutdown mid-job %s (%s); requeueing", job["job_id"], exc.reason_code)
             await requeue_without_penalty(job["job_id"])
@@ -165,6 +188,10 @@ async def run_worker(
         except Exception as e:  # noqa: BLE001
             await fail(job["job_id"], repr(e))
         finally:
+            proj_id = job.get("project_uuid")
+            if proj_id:
+                invalidate_project_cache(str(proj_id))
+                read_response_cache.invalidate_tag("global:projects")
             elapsed_s = max(1, round(time.monotonic() - t0))
             try:
                 await consume_global_resource(

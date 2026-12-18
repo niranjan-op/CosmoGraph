@@ -1,21 +1,30 @@
 import asyncio
+import logging
 
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from firebase_admin import auth
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.cache import user_auth_cache, user_tag
 from src.kc.core.config import settings
 from src.kc.core.db import get_session
 
+logger = logging.getLogger(__name__)
 bearer = HTTPBearer()
 
 
 def _parse_dev_token(token: str) -> dict[str, str] | None:
     if not token.startswith("dev:"):
         return None
-    if settings.queue_dispatcher != "local" and not settings.firebase_auth_emulator_host:
+    if not settings.allow_dev_auth_tokens:
+        logger.warning(
+            "Rejected dev: auth token because ALLOW_DEV_AUTH_TOKENS is disabled "
+            "(set ALLOW_DEV_AUTH_TOKENS=true for local dev without Firebase Auth Emulator, "
+            "or sign in via Firebase Auth)."
+        )
         return None
     parts = token.split(":", 3)
     if len(parts) == 4:
@@ -43,11 +52,21 @@ async def get_current_user(
     if decoded is None:
         try:
             decoded = await asyncio.to_thread(auth.verify_id_token, creds.credentials)
-        except Exception:
-            raise HTTPException(401, "Invalid or expired token")
+        except Exception as exc:
+            if not creds.credentials.startswith("dev:"):
+                logger.warning("Firebase ID token verification failed (%s)", type(exc).__name__)
+            raise HTTPException(401, "Invalid or expired token") from exc
+
+    uid = decoded["uid"]
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"uid:{uid}"
+    if use_cache:
+        hit, cached_user = user_auth_cache.get(cache_key)
+        if hit and cached_user is not None:
+            return cached_user
 
     params = {
-        "uid": decoded["uid"],
+        "uid": uid,
         "email": decoded.get("email"),
         "name": decoded.get("name"),
     }
@@ -70,7 +89,11 @@ async def get_current_user(
             raise
         # Relink verified Firebase users (e.g. after switching Firebase projects or migrating a dev_ user)
         # while preserving their existing user_uuid, projects, and memberships.
-        can_relink = bool(decoded.get("email_verified")) or is_dev_token
+        # In explicit local dev-token mode (ALLOW_DEV_AUTH_TOKENS=true), also allow dev: tokens to relink
+        # to an existing local email row (e.g. previously created under Firebase Auth Emulator).
+        can_relink = bool(decoded.get("email_verified")) or (
+            is_dev_token and bool(settings.allow_dev_auth_tokens)
+        )
         relink_sql = """
             UPDATE users
             SET firebase_uid = :uid,
@@ -95,4 +118,13 @@ async def get_current_user(
     await session.commit()
     if row["deleted_at"]:
         raise HTTPException(403, "Account deleted")
+    if use_cache:
+        row_dict = dict(row)
+        user_auth_cache.set(
+            cache_key,
+            row_dict,
+            ttl=60.0,
+            tags=(user_tag(str(row_dict["user_uuid"])),),
+        )
+        return row_dict
     return row

@@ -194,8 +194,18 @@ def load_dossier_from_state(state: dict[str, Any] | None) -> AgileDiscoveryDossi
     if isinstance(raw_dossier, dict):
         try:
             dossier = AgileDiscoveryDossier.model_validate(raw_dossier)
-        except ValueError:
-            dossier = AgileDiscoveryDossier()
+        except ValueError as exc:
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning("Canvas dossier validation error (salvaging valid fields): %s", exc)
+            salvaged: dict[str, Any] = {}
+            for key in ("original_user_prompt", "vision", "walking_skeleton_summary", "turn_count"):
+                if key in raw_dossier:
+                    salvaged[key] = raw_dossier[key]
+            try:
+                dossier = AgileDiscoveryDossier.model_validate(salvaged)
+            except ValueError:
+                dossier = AgileDiscoveryDossier()
     else:
         dossier = AgileDiscoveryDossier()
 
@@ -239,20 +249,16 @@ def apply_analyst_update(
     personas_by_id = {p.id: p for p in updated.personas}
     for persona in patch.upsert_personas:
         personas_by_id[persona.id] = persona
-    updated.personas = list(personas_by_id.values())[:10]
+    updated.personas = list(personas_by_id.values())[-10:]
 
     stories_by_id = {s.id: s for s in updated.stories}
     for story in patch.upsert_stories:
         stories_by_id[story.id] = story
-    updated.stories = list(stories_by_id.values())[:40]
+    updated.stories = list(stories_by_id.values())[-40:]
 
     for dim_key, dim_val in patch.dimension_updates.items():
         clean_val = str(dim_val).strip().lower()
-        if (
-            dim_key in updated.dimensions
-            and clean_val in _VALID_DIM_STATUS
-            and (patch.pivot_detected or _STATUS_RANK[clean_val] >= _STATUS_RANK[updated.dimensions[dim_key]])
-        ):
+        if dim_key in updated.dimensions and clean_val in _VALID_DIM_STATUS:
             updated.dimensions[dim_key] = clean_val  # type: ignore[assignment]
 
     existing_constraints = {c.lower() for c in updated.constraints_notes}
@@ -260,7 +266,7 @@ def apply_analyst_update(
         if note.lower() not in existing_constraints:
             updated.constraints_notes.append(note)
             existing_constraints.add(note.lower())
-    updated.constraints_notes = updated.constraints_notes[:20]
+    updated.constraints_notes = updated.constraints_notes[-20:]
 
     if patch.open_gaps:
         # Rank high -> medium -> low

@@ -392,7 +392,13 @@ def apply_semantic_patch_to_index(
             continue
         edges_map[e_obj.id] = e_obj.model_dump()
 
-    # Validate edge endpoints after all node additions/removals
+    # Cap nodes BEFORE validating edges so dropped nodes never leave dangling edges.
+    if len(nodes_map) > MAX_BOARD_NODES:
+        warnings.append(f"Board node cap ({MAX_BOARD_NODES}) reached; truncated excess nodes")
+        kept_node_items = list(nodes_map.items())[:MAX_BOARD_NODES]
+        nodes_map = dict(kept_node_items)
+
+    # Validate edge endpoints after all node additions/removals/capping
     valid_edges: list[dict[str, Any]] = []
     for edge_id, edge in edges_map.items():
         src = str(edge.get("source") or "")
@@ -402,11 +408,15 @@ def apply_semantic_patch_to_index(
             continue
         valid_edges.append(edge)
 
+    if len(valid_edges) > MAX_BOARD_EDGES:
+        warnings.append(f"Board edge cap ({MAX_BOARD_EDGES}) reached; truncated excess edges")
+        valid_edges = valid_edges[:MAX_BOARD_EDGES]
+
     updated = {
         "direction": patch.direction,
         "frames": list(frames_map.values()),
-        "nodes": list(nodes_map.values())[:MAX_BOARD_NODES],
-        "edges": valid_edges[:MAX_BOARD_EDGES],
+        "nodes": list(nodes_map.values()),
+        "edges": valid_edges,
     }
     updated["mermaid"] = semantic_index_to_mermaid(updated)
     return updated, warnings

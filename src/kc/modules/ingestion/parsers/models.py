@@ -53,8 +53,11 @@ _MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*
 def _split_md_row(line: str) -> list[str]:
     stripped = line.strip()
     stripped = stripped.removeprefix("|")
-    stripped = stripped.removesuffix("|")
-    return [cell.strip().replace("\\|", "|") for cell in stripped.split("|")]
+    if stripped.endswith("|") and not stripped.endswith("\\|"):
+        stripped = stripped[:-1]
+    # Split only on unescaped pipes so `\|` inside a cell stays in the same column.
+    cells = re.split(r"(?<!\\)\|", stripped)
+    return [cell.strip().replace("\\|", "|") for cell in cells]
 
 
 def parse_markdown_table_block(lines: list[str]) -> tuple[list[str], list[list[str]]] | None:
@@ -75,7 +78,8 @@ def parse_markdown_table_block(lines: list[str]) -> tuple[list[str], list[list[s
         if len(cells) < len(columns):
             cells.extend([""] * (len(columns) - len(cells)))
         elif len(cells) > len(columns):
-            cells = cells[: len(columns)]
+            # Merge trailing overflow cells into the last column rather than silently dropping data.
+            cells = [*cells[: len(columns) - 1], " | ".join(cells[len(columns) - 1 :])]
         if any(cells):
             rows.append(cells)
     return columns, rows

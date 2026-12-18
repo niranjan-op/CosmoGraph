@@ -1,9 +1,11 @@
 import React from 'react'
 import {
+  LayoutGridIcon,
   LockIcon,
   MessageSquareIcon,
   MessageSquarePlusIcon,
   MoreHorizontalIcon,
+  PenToolIcon,
   PencilIcon,
   SearchIcon,
   Share2Icon,
@@ -11,6 +13,7 @@ import {
   UsersIcon,
   XIcon,
 } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -48,6 +51,7 @@ import type {
 import { formatRelativeChatTime } from './workspaceHelpers'
 
 export type ConversationVisibilityFilter = 'all' | 'shared' | 'private'
+export type ConversationKindFilter = 'all' | 'normal' | 'canvas'
 
 export interface WorkspaceConversationListProps {
   variant: 'hub' | 'sidebar'
@@ -58,6 +62,8 @@ export interface WorkspaceConversationListProps {
   onSearchQueryChange: (query: string) => void
   visibilityFilter: ConversationVisibilityFilter
   onVisibilityFilterChange: (filter: ConversationVisibilityFilter) => void
+  kindFilter?: ConversationKindFilter
+  onKindFilterChange?: (filter: ConversationKindFilter) => void
   renamingConvoUuid: string | null
   titleDraft: string
   onTitleDraftChange: (title: string) => void
@@ -73,6 +79,7 @@ export interface WorkspaceConversationListProps {
   isConversationWorking: (convoUuid: string) => boolean
   theme: 'dark' | 'light'
   onStartNewChat?: () => void
+  onStartNewCanvas?: () => void
 }
 
 export function WorkspaceConversationList({
@@ -84,6 +91,8 @@ export function WorkspaceConversationList({
   onSearchQueryChange,
   visibilityFilter,
   onVisibilityFilterChange,
+  kindFilter = 'all',
+  onKindFilterChange,
   renamingConvoUuid,
   titleDraft,
   onTitleDraftChange,
@@ -96,6 +105,7 @@ export function WorkspaceConversationList({
   isConversationWorking,
   theme,
   onStartNewChat,
+  onStartNewCanvas,
 }: WorkspaceConversationListProps): React.ReactElement {
   const isHub = variant === 'hub'
 
@@ -145,55 +155,113 @@ export function WorkspaceConversationList({
         )}
       </InputGroup>
 
-      <ToggleGroup
-        type="single"
-        variant="outline"
-        size="sm"
-        spacing={0}
-        value={visibilityFilter}
-        onValueChange={(val) => {
-          if (val) onVisibilityFilterChange(val as ConversationVisibilityFilter)
-        }}
-        aria-label="Filter conversations by visibility"
-        className={cn(isHub ? 'shrink-0 self-start sm:self-auto' : 'w-full')}
-      >
-        <ToggleGroupItem
-          value="all"
-          data-testid="kc-convo-filter-all"
-          className={cn('text-xs', !isHub && 'flex-1')}
-        >
-          All
-        </ToggleGroupItem>
-        <ToggleGroupItem
-          value="shared"
-          data-testid="kc-convo-filter-shared"
-          className={cn('text-xs', !isHub && 'flex-1')}
-        >
-          Shared
-        </ToggleGroupItem>
-        <ToggleGroupItem
-          value="private"
-          data-testid="kc-convo-filter-private"
-          className={cn('text-xs', !isHub && 'flex-1')}
-        >
-          Private
-        </ToggleGroupItem>
-      </ToggleGroup>
+      <div className={cn('flex flex-wrap items-center gap-2', isHub ? 'shrink-0' : 'w-full flex-col')}>
+        {onKindFilterChange && (
+          <ToggleGroup
+            type="single"
+            variant="outline"
+            size="sm"
+            spacing={0}
+            value={kindFilter}
+            onValueChange={(val) => {
+              if (val) onKindFilterChange(val as ConversationKindFilter)
+            }}
+            aria-label="Filter conversations by type"
+            className={cn(isHub ? 'shrink-0' : 'w-full')}
+          >
+            <ToggleGroupItem
+              value="all"
+              data-testid="kc-convo-kind-all"
+              className={cn('text-xs', !isHub && 'flex-1')}
+            >
+              All
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="normal"
+              data-testid="kc-convo-kind-normal"
+              className={cn('text-xs', !isHub && 'flex-1')}
+            >
+              Chats
+            </ToggleGroupItem>
+            <ToggleGroupItem
+              value="canvas"
+              data-testid="kc-convo-kind-canvas"
+              className={cn('text-xs', !isHub && 'flex-1')}
+            >
+              Canvas
+            </ToggleGroupItem>
+          </ToggleGroup>
+        )}
 
-      {!isHub && onStartNewChat && (
-        <Button
-          type="button"
+        <ToggleGroup
+          type="single"
           variant="outline"
           size="sm"
-          onClick={onStartNewChat}
-          aria-label="New chat"
-          title="New chat"
-          data-testid="kc-new-chat-btn"
-          className="w-full justify-start bg-card/80"
+          spacing={0}
+          value={visibilityFilter}
+          onValueChange={(val) => {
+            if (val) onVisibilityFilterChange(val as ConversationVisibilityFilter)
+          }}
+          aria-label="Filter conversations by visibility"
+          className={cn(isHub ? 'shrink-0 self-start sm:self-auto' : 'w-full')}
         >
-          <MessageSquarePlusIcon data-icon="inline-start" className="text-primary" />
-          <span>New chat</span>
-        </Button>
+          <ToggleGroupItem
+            value="all"
+            data-testid="kc-convo-filter-all"
+            className={cn('text-xs', !isHub && 'flex-1')}
+          >
+            All
+          </ToggleGroupItem>
+          <ToggleGroupItem
+            value="shared"
+            data-testid="kc-convo-filter-shared"
+            className={cn('text-xs', !isHub && 'flex-1')}
+          >
+            Shared
+          </ToggleGroupItem>
+          <ToggleGroupItem
+            value="private"
+            data-testid="kc-convo-filter-private"
+            className={cn('text-xs', !isHub && 'flex-1')}
+          >
+            Private
+          </ToggleGroupItem>
+        </ToggleGroup>
+      </div>
+
+      {!isHub && (onStartNewChat || onStartNewCanvas) && (
+        <div className="grid grid-cols-2 gap-1.5">
+          {onStartNewChat && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onStartNewChat}
+              aria-label="New chat"
+              title="Start a normal workspace chat"
+              data-testid="kc-new-chat-btn"
+              className="justify-start bg-card/80 px-2.5 text-xs"
+            >
+              <MessageSquarePlusIcon data-icon="inline-start" className="text-primary" />
+              <span className="truncate">New chat</span>
+            </Button>
+          )}
+          {onStartNewCanvas && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onStartNewCanvas}
+              aria-label="New canvas session"
+              title="Start a Discovery Canvas idea session with boards"
+              data-testid="kc-new-canvas-btn"
+              className="justify-start bg-card/80 px-2.5 text-xs"
+            >
+              <PenToolIcon data-icon="inline-start" className="text-cyan-500" />
+              <span className="truncate">New canvas</span>
+            </Button>
+          )}
+        </div>
       )}
     </div>
   )
@@ -294,6 +362,11 @@ export function WorkspaceConversationList({
                         className="size-3.5 shrink-0 text-primary"
                         aria-label="Generating response"
                       />
+                    ) : convo.kind === 'canvas' ? (
+                      <PenToolIcon
+                        className="size-3.5 shrink-0 text-cyan-500"
+                        aria-label="Canvas conversation"
+                      />
                     ) : convo.visibility === 'private' ? (
                       <LockIcon
                         className="size-3.5 shrink-0 text-muted-foreground"
@@ -307,14 +380,35 @@ export function WorkspaceConversationList({
                     ) : null}
 
                     <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                      <span className="truncate font-sans text-[13.5px] font-medium leading-snug text-foreground group-hover:text-primary">
-                        {convo.title}
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate font-sans text-[13.5px] font-medium leading-snug text-foreground group-hover:text-primary">
+                          {convo.title}
+                        </span>
+                        {convo.kind === 'canvas' && (
+                          <Badge
+                            variant="outline"
+                            className="h-4 shrink-0 gap-1 border-cyan-500/35 bg-cyan-500/10 px-1.5 text-[10px] font-medium text-cyan-700 dark:text-cyan-300"
+                          >
+                            <LayoutGridIcon className="size-2.5" aria-hidden="true" />
+                            <span>
+                              {convo.board_count && convo.board_count > 0
+                                ? `${convo.board_count}`
+                                : 'Canvas'}
+                            </span>
+                          </Badge>
+                        )}
                       </span>
                       {(isWorking || isHub) && (
                         <span className="flex items-center gap-2 text-[11px] leading-tight text-muted-foreground">
                           {isWorking && (
                             <span className="font-medium text-primary">
                               Generating…
+                            </span>
+                          )}
+                          {isHub && convo.kind === 'canvas' && (
+                            <span className="text-cyan-600 dark:text-cyan-400">
+                              Canvas · {convo.board_count || 1}{' '}
+                              {(convo.board_count || 1) === 1 ? 'board' : 'boards'}
                             </span>
                           )}
                           {isHub && msgCount > 0 && (

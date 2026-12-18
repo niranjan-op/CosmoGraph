@@ -14,11 +14,6 @@ from src.kc.modules.exports.markdown_model import (
     runs_text,
     safe_link,
 )
-from src.kc.modules.research.deslop import (
-    clean_document_title,
-    deslop_markdown,
-    strip_internal_report_sections,
-)
 
 ExportFormat = Literal["pdf", "docx"]
 ArtifactExportFormat = Literal["txt", "md", "pdf", "docx"]
@@ -81,19 +76,30 @@ def _source_ref(citation: dict[str, Any]) -> SourceRef:
 
 
 def _strip_leading_duplicate_h1(blocks: list[Block], title: str) -> list[Block]:
-    """Drop a leading H1 block when it duplicates the document header title."""
+    """Drop a leading H1 block only when it exactly matches the normalized document header title."""
     if not blocks or not isinstance(blocks[0], Heading) or blocks[0].level != 1:
         return blocks
     h1_norm = re.sub(r"[^a-z0-9]+", " ", runs_text(blocks[0].runs).lower()).strip()
     title_norm = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
-    if h1_norm and title_norm and (h1_norm == title_norm or h1_norm in title_norm or title_norm in h1_norm):
+    if h1_norm and title_norm and h1_norm == title_norm:
         return blocks[1:]
     return blocks
 
 
-def _strip_markdown_sources_section(markdown: str) -> str:
-    """Remove trailing `## Sources` section from Markdown when sources are rendered structurally."""
-    return re.sub(r"\n+##\s+Sources\s*\n[\s\S]*$", "", markdown or "", flags=re.IGNORECASE).strip()
+def _strip_sources_blocks(blocks: list[Block]) -> list[Block]:
+    """Remove a `## Sources` section from parsed Markdown blocks without deleting subsequent sections."""
+    out: list[Block] = []
+    skipping = False
+    for blk in blocks:
+        if isinstance(blk, Heading) and blk.level <= 2:
+            heading_norm = runs_text(blk.runs).strip().lower()
+            if blk.level == 2 and heading_norm == "sources":
+                skipping = True
+                continue
+            skipping = False
+        if not skipping:
+            out.append(blk)
+    return out
 
 
 def _clean_opt_text(value: str | None, *, max_len: int = 120) -> str:
@@ -123,7 +129,8 @@ def _clean_reference_sources(citations: list[Any]) -> list[SourceRef]:
             refs.append(SourceRef(label=label, detail="", url=url))
         else:
             label = str(item.get("title") or "").strip()
-            if not label or label.lower().startswith(("chunk", "ev-", "user_context")):
+            item_id = str(item.get("id") or "").strip()
+            if not label or label == item_id and label.lower().startswith(("chunk", "ev-", "user_context")):
                 continue
             dedupe_key = f"doc:{label.lower()}"
             if dedupe_key in seen:
@@ -166,10 +173,8 @@ def _resolve_research_title_and_body(
 
     raw_title = str(report.get("title") or run.get("question") or "Technical Report")
     if variant == "clean":
-        title = clean_document_title(raw_title, fallback="Technical Report")
-        body_md = raw_deliverable_md or deslop_markdown(strip_internal_report_sections(raw_audit_md))
-        if not body_md:
-            body_md = deslop_markdown(raw_audit_md)
+        title = " ".join(raw_title.split()).strip("# ") or "Technical Report"
+        body_md = raw_deliverable_md or raw_audit_md
     else:
         title = " ".join(raw_title.split()) or "Deep Research Report"
         body_md = raw_audit_md or raw_deliverable_md
@@ -200,7 +205,13 @@ def build_research_report_markdown(
 
     # Ensure a single clean title header + optional formal metadata block.
     lines = body_md.splitlines()
-    if lines and lines[0].strip().startswith("# "):
+    first_h1_norm = (
+        re.sub(r"[^a-z0-9]+", " ", lines[0].strip()[2:].lower()).strip()
+        if lines and lines[0].strip().startswith("# ")
+        else ""
+    )
+    title_norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+    if first_h1_norm and first_h1_norm == title_norm:
         body_without_h1 = "\n".join(lines[1:]).lstrip()
     else:
         body_without_h1 = body_md
@@ -268,8 +279,7 @@ def build_research_report_export(
     exported = datetime.now(UTC).strftime("%d %b %Y")
     suite = str(run.get("model_set") or run.get("mode") or "managed")
     meta = f"Deep Research Report    Exported {exported}    Suite: {suite}"
-    deduped_md = _strip_markdown_sources_section(body_md)
-    blocks = _strip_leading_duplicate_h1(parse_markdown(deduped_md), title)
+    blocks = _strip_leading_duplicate_h1(_strip_sources_blocks(parse_markdown(body_md)), title)
     return ExportDocument(
         title=title or "Deep Research Report",
         meta=meta,

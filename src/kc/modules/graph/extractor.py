@@ -1,20 +1,26 @@
 """Extract Knowledge Graph nodes and edges (Graph Schema v1.1 / D017) and sync to Neo4j AuraDB."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import call_with_retries
 from src.kc.core.models import active_managed_set, build_chat_model, resolve_model
-from src.kc.modules.graph.aura import AuraUnavailableError, init_aura_schema
+from src.kc.modules.graph.aura import (
+    AuraUnavailableError,
+    init_aura_schema,
+    is_aura_configured,
+)
 from src.kc.modules.graph.gateway import create_edge, create_or_merge_node
 from src.kc.modules.graph.sync import sync_project_to_aura
 from src.kc.modules.usage.budget import (
-    AppShutdownError,
     assert_not_shutdown_sync,
     reserve_managed_llm_call,
 )
@@ -132,7 +138,9 @@ class GraphExtraction(BaseModel):
 
 def _build_extractor_model() -> BaseChatModel:
     spec = resolve_model(tier="medium", set_name=active_managed_set())
-    return build_chat_model(spec)
+    # Disable hidden chain-of-thought reasoning for structured entity extraction so free-tier
+    # reasoning models don't spend minutes thinking before emitting JSON.
+    return build_chat_model(spec, reasoning=False)
 
 
 async def _call_graph_llm(
@@ -158,16 +166,29 @@ async def _call_graph_llm(
     return GraphExtraction.model_validate(parsed)
 
 
-def _build_extraction_prompt(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> str:
-    parts = [f"Document: {filename}\n"]
-    used = 0
+def _build_extraction_batches(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> list[str]:
+    """Partition document chunks into prompt batches <= `max_chars` so long docs are never silently truncated."""
+    batches: list[str] = []
+    header = f"Document: {filename}\n"
+    parts = [header]
+    used = len(header)
     for c in chunks:
         block = f"--- CHUNK_ID: {c['chunk_id']} (Heading: {c.get('heading_path') or 'root'}) ---\n{c['text']}\n"
         if used + len(block) > max_chars and len(parts) > 1:
-            break
-        parts.append(block)
-        used += len(block)
-    return "\n".join(parts)
+            batches.append("\n".join(parts))
+            parts = [header, block]
+            used = len(header) + len(block)
+        else:
+            parts.append(block)
+            used += len(block)
+    if len(parts) > 1:
+        batches.append("\n".join(parts))
+    return batches
+
+
+def _build_extraction_prompt(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> str:
+    batches = _build_extraction_batches(filename, chunks, max_chars=max_chars)
+    return batches[0] if batches else f"Document: {filename}\n"
 
 
 async def extract_and_sync_document_graph(
@@ -185,26 +206,39 @@ async def extract_and_sync_document_graph(
         return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
 
     valid_chunk_ids = {str(c["chunk_id"]) for c in chunks}
-    default_chunk_id = str(chunks[0]["chunk_id"])
+    chunk_text_by_id = {str(c["chunk_id"]): str(c.get("text") or "").lower() for c in chunks}
 
-    prompt = _build_extraction_prompt(filename, chunks)
-    try:
+    def _resolve_chunk_id(raw_cid: str, excerpt: str) -> str | None:
+        if raw_cid in valid_chunk_ids:
+            return raw_cid
+        clean_ex = " ".join((excerpt or "").lower().split())[:120]
+        if len(clean_ex) >= 12:
+            for cid, ctxt in chunk_text_by_id.items():
+                if clean_ex in " ".join(ctxt.split()):
+                    return cid
+        return None
+
+    prompts = _build_extraction_batches(filename, chunks)
+    all_nodes: list[ExtractedNode] = []
+    all_edges: list[ExtractedEdge] = []
+    for prompt in prompts:
         if model is None and meter_managed:
-            extracted = await _call_graph_llm(prompt)
+            batch_extracted = await _call_graph_llm(prompt)
         else:
-            extracted = await _call_graph_llm(prompt, model=model, meter_managed=meter_managed)
-    except AppShutdownError:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Graph LLM extraction failed for %s: %s", filename, exc)
-        return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
+            batch_extracted = await _call_graph_llm(prompt, model=model, meter_managed=meter_managed)
+        all_nodes.extend(batch_extracted.nodes)
+        all_edges.extend(batch_extracted.edges)
+    extracted = GraphExtraction(nodes=all_nodes, edges=all_edges)
 
     name_to_uuid: dict[str, str] = {}
     batch_created_uuids: set[str] = set()
     nodes_processed = 0
 
     for node in extracted.nodes:
-        cid = node.chunk_id if node.chunk_id in valid_chunk_ids else default_chunk_id
+        cid = _resolve_chunk_id(node.chunk_id, node.excerpt)
+        if cid is None:
+            logger.warning("Skipping extracted node %r with ungrounded chunk_id %r", node.name, node.chunk_id)
+            continue
         ev = [{"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": node.excerpt[:300]}]
         node_status = node.status
         if node.type == "Question" and node_status not in ("open", "resolved"):
@@ -228,8 +262,8 @@ async def extract_and_sync_document_graph(
             if res["status"] == "duplicate_candidates" and res.get("candidates"):
                 top_cand = res["candidates"][0]
                 top_uuid = str(top_cand["node_uuid"])
-                # Merge if exact name/alias match, or if similarity match is from an earlier document (not same batch)
-                if res.get("match_kind") == "exact" or top_uuid not in batch_created_uuids:
+                # Only auto-merge on exact name/alias match; similarity-only hits are created cleanly for garden review.
+                if res.get("match_kind") == "exact":
                     merged = await create_or_merge_node(
                         project_uuid=str(project_uuid),
                         node_type=node.type,
@@ -271,38 +305,48 @@ async def extract_and_sync_document_graph(
         except Exception as exc:  # noqa: BLE001
             logger.warning("Skipping extracted node %r: %s", node.name, exc)
 
-    edges_processed = 0
-    for edge in extracted.edges:
+    edge_sem = asyncio.Semaphore(4)
+
+    async def _write_edge(edge: ExtractedEdge) -> int:
         src_uuid = name_to_uuid.get(edge.src_name.strip().lower())
         dst_uuid = name_to_uuid.get(edge.dst_name.strip().lower())
         if not src_uuid or not dst_uuid or src_uuid == dst_uuid:
-            continue
+            logger.warning("Skipping extracted edge with unresolved endpoints: %r -> %r", edge.src_name, edge.dst_name)
+            return 0
 
-        cid = edge.chunk_id if edge.chunk_id in valid_chunk_ids else default_chunk_id
+        cid = _resolve_chunk_id(edge.chunk_id, edge.excerpt)
+        if cid is None:
+            logger.warning("Skipping extracted edge %r -> %r with ungrounded chunk_id %r", edge.src_name, edge.dst_name, edge.chunk_id)
+            return 0
         ev = [{"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": edge.excerpt[:300]}]
         scope: Literal["full", "partial"] | None = None
         aspects = list(edge.aspects or [])
         if edge.type == "SUPERSEDES":
             scope = "partial" if edge.scope == "partial" and aspects else "full"
 
-        try:
-            await create_edge(
-                project_uuid=str(project_uuid),
-                src_node=src_uuid,
-                dst_node=dst_uuid,
-                edge_type=edge.type,
-                kind=edge.kind.strip() or None,
-                scope=scope,
-                aspects=aspects,
-                actor_user=str(user_uuid) if user_uuid else None,
-                evidence=ev,
-            )
-            edges_processed += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Skipping extracted edge %r -> %r: %s", edge.src_name, edge.dst_name, exc)
+        async with edge_sem:
+            try:
+                await create_edge(
+                    project_uuid=str(project_uuid),
+                    src_node=src_uuid,
+                    dst_node=dst_uuid,
+                    edge_type=edge.type,
+                    kind=edge.kind.strip() or None,
+                    scope=scope,
+                    aspects=aspects,
+                    actor_user=str(user_uuid) if user_uuid else None,
+                    evidence=ev,
+                )
+                return 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping extracted edge %r -> %r: %s", edge.src_name, edge.dst_name, exc)
+                return 0
+
+    edge_results = await asyncio.gather(*(_write_edge(edge) for edge in extracted.edges)) if extracted.edges else []
+    edges_processed = sum(edge_results)
 
     synced_count = 0
-    if not _AURA_SCHEMA_INITIALIZED:
+    if is_aura_configured() and not _AURA_SCHEMA_INITIALIZED:
         try:
             await init_aura_schema()
             _AURA_SCHEMA_INITIALIZED = True
@@ -322,3 +366,60 @@ async def extract_and_sync_document_graph(
         "edges_processed": edges_processed,
         "synced": synced_count,
     }
+
+
+async def run_document_graph_sync_job(job: dict[str, Any]) -> dict[str, Any]:
+    """Worker handler for decoupled `graph_sync` jobs queued after document chunk indexing."""
+    raw_payload = job.get("payload")
+    payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
+    doc_uuid = str(payload.get("doc_uuid") or job.get("doc_uuid") or "").strip()
+    project_uuid = str(job["project_uuid"])
+    user_uuid = str(job["user_uuid"]) if job.get("user_uuid") else None
+    filename = str(payload.get("filename") or "")
+
+    if not doc_uuid:
+        return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
+
+    async with SessionLocal() as session:
+        if not filename:
+            filename = str(
+                (
+                    await session.execute(
+                        text("SELECT filename FROM documents WHERE doc_uuid = :d AND deleted_at IS NULL"),
+                        {"d": doc_uuid},
+                    )
+                ).scalar_one_or_none()
+                or ""
+            )
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT chunk_id, heading_path, text
+                    FROM chunks
+                    WHERE project_uuid = :p AND doc_uuid = :d
+                    ORDER BY ordinal ASC
+                    """
+                ),
+                {"p": project_uuid, "d": doc_uuid},
+            )
+        ).mappings().all()
+
+    chunks = [
+        {
+            "chunk_id": str(r["chunk_id"]),
+            "heading_path": str(r["heading_path"] or ""),
+            "text": str(r["text"] or ""),
+        }
+        for r in rows
+    ]
+    if not chunks:
+        return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
+
+    return await extract_and_sync_document_graph(
+        project_uuid=project_uuid,
+        doc_uuid=doc_uuid,
+        user_uuid=user_uuid,
+        filename=filename or doc_uuid,
+        chunks=chunks,
+    )

@@ -1,12 +1,11 @@
 import asyncio
 import io
-import socket
 from pathlib import Path
 from urllib.parse import urlparse
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 from fastapi import UploadFile
 
 from src.kc.core.config import settings
@@ -51,22 +50,12 @@ def _gcs():
     return _gcs_bucket
 
 
-def _is_localhost_endpoint() -> tuple[bool, str, int]:
-    parsed = urlparse(settings.s3_endpoint)
-    host = parsed.hostname or ""
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return host in ("127.0.0.1", "localhost"), host, port
-
-
-def _local_s3_reachable() -> bool:
-    is_local, host, port = _is_localhost_endpoint()
-    if not is_local:
-        return True
-    try:
-        with socket.create_connection((host, port), timeout=0.15):
-            return True
-    except OSError:
-        return False
+def _effective_backend() -> str:
+    if settings.storage_backend:
+        return settings.storage_backend
+    if _USE_NATIVE_GCS:
+        return "gcs"
+    return "s3"
 
 
 def _local_path(path: str) -> Path:
@@ -108,42 +97,32 @@ def _read_local(path: str) -> bytes:
 
 
 def _upload_sync(file_obj, content_type: str | None, path: str) -> None:
-    if _USE_NATIVE_GCS:
+    backend = _effective_backend()
+    if backend == "gcs":
         file_obj.seek(0)
         _gcs().blob(path).upload_from_file(file_obj, content_type=content_type or "application/octet-stream")
         return
-    is_local, _, _ = _is_localhost_endpoint()
-    if is_local and not _local_s3_reachable():
+    if backend == "local":
         _write_local(file_obj, path)
         return
-    try:
-        if is_local:
-            _ensure_bucket_sync()
-        _s3().upload_fileobj(
-            file_obj,
-            settings.s3_bucket,
-            path,
-            ExtraArgs={"ContentType": content_type or "application/octet-stream"},
-        )
-    except BotoCoreError:
-        if not is_local:
-            raise
-        _write_local(file_obj, path)
+    _ensure_bucket_sync()
+    file_obj.seek(0)
+    _s3().upload_fileobj(
+        file_obj,
+        settings.s3_bucket,
+        path,
+        ExtraArgs={"ContentType": content_type or "application/octet-stream"},
+    )
 
 
 def _download_sync(path: str) -> bytes:
-    if _USE_NATIVE_GCS:
+    backend = _effective_backend()
+    if backend == "gcs":
         return _gcs().blob(path).download_as_bytes()
-    is_local, _, _ = _is_localhost_endpoint()
-    if is_local and not _local_s3_reachable():
+    if backend == "local":
         return _read_local(path)
-    try:
-        obj = _s3().get_object(Bucket=settings.s3_bucket, Key=path)
-        return obj["Body"].read()
-    except (BotoCoreError, ClientError):
-        if not is_local:
-            raise
-        return _read_local(path)
+    obj = _s3().get_object(Bucket=settings.s3_bucket, Key=path)
+    return obj["Body"].read()
 
 
 async def download_file(path: str) -> bytes:

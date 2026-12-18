@@ -4,11 +4,14 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.cache import invalidate_project_cache
+from src.kc.core.config import settings
 from src.kc.modules.canvas.graph_sync import (
     count_project_graph_nodes,
     sync_canvas_graph_updates,
@@ -22,7 +25,52 @@ from src.kc.modules.canvas.schemas import (
     DiagramKind,
     SaveBoardRequest,
 )
+from src.kc.modules.canvas.thumbnails import (
+    render_board_thumbnail_svg,
+    resolve_starter_template,
+)
 from src.kc.modules.chat.turns import canvas_turn_manager
+from src.kc.modules.graph.read_tools import invalidate_allowed_nodes_cache
+
+
+class CanvasBoardLimitError(RuntimeError):
+    """Raised when creating/duplicating a board would exceed session, project, or batch limits."""
+
+    def __init__(
+        self,
+        *,
+        scope: Literal["session", "project", "batch"],
+        current_count: int,
+        limit: int,
+        message: str | None = None,
+    ) -> None:
+        self.scope = scope
+        self.current_count = int(current_count)
+        self.limit = int(limit)
+        if message:
+            msg = message
+        elif scope == "batch":
+            msg = f"You can create at most {self.limit} boards at once."
+        elif scope == "session":
+            msg = (
+                f"This Canvas session reached the {self.limit}-board limit "
+                f"({self.current_count}/{self.limit}). Start a new Canvas session or remove an unused board."
+            )
+        else:
+            msg = (
+                f"This workspace reached the {self.limit}-board limit "
+                f"({self.current_count}/{self.limit}). Delete an unused board to create a new one."
+            )
+        super().__init__(msg)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": "BOARD_LIMIT_REACHED",
+            "scope": self.scope,
+            "current_count": self.current_count,
+            "limit": self.limit,
+            "message": str(self),
+        }
 
 _SAFE_EXCALIDRAW_APP_STATE_KEYS = frozenset(
     {
@@ -107,7 +155,26 @@ def derive_project_title_from_prompt(prompt: str) -> str:
     return title[:1].upper() + title[1:] if title else "Untitled Discovery"
 
 
-def _serialize_board(row: dict[str, Any]) -> dict[str, Any]:
+def _serialize_board(row: dict[str, Any], *, include_scene: bool = True) -> dict[str, Any]:
+    sem = _parse_json_obj(row.get("semantic_index_json"), _default_semantic_index())
+    raw_nodes = sem.get("nodes")
+    raw_edges = sem.get("edges")
+    raw_frames = sem.get("frames")
+    nodes: list[Any] = raw_nodes if isinstance(raw_nodes, list) else []
+    edges: list[Any] = raw_edges if isinstance(raw_edges, list) else []
+    frames: list[Any] = raw_frames if isinstance(raw_frames, list) else []
+    raw_scene = row.get("scene_json")
+    has_scene = include_scene and raw_scene is not None
+    raw_thumb = row.get("thumbnail_svg")
+    thumb_svg = (
+        str(raw_thumb)
+        if isinstance(raw_thumb, str) and raw_thumb.strip().startswith("<svg")
+        else render_board_thumbnail_svg(
+            sem,
+            diagram_kind=str(row.get("diagram_kind") or "flowchart"),
+            title=str(row.get("title") or ""),
+        )
+    )
     return {
         "board_uuid": str(row["board_uuid"]),
         "session_uuid": str(row["session_uuid"]),
@@ -116,14 +183,131 @@ def _serialize_board(row: dict[str, Any]) -> dict[str, Any]:
         "title": str(row["title"]),
         "diagram_kind": str(row["diagram_kind"]),
         "ordinal": int(row.get("ordinal") or 0),
-        "scene_json": _sanitize_scene_json(row.get("scene_json")),
-        "semantic_index_json": _parse_json_obj(
-            row.get("semantic_index_json"), _default_semantic_index()
-        ),
+        "scene_json": _sanitize_scene_json(raw_scene) if has_scene else _default_scene_json(),
+        "scene_loaded": has_scene,
+        "semantic_index_json": sem,
+        "thumbnail_svg": thumb_svg,
+        "memory_summary": str(row.get("memory_summary") or "").strip(),
+        "user_memory_notes": str(row.get("user_memory_notes") or "").strip(),
+        "memory_updated_at": _iso_or_none(row.get("memory_updated_at")),
+        "node_count": int(row["node_count"]) if row.get("node_count") is not None else len(nodes),
+        "edge_count": int(row["edge_count"]) if row.get("edge_count") is not None else len(edges),
+        "frame_count": int(row["frame_count"]) if row.get("frame_count") is not None else len(frames),
         "revision": int(row.get("revision") or 1),
         "created_at": _iso_or_none(row.get("created_at")),
         "updated_at": _iso_or_none(row.get("updated_at")),
     }
+
+
+def _serialize_thread(r: dict[str, Any], *, primary_convo_uuid: str | None = None) -> dict[str, Any]:
+    c_id = str(r["convo_uuid"])
+    is_primary = bool(r.get("is_primary")) if "is_primary" in r and r.get("is_primary") is not None else (
+        bool(primary_convo_uuid) and c_id == str(primary_convo_uuid)
+    )
+    return {
+        "convo_uuid": c_id,
+        "session_uuid": str(r["session_uuid"]),
+        "board_uuid": str(r["board_uuid"]) if r.get("board_uuid") else None,
+        "board_title": str(r["board_title"]) if r.get("board_title") else None,
+        "title": str(r.get("title") or "Canvas Chat"),
+        "visibility": str(r.get("visibility") or "shared"),
+        "message_count": int(r.get("message_count") or 0),
+        "is_primary": is_primary,
+        "created_at": _iso_or_none(r.get("created_at")),
+        "updated_at": _iso_or_none(r.get("updated_at")),
+    }
+
+
+_QA_ANSWER_LINE_RE = re.compile(r"^-\s*\*\*(.+?)\*\*\s*(?:→|->)\s*(.+)$")
+
+
+def _norm_question_prompt(raw: str) -> str:
+    return re.sub(r"\s+", " ", (raw or "").strip().lower()).rstrip("?.! ")
+
+
+def merge_open_questions(
+    existing: list[Any],
+    incoming: list[dict[str, Any]],
+    *,
+    answered_ids: list[str] | tuple[str, ...] | set[str] = (),
+    query_text: str = "",
+    board_uuid: str | None = None,
+    board_title: str | None = None,
+    message_uuid: str | None = None,
+    asked_at: str | None = None,
+    max_items: int = 25,
+) -> list[dict[str, Any]]:
+    """Accumulate open questions across turns while removing answered ones and deduplicating."""
+    answered_id_set = {str(x).strip() for x in answered_ids if str(x).strip()}
+    answered_prompts: set[str] = set()
+    for line in (query_text or "").splitlines():
+        m = _QA_ANSWER_LINE_RE.match(line.strip())
+        if m:
+            norm = _norm_question_prompt(m.group(1))
+            if norm:
+                answered_prompts.add(norm)
+
+    ts = asked_at or datetime.now(UTC).isoformat()
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_prompts: set[str] = set()
+
+    for raw in existing or []:
+        if not isinstance(raw, dict):
+            continue
+        qid = str(raw.get("id") or "").strip()
+        prompt = str(raw.get("prompt") or "").strip()
+        norm_p = _norm_question_prompt(prompt)
+        if not qid or not prompt:
+            continue
+        if qid in answered_id_set or (norm_p and norm_p in answered_prompts):
+            continue
+        if qid in seen_ids or (norm_p and norm_p in seen_prompts):
+            continue
+        seen_ids.add(qid)
+        if norm_p:
+            seen_prompts.add(norm_p)
+        merged.append(dict(raw))
+
+    for raw in incoming or []:
+        if not isinstance(raw, dict):
+            continue
+        qid = str(raw.get("id") or "").strip()
+        prompt = str(raw.get("prompt") or "").strip()
+        norm_p = _norm_question_prompt(prompt)
+        if not qid or not prompt:
+            continue
+        if qid in answered_id_set or (norm_p and norm_p in answered_prompts):
+            continue
+        item = dict(raw)
+        if board_uuid and not item.get("board_uuid"):
+            item["board_uuid"] = str(board_uuid)
+        if board_title and not item.get("board_title"):
+            item["board_title"] = str(board_title)
+        if message_uuid and not item.get("message_uuid"):
+            item["message_uuid"] = str(message_uuid)
+        if not item.get("asked_at"):
+            item["asked_at"] = ts
+        if qid in seen_ids or (norm_p and norm_p in seen_prompts):
+            # Replace older copy with fresher options/metadata if re-asked
+            merged = [
+                item
+                if (
+                    str(m.get("id") or "") == qid
+                    or (norm_p and _norm_question_prompt(str(m.get("prompt") or "")) == norm_p)
+                )
+                else m
+                for m in merged
+            ]
+            continue
+        seen_ids.add(qid)
+        if norm_p:
+            seen_prompts.add(norm_p)
+        merged.append(item)
+
+    if len(merged) > max_items:
+        merged = merged[-max_items:]
+    return merged
 
 
 def _serialize_session(
@@ -133,6 +317,10 @@ def _serialize_session(
     boards: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     graph_node_count: int,
+    doc_count: int = 0,
+    project_board_count: int | None = None,
+    threads: list[dict[str, Any]] | None = None,
+    thread_board_uuid: str | None = None,
 ) -> dict[str, Any]:
     state = _parse_json_obj(row.get("state_json"), _default_session_state())
     state.setdefault("features", [])
@@ -145,8 +333,12 @@ def _serialize_session(
     state.setdefault("phase_ready", False)
     state.setdefault("vault_ready", False)
 
+    session_uuid_str = str(row["session_uuid"])
     project_uuid = str(row["project_uuid"])
-    active_handle = canvas_turn_manager.get_active_for_project(project_uuid)
+    active_handle = (
+        canvas_turn_manager.get_active_for_session(session_uuid_str)
+        or canvas_turn_manager.get_active_for_project(project_uuid)
+    )
     active_turn_id: str | None = active_handle.turn_id if active_handle else None
 
     # Prevent answered questions and stale open decision cards from reappearing on refresh:
@@ -162,13 +354,10 @@ def _serialize_session(
         or (last_msg is not None and last_msg.get("status") == "streaming")
     )
 
+    # Preserve accumulated open questions across turns until explicitly answered or dismissed.
     pending_qs = state.get("pending_questions")
     if isinstance(pending_qs, list) and pending_qs:
-        pending_msg_id = state.get("pending_questions_message_uuid")
-        if turn_in_flight_or_answered or (
-            pending_msg_id and last_answered_ai_id and last_answered_ai_id != str(pending_msg_id)
-        ):
-            state["pending_questions"] = []
+        state["pending_questions"] = [dict(q) for q in pending_qs if isinstance(q, dict) and q.get("prompt")]
     else:
         state["pending_questions"] = []
 
@@ -182,21 +371,112 @@ def _serialize_session(
         cleaned_cards.append(c)
     state["cards"] = cleaned_cards
 
+    compacted_at_iso = _iso_or_none(row.get("compacted_at"))
+    compacted_wm_iso = _iso_or_none(row.get("compacted_through_created_at"))
+    raw_summary = row.get("convo_summary") if "convo_summary" in row else row.get("summary")
+    summary_str = str(raw_summary).strip() if raw_summary and str(raw_summary).strip() else None
+    compacted_count = int(row.get("compacted_message_count") or 0)
+    raw_total_count = row.get("total_message_count")
+    total_msg_count = int(raw_total_count) if raw_total_count is not None else len(messages)
+    max_msgs = int(settings.chat_max_messages_per_conversation)
+    convo_title = str(row.get("convo_title") or "").strip() or f"Discovery Canvas — {project_name}"
+    proj_board_cnt = int(project_board_count) if project_board_count is not None else len(boards)
+    resolved_convo_uuid = str(row.get("active_convo_uuid") or row["convo_uuid"])
+    resolved_thread_board = (
+        str(thread_board_uuid)
+        if thread_board_uuid
+        else (str(row["thread_board_uuid"]) if row.get("thread_board_uuid") else None)
+    )
+    resolved_threads = list(threads) if threads is not None else [
+        {
+            "convo_uuid": resolved_convo_uuid,
+            "session_uuid": session_uuid_str,
+            "board_uuid": resolved_thread_board,
+            "board_title": None,
+            "title": convo_title,
+            "visibility": str(row.get("convo_visibility") or "shared"),
+            "message_count": total_msg_count,
+            "is_primary": True,
+            "created_at": _iso_or_none(row.get("created_at")),
+            "updated_at": _iso_or_none(row.get("updated_at")),
+        }
+    ]
+
     return {
-        "session_uuid": str(row["session_uuid"]),
+        "session_uuid": session_uuid_str,
         "project_uuid": project_uuid,
         "project_name": project_name,
-        "convo_uuid": str(row["convo_uuid"]),
+        "convo_uuid": resolved_convo_uuid,
+        "conversation_title": convo_title,
+        "thread_board_uuid": resolved_thread_board,
+        "threads": resolved_threads,
         "phase": str(row["phase"]),
         "active_board_uuid": str(row["active_board_uuid"]) if row.get("active_board_uuid") else None,
         "active_turn_id": active_turn_id,
         "state": state,
         "boards": boards,
+        "board_limits": {
+            "session_count": len(boards),
+            "max_per_session": int(settings.canvas_max_boards_per_session),
+            "project_count": proj_board_cnt,
+            "max_per_project": int(settings.canvas_max_boards_per_project),
+            "max_batch": int(settings.canvas_max_batch_create_boards),
+        },
         "messages": messages,
+        "window": {
+            "summary": summary_str,
+            "compacted_through_created_at": compacted_wm_iso,
+            "compacted_message_count": compacted_count,
+            "compacted_at": compacted_at_iso,
+            "message_count": total_msg_count,
+            "max_messages": max_msgs,
+            "window_full": total_msg_count >= max_msgs,
+        },
         "graph_node_count": graph_node_count,
+        "doc_count": int(doc_count),
         "created_at": _iso_or_none(row.get("created_at")),
         "updated_at": _iso_or_none(row.get("updated_at")),
     }
+
+
+async def _assert_board_limits(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    session_uuid: str | None,
+    adding: int = 1,
+) -> tuple[int, int]:
+    """Validate batch, per-session, and per-project board caps before inserting boards."""
+    max_batch = int(settings.canvas_max_batch_create_boards)
+    if adding > max_batch:
+        raise CanvasBoardLimitError(scope="batch", current_count=adding, limit=max_batch)
+
+    counts = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    count(*) FILTER (WHERE session_uuid = CAST(:s AS uuid)) AS session_count,
+                    count(*) AS project_count
+                FROM canvas_boards
+                WHERE project_uuid = CAST(:p AS uuid)
+                """
+            ),
+            {"p": str(project_uuid), "s": str(session_uuid) if session_uuid else None},
+        )
+    ).mappings().first()
+    sess_cnt = int(counts.get("session_count") or 0) if counts else 0
+    proj_cnt = int(counts.get("project_count") or 0) if counts else 0
+
+    max_sess = int(settings.canvas_max_boards_per_session)
+    if session_uuid and (sess_cnt + adding) > max_sess:
+        raise CanvasBoardLimitError(scope="session", current_count=sess_cnt, limit=max_sess)
+
+    max_proj = int(settings.canvas_max_boards_per_project)
+    if (proj_cnt + adding) > max_proj:
+        raise CanvasBoardLimitError(scope="project", current_count=proj_cnt, limit=max_proj)
+
+    return sess_cnt, proj_cnt
 
 
 async def _load_boards(session: AsyncSession, session_uuid: str) -> list[dict[str, Any]]:
@@ -205,7 +485,8 @@ async def _load_boards(session: AsyncSession, session_uuid: str) -> list[dict[st
             text(
                 """
                 SELECT board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
-                       ordinal, scene_json, semantic_index_json, revision, created_at, updated_at
+                       ordinal, scene_json, semantic_index_json, thumbnail_svg,
+                       memory_summary, user_memory_notes, memory_updated_at, revision, created_at, updated_at
                 FROM canvas_boards
                 WHERE session_uuid = :s
                 ORDER BY phase ASC, ordinal ASC, created_at ASC
@@ -227,25 +508,36 @@ async def _insert_board(
     diagram_kind: DiagramKind,
     ordinal: int,
     semantic_index: dict[str, Any] | None = None,
+    scene_json: dict[str, Any] | None = None,
+    memory_summary: str = "",
+    user_memory_notes: str = "",
 ) -> dict[str, Any]:
     board_uuid = str(uuid.uuid4())
     sem = dict(semantic_index or _default_semantic_index())
     if sem.get("nodes") and not sem.get("mermaid"):
         sem["mermaid"] = semantic_index_to_mermaid(sem)
+    clean_title = title.strip()[:100]
+    clean_memory = (memory_summary or "").strip()[:2000]
+    clean_user_mem = (user_memory_notes or "").strip()[:2000]
+    thumb = render_board_thumbnail_svg(sem, diagram_kind=diagram_kind, title=clean_title)
+    clean_scene = _sanitize_scene_json(scene_json) if scene_json is not None else _default_scene_json()
     row = (
         await session.execute(
             text(
                 """
                 INSERT INTO canvas_boards (
                     board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
-                    ordinal, scene_json, semantic_index_json, revision
+                    ordinal, scene_json, semantic_index_json, thumbnail_svg,
+                    memory_summary, user_memory_notes, memory_updated_at, revision
                 )
                 VALUES (
                     :b, :s, :p, :phase, :title, :kind,
-                    :ord, CAST(:scene AS jsonb), CAST(:sem AS jsonb), 1
+                    :ord, CAST(:scene AS jsonb), CAST(:sem AS jsonb), :thumb,
+                    :mem, :user_mem, CASE WHEN :mem <> '' OR :user_mem <> '' THEN now() ELSE NULL END, 1
                 )
                 RETURNING board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
-                          ordinal, scene_json, semantic_index_json, revision, created_at, updated_at
+                          ordinal, scene_json, semantic_index_json, thumbnail_svg,
+                          memory_summary, user_memory_notes, memory_updated_at, revision, created_at, updated_at
                 """
             ),
             {
@@ -253,11 +545,14 @@ async def _insert_board(
                 "s": str(session_uuid),
                 "p": str(project_uuid),
                 "phase": phase,
-                "title": title.strip()[:100],
+                "title": clean_title,
                 "kind": diagram_kind,
                 "ord": ordinal,
-                "scene": json.dumps(_default_scene_json()),
+                "scene": json.dumps(clean_scene),
                 "sem": json.dumps(sem),
+                "thumb": thumb,
+                "mem": clean_memory,
+                "user_mem": clean_user_mem,
             },
         )
     ).mappings().one()
@@ -270,24 +565,88 @@ async def _create_canvas_session_with_default_board(
     project_uuid: str,
     project_name: str,
     user_uuid: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Insert a conversation, canvas_session, and initial User Journey board."""
-    convo_uuid = str(uuid.uuid4())
-    await session.execute(
-        text(
-            """
-            INSERT INTO conversations (convo_uuid, project_uuid, created_by, title, visibility)
-            VALUES (:c, :p, :u, :t, 'shared')
-            """
-        ),
-        {
-            "c": convo_uuid,
-            "p": project_uuid,
-            "u": str(user_uuid),
-            "t": f"Discovery Canvas — {project_name}"[:120],
-        },
+    title: str | None = None,
+    visibility: Literal["shared", "private"] = "shared",
+    template_id: str | None = None,
+    board_title: str | None = None,
+    diagram_kind: DiagramKind | None = None,
+    existing_convo_uuid: str | None = None,
+    initial_summary: str | None = None,
+    compacted_message_count: int = 0,
+    commit: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Insert a `kind='canvas'` conversation (or attach existing), `canvas_sessions`, and 1-3 starter boards."""
+    starter_specs = [
+        dict(spec)
+        for spec in resolve_starter_template(template_id)[: int(settings.canvas_max_batch_create_boards)]
+    ]
+    if starter_specs:
+        if board_title and board_title.strip():
+            starter_specs[0]["title"] = board_title.strip()[:100]
+        if diagram_kind is not None:
+            starter_specs[0]["diagram_kind"] = diagram_kind
+            if diagram_kind in ("architecture", "deployment") and template_id in (None, "blank"):
+                starter_specs[0]["phase"] = "system_design"
+    await _assert_board_limits(
+        session,
+        project_uuid=project_uuid,
+        session_uuid=None,
+        adding=len(starter_specs),
     )
 
+    convo_title = (title or "").strip()[:120] or f"Discovery Canvas — {project_name}"[:120]
+    if existing_convo_uuid:
+        convo_uuid = str(existing_convo_uuid)
+        await session.execute(
+            text("UPDATE conversations SET kind = 'canvas', updated_at = now() WHERE convo_uuid = :c"),
+            {"c": convo_uuid},
+        )
+    else:
+        convo_uuid = str(uuid.uuid4())
+        clean_summary = initial_summary.strip() if initial_summary and initial_summary.strip() else None
+        if clean_summary is not None:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO conversations (
+                        convo_uuid, project_uuid, created_by, title, visibility, kind,
+                        summary, compacted_message_count, compacted_at
+                    )
+                    VALUES (:c, :p, :u, :t, :v, 'canvas', :sum, :cnt, now())
+                    """
+                ),
+                {
+                    "c": convo_uuid,
+                    "p": project_uuid,
+                    "u": str(user_uuid),
+                    "t": convo_title,
+                    "v": visibility,
+                    "sum": clean_summary,
+                    "cnt": max(0, int(compacted_message_count)),
+                },
+            )
+        else:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO conversations (convo_uuid, project_uuid, created_by, title, visibility, kind)
+                    VALUES (:c, :p, :u, :t, :v, 'canvas')
+                    """
+                ),
+                {
+                    "c": convo_uuid,
+                    "p": project_uuid,
+                    "u": str(user_uuid),
+                    "t": convo_title,
+                    "v": visibility,
+                },
+            )
+
+    initial_phase: CanvasPhase = (
+        "system_design"
+        if starter_specs and starter_specs[0].get("phase") == "system_design"
+        else "inception"
+    )
     session_uuid = str(uuid.uuid4())
     sess_row = (
         await session.execute(
@@ -296,7 +655,7 @@ async def _create_canvas_session_with_default_board(
                 INSERT INTO canvas_sessions (
                     session_uuid, project_uuid, convo_uuid, phase, state_json, created_by
                 )
-                VALUES (:s, :p, :c, 'inception', CAST(:st AS jsonb), :u)
+                VALUES (:s, :p, :c, :phase, CAST(:st AS jsonb), :u)
                 RETURNING session_uuid, project_uuid, convo_uuid, phase, active_board_uuid,
                           state_json, created_at, updated_at
                 """
@@ -305,30 +664,58 @@ async def _create_canvas_session_with_default_board(
                 "s": session_uuid,
                 "p": project_uuid,
                 "c": convo_uuid,
+                "phase": initial_phase,
                 "st": json.dumps(_default_session_state()),
                 "u": str(user_uuid),
             },
         )
     ).mappings().one()
 
-    board = await _insert_board(
-        session,
-        session_uuid=session_uuid,
-        project_uuid=project_uuid,
-        phase="inception",
-        title="User Journey",
-        diagram_kind="flowchart",
-        ordinal=0,
-    )
+    created_boards: list[dict[str, Any]] = []
+    phase_ordinals: dict[str, int] = {}
+    for spec in starter_specs:
+        b_phase: CanvasPhase = "system_design" if spec.get("phase") == "system_design" else "inception"
+        b_kind: DiagramKind = spec.get("diagram_kind", "flowchart")
+        ord_val = phase_ordinals.get(b_phase, 0)
+        phase_ordinals[b_phase] = ord_val + 1
+        created_boards.append(
+            await _insert_board(
+                session,
+                session_uuid=session_uuid,
+                project_uuid=project_uuid,
+                phase=b_phase,
+                title=str(spec.get("title") or "User Journey"),
+                diagram_kind=b_kind,
+                ordinal=ord_val,
+            )
+        )
+
+    first_board_uuid = created_boards[0]["board_uuid"]
     await session.execute(
         text("UPDATE canvas_sessions SET active_board_uuid = :b WHERE session_uuid = :s"),
-        {"b": board["board_uuid"], "s": session_uuid},
+        {"b": first_board_uuid, "s": session_uuid},
     )
-    await session.commit()
+    await session.execute(
+        text(
+            """
+            UPDATE conversations
+            SET canvas_session_uuid = CAST(:s AS uuid), updated_at = now()
+            WHERE convo_uuid = CAST(:c AS uuid)
+            """
+        ),
+        {"s": session_uuid, "c": convo_uuid},
+    )
+    if commit:
+        await session.commit()
 
     sess_dict = dict(sess_row)
-    sess_dict["active_board_uuid"] = board["board_uuid"]
-    return sess_dict, board
+    sess_dict["active_board_uuid"] = first_board_uuid
+    sess_dict["convo_title"] = convo_title
+    sess_dict["convo_visibility"] = visibility
+    if initial_summary and initial_summary.strip():
+        sess_dict["convo_summary"] = initial_summary.strip()
+        sess_dict["compacted_message_count"] = max(0, int(compacted_message_count))
+    return sess_dict, created_boards
 
 
 async def bootstrap_canvas_project(
@@ -368,7 +755,7 @@ async def bootstrap_canvas_project(
         {"p": project_uuid, "u": str(user_uuid)},
     )
 
-    sess_dict, board = await _create_canvas_session_with_default_board(
+    sess_dict, boards = await _create_canvas_session_with_default_board(
         session,
         project_uuid=project_uuid,
         project_name=project_name,
@@ -377,9 +764,10 @@ async def bootstrap_canvas_project(
     return _serialize_session(
         sess_dict,
         project_name=project_name,
-        boards=[board],
+        boards=boards,
         messages=[],
         graph_node_count=0,
+        project_board_count=len(boards),
     )
 
 
@@ -400,14 +788,474 @@ def _serialize_message(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def list_canvas_sessions(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+) -> list[dict[str, Any]]:
+    """List all Canvas sessions visible to `user_uuid` in `project_uuid`, newest first."""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    cs.session_uuid,
+                    cs.project_uuid,
+                    cs.convo_uuid,
+                    cs.phase,
+                    cs.active_board_uuid,
+                    c.title AS title,
+                    c.visibility,
+                    (SELECT count(*) FROM canvas_boards b WHERE b.session_uuid = cs.session_uuid) AS board_count,
+                    (
+                        SELECT count(*)
+                        FROM conversations ct
+                        WHERE (ct.canvas_session_uuid = cs.session_uuid OR ct.convo_uuid = cs.convo_uuid)
+                          AND ct.deleted_at IS NULL
+                          AND (ct.visibility = 'shared' OR ct.created_by = CAST(:u AS uuid))
+                    ) AS thread_count,
+                    (SELECT count(*) FROM messages m WHERE m.convo_uuid = cs.convo_uuid) AS message_count,
+                    cs.created_at,
+                    cs.updated_at
+                FROM canvas_sessions cs
+                JOIN conversations c ON c.convo_uuid = cs.convo_uuid
+                WHERE cs.project_uuid = CAST(:p AS uuid)
+                  AND c.deleted_at IS NULL
+                  AND (c.visibility = 'shared' OR c.created_by = CAST(:u AS uuid))
+                ORDER BY cs.updated_at DESC, cs.created_at DESC
+                """
+            ),
+            {"p": str(project_uuid), "u": str(user_uuid)},
+        )
+    ).mappings().all()
+
+    return [
+        {
+            "session_uuid": str(r["session_uuid"]),
+            "project_uuid": str(r["project_uuid"]),
+            "convo_uuid": str(r["convo_uuid"]),
+            "title": str(r.get("title") or "Discovery Canvas"),
+            "visibility": str(r.get("visibility") or "shared"),
+            "phase": str(r.get("phase") or "inception"),
+            "active_board_uuid": str(r["active_board_uuid"]) if r.get("active_board_uuid") else None,
+            "board_count": int(r.get("board_count") or 0),
+            "thread_count": max(1, int(r.get("thread_count") or 1)),
+            "message_count": int(r.get("message_count") or 0),
+            "created_at": _iso_or_none(r.get("created_at")),
+            "updated_at": _iso_or_none(r.get("updated_at")),
+        }
+        for r in rows
+    ]
+
+
+async def create_canvas_session(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+    title: str | None = None,
+    visibility: Literal["shared", "private"] = "shared",
+    template_id: str | None = None,
+    board_title: str | None = None,
+    diagram_kind: DiagramKind | None = None,
+    existing_convo_uuid: str | None = None,
+    initial_summary: str | None = None,
+    compacted_message_count: int = 0,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Create a new Canvas session + `kind='canvas'` conversation + 1-3 starter boards in `project_uuid`."""
+    p_str = str(project_uuid)
+    proj_row = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    p.name AS project_name,
+                    (SELECT count(*) FROM nodes n WHERE n.project_uuid = p.project_uuid) AS graph_node_count,
+                    (SELECT count(*) FROM documents d WHERE d.project_uuid = p.project_uuid AND d.status = 'ready' AND d.deleted_at IS NULL) AS doc_count,
+                    (SELECT count(*) FROM canvas_boards cb WHERE cb.project_uuid = p.project_uuid) AS project_board_count
+                FROM projects p
+                WHERE p.project_uuid = CAST(:p AS uuid) AND p.deleted_at IS NULL
+                """
+            ),
+            {"p": p_str},
+        )
+    ).mappings().first()
+    if proj_row is None:
+        raise LookupError("Project not found")
+
+    project_name = str(proj_row["project_name"])
+    sess_dict, boards = await _create_canvas_session_with_default_board(
+        session,
+        project_uuid=p_str,
+        project_name=project_name,
+        user_uuid=user_uuid,
+        title=title,
+        visibility=visibility,
+        template_id=template_id,
+        board_title=board_title,
+        diagram_kind=diagram_kind,
+        existing_convo_uuid=existing_convo_uuid,
+        initial_summary=initial_summary,
+        compacted_message_count=compacted_message_count,
+        commit=commit,
+    )
+    return _serialize_session(
+        sess_dict,
+        project_name=project_name,
+        boards=boards,
+        messages=[],
+        graph_node_count=int(proj_row.get("graph_node_count") or 0),
+        doc_count=int(proj_row.get("doc_count") or 0),
+        project_board_count=int(proj_row.get("project_board_count") or 0) + len(boards),
+    )
+
+
+async def _load_session_threads(
+    session: AsyncSession,
+    *,
+    session_uuid: str,
+    primary_convo_uuid: str,
+    user_uuid: str,
+    board_uuid: str | None = None,
+) -> list[dict[str, Any]]:
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    c.convo_uuid,
+                    CAST(:s AS uuid) AS session_uuid,
+                    c.board_uuid,
+                    b.title AS board_title,
+                    c.title,
+                    c.visibility,
+                    (c.convo_uuid = CAST(:primary_c AS uuid)) AS is_primary,
+                    (SELECT count(*) FROM messages m WHERE m.convo_uuid = c.convo_uuid) AS message_count,
+                    c.created_at,
+                    c.updated_at
+                FROM conversations c
+                LEFT JOIN canvas_boards b ON b.board_uuid = c.board_uuid
+                WHERE c.deleted_at IS NULL
+                  AND (c.canvas_session_uuid = CAST(:s AS uuid) OR c.convo_uuid = CAST(:primary_c AS uuid))
+                  AND (c.visibility = 'shared' OR c.created_by = CAST(:u AS uuid))
+                  AND (CAST(:b AS uuid) IS NULL OR c.board_uuid = CAST(:b AS uuid))
+                ORDER BY c.updated_at DESC, c.created_at DESC
+                """
+            ),
+            {
+                "s": str(session_uuid),
+                "primary_c": str(primary_convo_uuid),
+                "u": str(user_uuid),
+                "b": str(board_uuid) if board_uuid else None,
+            },
+        )
+    ).mappings().all()
+    return [_serialize_thread(dict(r), primary_convo_uuid=primary_convo_uuid) for r in rows]
+
+
+async def list_canvas_threads(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    session_uuid: str,
+    user_uuid: str,
+    board_uuid: str | None = None,
+) -> list[dict[str, Any]]:
+    """List visible chat threads attached to a canvas session (optionally filtered to one board)."""
+    sess_row = (
+        await session.execute(
+            text(
+                """
+                SELECT session_uuid, convo_uuid
+                FROM canvas_sessions
+                WHERE project_uuid = CAST(:p AS uuid) AND session_uuid = CAST(:s AS uuid)
+                """
+            ),
+            {"p": str(project_uuid), "s": str(session_uuid)},
+        )
+    ).mappings().first()
+    if sess_row is None:
+        raise LookupError("Canvas session not found")
+    return await _load_session_threads(
+        session,
+        session_uuid=str(sess_row["session_uuid"]),
+        primary_convo_uuid=str(sess_row["convo_uuid"]),
+        user_uuid=str(user_uuid),
+        board_uuid=board_uuid,
+    )
+
+
+async def create_canvas_thread(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+    session_uuid: str | None = None,
+    board_uuid: str | None = None,
+    title: str | None = None,
+    visibility: Literal["shared", "private"] = "shared",
+    initial_summary: str | None = None,
+    compacted_message_count: int = 0,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Create a fresh chat thread inside an existing Canvas session (optionally pinned to one board)."""
+    p_str = str(project_uuid)
+    resolved_session_uuid = str(session_uuid) if session_uuid else None
+    resolved_board_uuid = str(board_uuid) if board_uuid else None
+    board_title: str | None = None
+    board_phase: CanvasPhase | None = None
+
+    if resolved_board_uuid:
+        b_row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT board_uuid, session_uuid, title, phase
+                    FROM canvas_boards
+                    WHERE project_uuid = CAST(:p AS uuid)
+                      AND board_uuid = CAST(:b AS uuid)
+                    """
+                ),
+                {"p": p_str, "b": resolved_board_uuid},
+            )
+        ).mappings().first()
+        if b_row is None:
+            raise LookupError("Canvas board not found")
+        if resolved_session_uuid and str(b_row["session_uuid"]) != resolved_session_uuid:
+            raise ValueError("Board does not belong to the specified canvas session")
+        resolved_session_uuid = str(b_row["session_uuid"])
+        board_title = str(b_row["title"])
+        board_phase = "system_design" if str(b_row["phase"]) == "system_design" else "inception"
+
+    if resolved_session_uuid:
+        sess_row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT cs.session_uuid, cs.convo_uuid
+                    FROM canvas_sessions cs
+                    JOIN conversations c ON c.convo_uuid = cs.convo_uuid
+                    WHERE cs.project_uuid = CAST(:p AS uuid)
+                      AND cs.session_uuid = CAST(:s AS uuid)
+                      AND c.deleted_at IS NULL
+                      AND (c.visibility = 'shared' OR c.created_by = CAST(:u AS uuid))
+                    """
+                ),
+                {"p": p_str, "s": resolved_session_uuid, "u": str(user_uuid)},
+            )
+        ).mappings().first()
+        if sess_row is None:
+            raise LookupError("Canvas session not found")
+    else:
+        sess_row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT cs.session_uuid, cs.convo_uuid
+                    FROM canvas_sessions cs
+                    JOIN conversations c ON c.convo_uuid = cs.convo_uuid
+                    WHERE cs.project_uuid = CAST(:p AS uuid)
+                      AND c.deleted_at IS NULL
+                      AND (c.visibility = 'shared' OR c.created_by = CAST(:u AS uuid))
+                    ORDER BY cs.updated_at DESC, cs.created_at DESC
+                    LIMIT 1
+                    """
+                ),
+                {"p": p_str, "u": str(user_uuid)},
+            )
+        ).mappings().first()
+        if sess_row is None:
+            raise LookupError("Canvas session not found")
+        resolved_session_uuid = str(sess_row["session_uuid"])
+
+    existing_threads = await _load_session_threads(
+        session,
+        session_uuid=resolved_session_uuid,
+        primary_convo_uuid=str(sess_row["convo_uuid"]),
+        user_uuid=str(user_uuid),
+        board_uuid=resolved_board_uuid,
+    )
+    clean_title = (title or "").strip()[:120]
+    if not clean_title:
+        next_num = len(existing_threads) + 1
+        if board_title:
+            clean_title = f"{board_title} — Chat {next_num}"[:120]
+        else:
+            clean_title = f"Canvas Chat {next_num}"[:120]
+
+    new_convo_uuid = str(uuid.uuid4())
+    clean_summary = initial_summary.strip() if initial_summary and initial_summary.strip() else None
+    if clean_summary is not None:
+        await session.execute(
+            text(
+                """
+                INSERT INTO conversations (
+                    convo_uuid, project_uuid, created_by, title, visibility, kind,
+                    canvas_session_uuid, board_uuid, summary, compacted_message_count, compacted_at
+                )
+                VALUES (
+                    CAST(:c AS uuid), CAST(:p AS uuid), CAST(:u AS uuid), :t, :v, 'canvas',
+                    CAST(:s AS uuid), CAST(:b AS uuid), :sum, :cnt, now()
+                )
+                """
+            ),
+            {
+                "c": new_convo_uuid,
+                "p": p_str,
+                "u": str(user_uuid),
+                "t": clean_title,
+                "v": visibility,
+                "s": resolved_session_uuid,
+                "b": resolved_board_uuid,
+                "sum": clean_summary,
+                "cnt": max(0, int(compacted_message_count)),
+            },
+        )
+    else:
+        await session.execute(
+            text(
+                """
+                INSERT INTO conversations (
+                    convo_uuid, project_uuid, created_by, title, visibility, kind,
+                    canvas_session_uuid, board_uuid
+                )
+                VALUES (
+                    CAST(:c AS uuid), CAST(:p AS uuid), CAST(:u AS uuid), :t, :v, 'canvas',
+                    CAST(:s AS uuid), CAST(:b AS uuid)
+                )
+                """
+            ),
+            {
+                "c": new_convo_uuid,
+                "p": p_str,
+                "u": str(user_uuid),
+                "t": clean_title,
+                "v": visibility,
+                "s": resolved_session_uuid,
+                "b": resolved_board_uuid,
+            },
+        )
+
+    if resolved_board_uuid and board_phase:
+        await session.execute(
+            text(
+                """
+                UPDATE canvas_sessions
+                SET active_board_uuid = CAST(:b AS uuid), phase = :phase, updated_at = now()
+                WHERE session_uuid = CAST(:s AS uuid)
+                """
+            ),
+            {"b": resolved_board_uuid, "phase": board_phase, "s": resolved_session_uuid},
+        )
+    else:
+        await session.execute(
+            text("UPDATE canvas_sessions SET updated_at = now() WHERE session_uuid = CAST(:s AS uuid)"),
+            {"s": resolved_session_uuid},
+        )
+
+    if commit:
+        await session.commit()
+
+    return await get_or_create_canvas_session(
+        session,
+        project_uuid=p_str,
+        user_uuid=str(user_uuid),
+        session_uuid=resolved_session_uuid,
+        convo_uuid=new_convo_uuid,
+        include_all_scenes=False,
+    )
+
+
+async def delete_canvas_thread(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    convo_uuid: str,
+    user_uuid: str,
+) -> dict[str, Any]:
+    """Soft-delete a canvas chat thread while preserving at least one thread on the session."""
+    p_str = str(project_uuid)
+    c_str = str(convo_uuid)
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    c.convo_uuid,
+                    c.visibility,
+                    c.created_by,
+                    COALESCE(c.canvas_session_uuid, cs.session_uuid) AS session_uuid,
+                    cs_primary.convo_uuid AS primary_convo_uuid
+                FROM conversations c
+                LEFT JOIN canvas_sessions cs ON cs.convo_uuid = c.convo_uuid
+                LEFT JOIN canvas_sessions cs_primary
+                    ON cs_primary.session_uuid = COALESCE(c.canvas_session_uuid, cs.session_uuid)
+                WHERE c.convo_uuid = CAST(:c AS uuid)
+                  AND c.project_uuid = CAST(:p AS uuid)
+                  AND c.deleted_at IS NULL
+                """
+            ),
+            {"c": c_str, "p": p_str},
+        )
+    ).mappings().first()
+    if row is None or row.get("session_uuid") is None:
+        raise LookupError("Canvas thread not found")
+    if row["visibility"] == "private" and str(row["created_by"]) != str(user_uuid):
+        raise PermissionError("Private conversation belongs to another user")
+
+    sess_uuid = str(row["session_uuid"])
+    primary_c = str(row["primary_convo_uuid"])
+    all_threads = await _load_session_threads(
+        session,
+        session_uuid=sess_uuid,
+        primary_convo_uuid=primary_c,
+        user_uuid=str(user_uuid),
+    )
+    remaining = [t for t in all_threads if t["convo_uuid"] != c_str]
+    if not remaining:
+        raise ValueError("Cannot delete the only remaining chat thread in a canvas session")
+
+    next_convo_uuid = remaining[0]["convo_uuid"]
+    await session.execute(
+        text("UPDATE conversations SET deleted_at = now(), updated_at = now() WHERE convo_uuid = CAST(:c AS uuid)"),
+        {"c": c_str},
+    )
+    if primary_c == c_str:
+        await session.execute(
+            text(
+                """
+                UPDATE canvas_sessions
+                SET convo_uuid = CAST(:next_c AS uuid), updated_at = now()
+                WHERE session_uuid = CAST(:s AS uuid)
+                """
+            ),
+            {"next_c": next_convo_uuid, "s": sess_uuid},
+        )
+    await session.commit()
+    return {
+        "deleted": True,
+        "convo_uuid": c_str,
+        "session_uuid": sess_uuid,
+        "next_convo_uuid": next_convo_uuid,
+    }
+
+
 async def get_or_create_canvas_session(
     session: AsyncSession,
     *,
     project_uuid: str,
     user_uuid: str,
+    convo_uuid: str | None = None,
+    session_uuid: str | None = None,
+    include_all_scenes: bool = True,
 ) -> dict[str, Any]:
-    """Load an existing canvas session for `project_uuid` in a single DB round-trip, or initialize one automatically."""
+    """Load an existing canvas session for `project_uuid` (optionally scoped by `session_uuid` or `convo_uuid`),
+    or initialize one automatically if none exists yet."""
     p_str = str(project_uuid)
+    s_filter = str(session_uuid) if session_uuid else None
+    c_filter = str(convo_uuid) if convo_uuid else None
     bundle = (
         await session.execute(
             text(
@@ -417,12 +1265,23 @@ async def get_or_create_canvas_session(
                     cs.session_uuid,
                     cs.project_uuid,
                     cs.convo_uuid,
+                    COALESCE(c.convo_uuid, cs.convo_uuid) AS active_convo_uuid,
+                    c.board_uuid AS thread_board_uuid,
+                    c.visibility AS convo_visibility,
                     cs.phase,
                     cs.active_board_uuid,
                     cs.state_json,
                     cs.created_at,
                     cs.updated_at,
+                    c.title AS convo_title,
+                    c.summary AS convo_summary,
+                    c.compacted_through_created_at,
+                    c.compacted_message_count,
+                    c.compacted_at,
+                    (SELECT count(*) FROM messages m_tot WHERE m_tot.convo_uuid = COALESCE(c.convo_uuid, cs.convo_uuid)) AS total_message_count,
                     (SELECT count(*) FROM nodes n WHERE n.project_uuid = p.project_uuid) AS graph_node_count,
+                    (SELECT count(*) FROM documents d WHERE d.project_uuid = p.project_uuid AND d.status = 'ready' AND d.deleted_at IS NULL) AS doc_count,
+                    (SELECT count(*) FROM canvas_boards cb_all WHERE cb_all.project_uuid = p.project_uuid) AS project_board_count,
                     coalesce(
                         (
                             SELECT jsonb_agg(
@@ -434,8 +1293,15 @@ async def get_or_create_canvas_session(
                                     'title', b.title,
                                     'diagram_kind', b.diagram_kind,
                                     'ordinal', b.ordinal,
-                                    'scene_json', b.scene_json,
+                                    'scene_json', CASE
+                                        WHEN :all_scenes OR b.board_uuid = COALESCE(c.board_uuid, cs.active_board_uuid) THEN b.scene_json
+                                        ELSE NULL
+                                    END,
                                     'semantic_index_json', b.semantic_index_json,
+                                    'thumbnail_svg', b.thumbnail_svg,
+                                    'memory_summary', b.memory_summary,
+                                    'user_memory_notes', b.user_memory_notes,
+                                    'memory_updated_at', b.memory_updated_at,
                                     'revision', b.revision,
                                     'created_at', b.created_at,
                                     'updated_at', b.updated_at
@@ -447,6 +1313,31 @@ async def get_or_create_canvas_session(
                         ),
                         '[]'::jsonb
                     ) AS boards_json,
+                    coalesce(
+                        (
+                            SELECT jsonb_agg(
+                                jsonb_build_object(
+                                    'convo_uuid', ct.convo_uuid,
+                                    'session_uuid', cs.session_uuid,
+                                    'board_uuid', ct.board_uuid,
+                                    'board_title', cb_t.title,
+                                    'title', ct.title,
+                                    'visibility', ct.visibility,
+                                    'is_primary', (ct.convo_uuid = cs.convo_uuid),
+                                    'message_count', (SELECT count(*) FROM messages m_t WHERE m_t.convo_uuid = ct.convo_uuid),
+                                    'created_at', ct.created_at,
+                                    'updated_at', ct.updated_at
+                                )
+                                ORDER BY ct.updated_at DESC, ct.created_at DESC
+                            )
+                            FROM conversations ct
+                            LEFT JOIN canvas_boards cb_t ON cb_t.board_uuid = ct.board_uuid
+                            WHERE ct.deleted_at IS NULL
+                              AND (ct.canvas_session_uuid = cs.session_uuid OR ct.convo_uuid = cs.convo_uuid)
+                              AND (ct.visibility = 'shared' OR ct.created_by = CAST(:u AS uuid))
+                        ),
+                        '[]'::jsonb
+                    ) AS threads_json,
                     coalesce(
                         (
                             SELECT jsonb_agg(
@@ -470,19 +1361,63 @@ async def get_or_create_canvas_session(
                                 SELECT message_uuid, convo_uuid, user_uuid, content, type, status, mode, model,
                                        input_tokens, output_tokens, error, created_at
                                 FROM messages
-                                WHERE convo_uuid = cs.convo_uuid
-                                ORDER BY created_at ASC
+                                WHERE convo_uuid = COALESCE(c.convo_uuid, cs.convo_uuid)
+                                ORDER BY created_at DESC
                                 LIMIT 100
                             ) m
                         ),
                         '[]'::jsonb
                     ) AS messages_json
                 FROM projects p
-                LEFT JOIN canvas_sessions cs ON cs.project_uuid = p.project_uuid
+                LEFT JOIN LATERAL (
+                    SELECT cs_in.*
+                    FROM canvas_sessions cs_in
+                    JOIN conversations c_in ON c_in.convo_uuid = cs_in.convo_uuid
+                    WHERE cs_in.project_uuid = p.project_uuid
+                      AND c_in.deleted_at IS NULL
+                      AND (c_in.visibility = 'shared' OR c_in.created_by = CAST(:u AS uuid))
+                      AND (CAST(:s_id AS uuid) IS NULL OR cs_in.session_uuid = CAST(:s_id AS uuid))
+                      AND (
+                          CAST(:c_id AS uuid) IS NULL
+                          OR cs_in.convo_uuid = CAST(:c_id AS uuid)
+                          OR EXISTS (
+                              SELECT 1
+                              FROM conversations c_t
+                              WHERE c_t.convo_uuid = CAST(:c_id AS uuid)
+                                AND c_t.canvas_session_uuid = cs_in.session_uuid
+                                AND c_t.deleted_at IS NULL
+                                AND (c_t.visibility = 'shared' OR c_t.created_by = CAST(:u AS uuid))
+                          )
+                      )
+                    ORDER BY cs_in.updated_at DESC, cs_in.created_at DESC
+                    LIMIT 1
+                ) cs ON TRUE
+                LEFT JOIN LATERAL (
+                    SELECT c_act.*
+                    FROM conversations c_act
+                    WHERE cs.session_uuid IS NOT NULL
+                      AND c_act.deleted_at IS NULL
+                      AND (c_act.visibility = 'shared' OR c_act.created_by = CAST(:u AS uuid))
+                      AND (
+                          (
+                              CAST(:c_id AS uuid) IS NOT NULL
+                              AND c_act.convo_uuid = CAST(:c_id AS uuid)
+                              AND (c_act.canvas_session_uuid = cs.session_uuid OR c_act.convo_uuid = cs.convo_uuid)
+                          )
+                          OR (CAST(:c_id AS uuid) IS NULL AND c_act.convo_uuid = cs.convo_uuid)
+                      )
+                    LIMIT 1
+                ) c ON TRUE
                 WHERE p.project_uuid = :p AND p.deleted_at IS NULL
                 """
             ),
-            {"p": p_str},
+            {
+                "p": p_str,
+                "u": str(user_uuid),
+                "s_id": s_filter,
+                "c_id": c_filter,
+                "all_scenes": bool(include_all_scenes),
+            },
         )
     ).mappings().first()
 
@@ -491,22 +1426,74 @@ async def get_or_create_canvas_session(
 
     project_name = str(bundle["project_name"])
     node_count = int(bundle.get("graph_node_count") or 0)
+    doc_count = int(bundle.get("doc_count") or 0)
+    proj_board_count = int(bundle.get("project_board_count") or 0)
 
+    threads: list[dict[str, Any]] | None = None
     if bundle.get("session_uuid") is None:
-        sess_dict, board = await _create_canvas_session_with_default_board(
-            session,
-            project_uuid=p_str,
-            project_name=project_name,
-            user_uuid=user_uuid,
-        )
-        boards = [board]
-        messages: list[dict[str, Any]] = []
+        if s_filter is not None:
+            raise LookupError("Canvas session not found")
+        if c_filter is not None:
+            c_row = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT convo_uuid, title, visibility, created_by
+                        FROM conversations
+                        WHERE convo_uuid = CAST(:c AS uuid)
+                          AND project_uuid = CAST(:p AS uuid)
+                          AND deleted_at IS NULL
+                        """
+                    ),
+                    {"c": c_filter, "p": p_str},
+                )
+            ).mappings().first()
+            if c_row is None:
+                raise LookupError("Canvas conversation not found")
+            if c_row["visibility"] == "private" and str(c_row["created_by"]) != str(user_uuid):
+                raise PermissionError("Private conversation belongs to another user")
+            sess_dict, boards = await _create_canvas_session_with_default_board(
+                session,
+                project_uuid=p_str,
+                project_name=project_name,
+                user_uuid=user_uuid,
+                title=str(c_row.get("title") or "") or None,
+                existing_convo_uuid=c_filter,
+            )
+            messages: list[dict[str, Any]] = []
+            proj_board_count += len(boards)
+        else:
+            sess_dict, boards = await _create_canvas_session_with_default_board(
+                session,
+                project_uuid=p_str,
+                project_name=project_name,
+                user_uuid=user_uuid,
+            )
+            messages = []
+            proj_board_count += len(boards)
     else:
         sess_dict = dict(bundle)
         raw_boards = bundle.get("boards_json") or []
         if isinstance(raw_boards, str):
             raw_boards = json.loads(raw_boards)
-        boards = [_serialize_board(dict(r)) for r in raw_boards]
+        thread_board = str(sess_dict["thread_board_uuid"]) if sess_dict.get("thread_board_uuid") else None
+        active_b_id = (
+            thread_board
+            if (c_filter and thread_board and any(str(r.get("board_uuid") or "") == thread_board for r in raw_boards))
+            else (str(sess_dict["active_board_uuid"]) if sess_dict.get("active_board_uuid") else None)
+        )
+        if active_b_id:
+            sess_dict["active_board_uuid"] = active_b_id
+            matched_b = next((r for r in raw_boards if str(r.get("board_uuid") or "") == active_b_id), None)
+            if matched_b and matched_b.get("phase"):
+                sess_dict["phase"] = str(matched_b["phase"])
+        boards = [
+            _serialize_board(
+                dict(r),
+                include_scene=bool(include_all_scenes or str(r.get("board_uuid") or "") == active_b_id),
+            )
+            for r in raw_boards
+        ]
         if not boards:
             board = await _insert_board(
                 session,
@@ -518,6 +1505,7 @@ async def get_or_create_canvas_session(
                 ordinal=0,
             )
             boards = [board]
+            proj_board_count += 1
             await session.execute(
                 text("UPDATE canvas_sessions SET active_board_uuid = :b WHERE session_uuid = :s"),
                 {"b": board["board_uuid"], "s": str(sess_dict["session_uuid"])},
@@ -528,6 +1516,11 @@ async def get_or_create_canvas_session(
         if isinstance(raw_messages, str):
             raw_messages = json.loads(raw_messages)
         messages = [_serialize_message(dict(r)) for r in raw_messages]
+        raw_threads = bundle.get("threads_json") or []
+        if isinstance(raw_threads, str):
+            raw_threads = json.loads(raw_threads)
+        primary_convo = str(sess_dict.get("convo_uuid") or "")
+        threads = [_serialize_thread(dict(t), primary_convo_uuid=primary_convo) for t in raw_threads]
 
     return _serialize_session(
         sess_dict,
@@ -535,7 +1528,36 @@ async def get_or_create_canvas_session(
         boards=boards,
         messages=messages,
         graph_node_count=node_count,
+        doc_count=doc_count,
+        project_board_count=proj_board_count,
+        threads=threads,
     )
+
+
+async def get_board_detail(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    board_uuid: str,
+) -> dict[str, Any]:
+    """Fetch a single board with its full `scene_json` + `semantic_index_json` (for on-demand lazy hydration)."""
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
+                       ordinal, scene_json, semantic_index_json, thumbnail_svg,
+                       memory_summary, user_memory_notes, memory_updated_at, revision, created_at, updated_at
+                FROM canvas_boards
+                WHERE project_uuid = CAST(:p AS uuid) AND board_uuid = CAST(:b AS uuid)
+                """
+            ),
+            {"p": str(project_uuid), "b": str(board_uuid)},
+        )
+    ).mappings().first()
+    if row is None:
+        raise LookupError("Canvas board not found")
+    return _serialize_board(dict(row), include_scene=True)
 
 
 async def create_board(
@@ -546,9 +1568,22 @@ async def create_board(
     phase: CanvasPhase,
     title: str,
     diagram_kind: DiagramKind,
+    session_uuid: str | None = None,
+    convo_uuid: str | None = None,
 ) -> dict[str, Any]:
     sess = await get_or_create_canvas_session(
-        session, project_uuid=project_uuid, user_uuid=user_uuid
+        session,
+        project_uuid=project_uuid,
+        user_uuid=user_uuid,
+        session_uuid=session_uuid,
+        convo_uuid=convo_uuid,
+        include_all_scenes=False,
+    )
+    await _assert_board_limits(
+        session,
+        project_uuid=str(project_uuid),
+        session_uuid=sess["session_uuid"],
+        adding=1,
     )
     same_phase = [b for b in sess["boards"] if b["phase"] == phase]
     board = await _insert_board(
@@ -574,6 +1609,287 @@ async def create_board(
     return board
 
 
+async def create_boards_batch(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+    boards_spec: list[dict[str, Any]],
+    session_uuid: str | None = None,
+    convo_uuid: str | None = None,
+) -> dict[str, Any]:
+    """Create 1..N (up to `canvas_max_batch_create_boards`) boards at once in a Canvas session."""
+    if not boards_spec:
+        raise ValueError("Provide at least one board or a starter template")
+    sess = await get_or_create_canvas_session(
+        session,
+        project_uuid=project_uuid,
+        user_uuid=user_uuid,
+        session_uuid=session_uuid,
+        convo_uuid=convo_uuid,
+        include_all_scenes=False,
+    )
+    await _assert_board_limits(
+        session,
+        project_uuid=str(project_uuid),
+        session_uuid=sess["session_uuid"],
+        adding=len(boards_spec),
+    )
+    phase_ordinals: dict[str, int] = {}
+    for existing_b in sess["boards"]:
+        p = str(existing_b.get("phase") or "inception")
+        phase_ordinals[p] = phase_ordinals.get(p, 0) + 1
+
+    created: list[dict[str, Any]] = []
+    for spec in boards_spec:
+        b_phase: CanvasPhase = "system_design" if spec.get("phase") == "system_design" else "inception"
+        b_kind: DiagramKind = spec.get("diagram_kind", "flowchart")
+        ord_val = phase_ordinals.get(b_phase, 0)
+        phase_ordinals[b_phase] = ord_val + 1
+        created.append(
+            await _insert_board(
+                session,
+                session_uuid=sess["session_uuid"],
+                project_uuid=str(project_uuid),
+                phase=b_phase,
+                title=str(spec.get("title") or "Untitled Board"),
+                diagram_kind=b_kind,
+                ordinal=ord_val,
+            )
+        )
+
+    first = created[0]
+    await session.execute(
+        text(
+            """
+            UPDATE canvas_sessions
+            SET active_board_uuid = :b, phase = :phase, updated_at = now()
+            WHERE session_uuid = :s
+            """
+        ),
+        {"b": first["board_uuid"], "phase": first["phase"], "s": sess["session_uuid"]},
+    )
+    await session.commit()
+    return {
+        "session_uuid": sess["session_uuid"],
+        "convo_uuid": sess["convo_uuid"],
+        "active_board_uuid": first["board_uuid"],
+        "boards": created,
+    }
+
+
+async def duplicate_board(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    board_uuid: str,
+    user_uuid: str,
+    new_title: str | None = None,
+) -> dict[str, Any]:
+    """Duplicate an existing Canvas board within its session (respecting board limits)."""
+    _ = user_uuid
+    existing = (
+        await session.execute(
+            text(
+                """
+                SELECT board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
+                       ordinal, scene_json, semantic_index_json, thumbnail_svg, memory_summary, user_memory_notes
+                FROM canvas_boards
+                WHERE project_uuid = CAST(:p AS uuid) AND board_uuid = CAST(:b AS uuid)
+                """
+            ),
+            {"p": str(project_uuid), "b": str(board_uuid)},
+        )
+    ).mappings().first()
+    if existing is None:
+        raise LookupError("Canvas board not found")
+
+    sess_id = str(existing["session_uuid"])
+    await _assert_board_limits(
+        session,
+        project_uuid=str(project_uuid),
+        session_uuid=sess_id,
+        adding=1,
+    )
+    ord_row = (
+        await session.execute(
+            text(
+                """
+                SELECT COALESCE(MAX(ordinal), -1) + 1 AS next_ord
+                FROM canvas_boards
+                WHERE session_uuid = CAST(:s AS uuid) AND phase = :phase
+                """
+            ),
+            {"s": sess_id, "phase": existing["phase"]},
+        )
+    ).mappings().first()
+    next_ord = int(ord_row["next_ord"]) if ord_row and ord_row.get("next_ord") is not None else 0
+    copy_title = (new_title or "").strip()[:100] or f"{str(existing['title'])[:88]} (Copy)"
+    sem = _parse_json_obj(existing.get("semantic_index_json"), _default_semantic_index())
+    scene = _sanitize_scene_json(existing.get("scene_json"))
+    dup = await _insert_board(
+        session,
+        session_uuid=sess_id,
+        project_uuid=str(project_uuid),
+        phase=existing["phase"],
+        title=copy_title,
+        diagram_kind=existing["diagram_kind"],
+        ordinal=next_ord,
+        semantic_index=sem,
+        scene_json=scene,
+        memory_summary=str(existing.get("memory_summary") or ""),
+        user_memory_notes=str(existing.get("user_memory_notes") or ""),
+    )
+    await session.execute(
+        text("UPDATE canvas_sessions SET updated_at = now() WHERE session_uuid = CAST(:s AS uuid)"),
+        {"s": sess_id},
+    )
+    await session.commit()
+    return dup
+
+
+async def list_boards_dashboard(
+    session: AsyncSession,
+    *,
+    user_uuid: str,
+    project_uuid: str | None = None,
+    session_uuid: str | None = None,
+    diagram_kind: str | None = None,
+    search: str | None = None,
+    sort: Literal["updated_desc", "created_desc", "title_asc"] = "updated_desc",
+    limit: int = 120,
+) -> dict[str, Any]:
+    """Canva-style lightweight Boards Dashboard query (omits heavy `scene_json`, includes SVG thumbnails)."""
+    order_clause = {
+        "updated_desc": "b.updated_at DESC, b.created_at DESC",
+        "created_desc": "b.created_at DESC",
+        "title_asc": "LOWER(b.title) ASC, b.updated_at DESC",
+    }.get(sort, "b.updated_at DESC, b.created_at DESC")
+
+    clean_search = (search or "").strip()
+    search_like = f"%{clean_search}%" if clean_search else None
+    clean_kind = (
+        diagram_kind
+        if diagram_kind in ("flowchart", "dfd", "uml", "architecture", "deployment", "freeform")
+        else None
+    )
+    clamped_limit = max(1, min(int(limit or 120), 250))
+
+    rows = (
+        await session.execute(
+            text(
+                f"""
+                SELECT
+                    b.board_uuid,
+                    b.session_uuid,
+                    b.project_uuid,
+                    p.name AS project_name,
+                    cs.convo_uuid,
+                    c.title AS conversation_title,
+                    pm.role AS project_role,
+                    b.phase,
+                    b.title,
+                    b.diagram_kind,
+                    b.ordinal,
+                    b.revision,
+                    b.thumbnail_svg,
+                    CASE WHEN b.thumbnail_svg IS NULL THEN b.semantic_index_json ELSE NULL END AS fallback_sem,
+                    COALESCE(jsonb_array_length(b.semantic_index_json->'nodes'), 0) AS node_count,
+                    COALESCE(jsonb_array_length(b.semantic_index_json->'edges'), 0) AS edge_count,
+                    COALESCE(jsonb_array_length(b.semantic_index_json->'frames'), 0) AS frame_count,
+                    (
+                        SELECT count(*)
+                        FROM conversations ct
+                        WHERE ct.deleted_at IS NULL
+                          AND (ct.visibility = 'shared' OR ct.created_by = CAST(:u AS uuid))
+                          AND (
+                              ct.board_uuid = b.board_uuid
+                              OR (ct.canvas_session_uuid = b.session_uuid AND ct.board_uuid IS NULL)
+                              OR ct.convo_uuid = cs.convo_uuid
+                          )
+                    ) AS thread_count,
+                    b.created_at,
+                    b.updated_at
+                FROM canvas_boards b
+                JOIN canvas_sessions cs ON cs.session_uuid = b.session_uuid
+                JOIN conversations c ON c.convo_uuid = cs.convo_uuid
+                JOIN projects p ON p.project_uuid = b.project_uuid
+                JOIN project_members pm ON pm.project_uuid = p.project_uuid AND pm.user_uuid = CAST(:u AS uuid)
+                WHERE p.deleted_at IS NULL
+                  AND c.deleted_at IS NULL
+                  AND (c.visibility = 'shared' OR c.created_by = CAST(:u AS uuid))
+                  AND (CAST(:p AS uuid) IS NULL OR b.project_uuid = CAST(:p AS uuid))
+                  AND (CAST(:s AS uuid) IS NULL OR b.session_uuid = CAST(:s AS uuid))
+                  AND (CAST(:kind AS text) IS NULL OR b.diagram_kind = CAST(:kind AS text))
+                  AND (
+                      CAST(:q AS text) IS NULL
+                      OR b.title ILIKE CAST(:q AS text)
+                      OR p.name ILIKE CAST(:q AS text)
+                      OR c.title ILIKE CAST(:q AS text)
+                      OR b.semantic_index_json::text ILIKE CAST(:q AS text)
+                  )
+                ORDER BY {order_clause}
+                LIMIT :lim
+                """
+            ),
+            {
+                "u": str(user_uuid),
+                "p": str(project_uuid) if project_uuid else None,
+                "s": str(session_uuid) if session_uuid else None,
+                "kind": clean_kind,
+                "q": search_like,
+                "lim": clamped_limit,
+            },
+        )
+    ).mappings().all()
+
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        raw_thumb = r.get("thumbnail_svg")
+        if isinstance(raw_thumb, str) and raw_thumb.strip().startswith("<svg"):
+            thumb = raw_thumb
+        else:
+            fallback_sem = _parse_json_obj(r.get("fallback_sem"), _default_semantic_index())
+            thumb = render_board_thumbnail_svg(
+                fallback_sem,
+                diagram_kind=str(r.get("diagram_kind") or "flowchart"),
+                title=str(r.get("title") or ""),
+            )
+        items.append(
+            {
+                "board_uuid": str(r["board_uuid"]),
+                "session_uuid": str(r["session_uuid"]),
+                "project_uuid": str(r["project_uuid"]),
+                "project_name": str(r.get("project_name") or "Workspace"),
+                "convo_uuid": str(r["convo_uuid"]),
+                "conversation_title": str(r.get("conversation_title") or "Discovery Canvas"),
+                "project_role": str(r.get("project_role") or "view"),
+                "phase": str(r["phase"]),
+                "title": str(r["title"]),
+                "diagram_kind": str(r["diagram_kind"]),
+                "ordinal": int(r.get("ordinal") or 0),
+                "revision": int(r.get("revision") or 1),
+                "node_count": int(r.get("node_count") or 0),
+                "edge_count": int(r.get("edge_count") or 0),
+                "frame_count": int(r.get("frame_count") or 0),
+                "thread_count": max(1, int(r.get("thread_count") or 1)),
+                "thumbnail_svg": thumb,
+                "created_at": _iso_or_none(r.get("created_at")),
+                "updated_at": _iso_or_none(r.get("updated_at")),
+            }
+        )
+
+    return {
+        "boards": items,
+        "total": len(items),
+        "limits": {
+            "max_per_session": int(settings.canvas_max_boards_per_session),
+            "max_per_project": int(settings.canvas_max_boards_per_project),
+            "max_batch": int(settings.canvas_max_batch_create_boards),
+        },
+    }
+
+
 async def save_board_scene(
     session: AsyncSession,
     *,
@@ -586,7 +1902,8 @@ async def save_board_scene(
             text(
                 """
                 SELECT board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
-                       ordinal, scene_json, semantic_index_json, revision, created_at, updated_at
+                       ordinal, scene_json, semantic_index_json, memory_summary, user_memory_notes,
+                       memory_updated_at, revision, created_at, updated_at
                 FROM canvas_boards
                 WHERE project_uuid = :p AND board_uuid = :b
                 """
@@ -614,10 +1931,26 @@ async def save_board_scene(
         if body.semantic_index_json is not None
         else _parse_json_obj(existing["semantic_index_json"], _default_semantic_index())
     )
+    memory_changed = body.memory_summary is not None or body.user_memory_notes is not None
+    next_memory = (
+        body.memory_summary.strip()[:2000]
+        if body.memory_summary is not None
+        else str(existing.get("memory_summary") or "")
+    )
+    next_user_memory = (
+        body.user_memory_notes.strip()[:2000]
+        if body.user_memory_notes is not None
+        else str(existing.get("user_memory_notes") or "")
+    )
     if next_sem.get("nodes"):
         next_sem["mermaid"] = semantic_index_to_mermaid(next_sem)
     elif "mermaid" not in next_sem:
         next_sem["mermaid"] = ""
+    next_thumb = render_board_thumbnail_svg(
+        next_sem,
+        diagram_kind=str(existing.get("diagram_kind") or "flowchart"),
+        title=next_title,
+    )
 
     updated = (
         await session.execute(
@@ -627,11 +1960,16 @@ async def save_board_scene(
                 SET title = :title,
                     scene_json = CAST(:scene AS jsonb),
                     semantic_index_json = CAST(:sem AS jsonb),
+                    thumbnail_svg = :thumb,
+                    memory_summary = :mem,
+                    user_memory_notes = :user_mem,
+                    memory_updated_at = CASE WHEN :mem_changed THEN now() ELSE memory_updated_at END,
                     revision = revision + 1,
                     updated_at = now()
                 WHERE project_uuid = :p AND board_uuid = :b
                 RETURNING board_uuid, session_uuid, project_uuid, phase, title, diagram_kind,
-                          ordinal, scene_json, semantic_index_json, revision, created_at, updated_at
+                          ordinal, scene_json, semantic_index_json, thumbnail_svg,
+                          memory_summary, user_memory_notes, memory_updated_at, revision, created_at, updated_at
                 """
             ),
             {
@@ -640,11 +1978,51 @@ async def save_board_scene(
                 "title": next_title,
                 "scene": json.dumps(next_scene),
                 "sem": json.dumps(next_sem),
+                "thumb": next_thumb,
+                "mem": next_memory,
+                "user_mem": next_user_memory,
+                "mem_changed": memory_changed,
             },
         )
     ).mappings().one()
     await session.commit()
     return _serialize_board(dict(updated))
+
+
+async def update_board_memory(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    board_uuid: str,
+    memory_summary: str,
+    commit: bool = False,
+) -> dict[str, Any] | None:
+    """Persist a concise rolling memory brief on a single canvas board without bumping scene revision."""
+    clean_mem = (memory_summary or "").strip()[:2000]
+    row = (
+        await session.execute(
+            text(
+                """
+                UPDATE canvas_boards
+                SET memory_summary = :mem,
+                    memory_updated_at = now(),
+                    updated_at = now()
+                WHERE project_uuid = CAST(:p AS uuid) AND board_uuid = CAST(:b AS uuid)
+                RETURNING board_uuid, memory_summary, memory_updated_at
+                """
+            ),
+            {"p": str(project_uuid), "b": str(board_uuid), "mem": clean_mem},
+        )
+    ).mappings().first()
+    if commit:
+        await session.commit()
+    if row is None:
+        return None
+    return {
+        "board_uuid": str(row["board_uuid"]),
+        "memory_summary": str(row.get("memory_summary") or ""),
+        "memory_updated_at": _iso_or_none(row.get("memory_updated_at")),
+    }
 
 
 async def delete_board(
@@ -706,7 +2084,11 @@ async def apply_canvas_action(
 ) -> dict[str, Any]:
     """Handle phase switching, board switching, Adopt/Skip card actions, and feature status updates."""
     sess = await get_or_create_canvas_session(
-        session, project_uuid=project_uuid, user_uuid=user_uuid
+        session,
+        project_uuid=project_uuid,
+        user_uuid=user_uuid,
+        session_uuid=req.session_uuid,
+        convo_uuid=req.convo_uuid,
     )
     session_uuid = sess["session_uuid"]
     state = dict(sess["state"])
@@ -720,7 +2102,6 @@ async def apply_canvas_action(
         if not req.phase:
             raise ValueError("phase is required for switch_phase")
         phase = req.phase
-        state["pending_questions"] = []
         phase_boards = [b for b in boards if b["phase"] == phase]
         if not phase_boards:
             default_title = "System Architecture" if phase == "system_design" else "User Journey"
@@ -785,7 +2166,15 @@ async def apply_canvas_action(
         state["features"] = features
 
     elif req.action == "dismiss_questions":
-        state["pending_questions"] = []
+        if req.question_ids:
+            drop_ids = {str(x).strip() for x in req.question_ids if str(x).strip()}
+            state["pending_questions"] = [
+                q
+                for q in (state.get("pending_questions") or [])
+                if isinstance(q, dict) and str(q.get("id") or "") not in drop_ids
+            ]
+        else:
+            state["pending_questions"] = []
 
     await session.execute(
         text(
@@ -832,88 +2221,32 @@ class CanvasRevisionConflictError(RuntimeError):
     """Raised when a board save specifies a stale optimistic revision."""
 
 
-_BOARD_NODE_KIND_TO_GRAPH_TYPE: dict[str, str] = {
-    "actor": "ExternalEntity",
-    "external": "ExternalEntity",
-    "process": "Module",
-    "module": "Module",
-    "decision": "Decision",
-    "store": "DataStore",
-    "runtime": "Runtime",
-}
-
-
 async def sync_canvas_session_to_graph(
     session: AsyncSession,
     *,
     project_uuid: str,
     user_uuid: str,
+    session_uuid: str | None = None,
+    convo_uuid: str | None = None,
 ) -> dict[str, Any]:
-    """Manually commit staged canvas graph updates (or current board/dossier state) to the Knowledge Graph."""
+    """Manually commit staged canvas graph updates to the Knowledge Graph."""
     sess = await get_or_create_canvas_session(
-        session, project_uuid=str(project_uuid), user_uuid=str(user_uuid)
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user_uuid),
+        session_uuid=session_uuid,
+        convo_uuid=convo_uuid,
     )
-    session_uuid = sess["session_uuid"]
+    resolved_session_uuid = str(sess["session_uuid"])
     state: dict[str, Any] = dict(sess.get("state") or {})
     pending = state.get("pending_graph_updates")
     pending_nodes = [dict(n) for n in (pending.get("nodes") or []) if isinstance(n, dict)] if isinstance(pending, dict) else []
     pending_edges = [dict(e) for e in (pending.get("edges") or []) if isinstance(e, dict)] if isinstance(pending, dict) else []
     last_msg_uuid = pending.get("last_message_uuid") if isinstance(pending, dict) else None
 
-    # Fallback: if no staged deltas exist yet (e.g. user edited the board directly), derive nodes/edges
-    # from the active board's semantic_index + agreed dossier features so the button always works cleanly.
     if not pending_nodes and not pending_edges:
-        boards = list(sess.get("boards") or [])
-        active_board = next((b for b in boards if b.get("board_uuid") == sess.get("active_board_uuid")), None) or (
-            boards[0] if boards else None
-        )
-        id_to_label: dict[str, str] = {}
-        if active_board:
-            sem = active_board.get("semantic_index_json") or {}
-            for bn in sem.get("nodes") or []:
-                if not isinstance(bn, dict):
-                    continue
-                lbl = str(bn.get("label") or "").strip()
-                nid = str(bn.get("id") or "").strip()
-                if not lbl:
-                    continue
-                if nid:
-                    id_to_label[nid] = lbl
-                gtype = _BOARD_NODE_KIND_TO_GRAPH_TYPE.get(str(bn.get("kind") or "module").lower(), "Module")
-                pending_nodes.append(
-                    {
-                        "name": lbl[:100],
-                        "type": gtype,
-                        "status": "agreed",
-                        "summary": f"{active_board.get('title') or 'Canvas'} ({active_board.get('phase') or 'inception'}) component",
-                    }
-                )
-            for be in sem.get("edges") or []:
-                if not isinstance(be, dict):
-                    continue
-                src_l = id_to_label.get(str(be.get("source") or "").strip())
-                dst_l = id_to_label.get(str(be.get("target") or "").strip())
-                if src_l and dst_l and src_l != dst_l:
-                    pending_edges.append(
-                        {
-                            "src_name": src_l,
-                            "dst_name": dst_l,
-                            "type": "FLOWS_TO",
-                            "summary": str(be.get("label") or "")[:120],
-                        }
-                    )
-        for feat in state.get("features") or []:
-            if isinstance(feat, dict) and str(feat.get("title") or "").strip():
-                pending_nodes.append(
-                    {
-                        "name": str(feat["title"]).strip()[:100],
-                        "type": "Requirement",
-                        "status": str(feat.get("status") or "open"),
-                        "summary": str(feat.get("description") or feat["title"]).strip()[:240],
-                    }
-                )
-
-    if not pending_nodes and not pending_edges:
+        invalidate_allowed_nodes_cache(str(project_uuid))
+        invalidate_project_cache(str(project_uuid))
         total = await count_project_graph_nodes(session, project_uuid=str(project_uuid))
         return {
             "synced_nodes": [],
@@ -922,19 +2255,34 @@ async def sync_canvas_session_to_graph(
             "pending_nodes": 0,
             "pending_edges": 0,
             "warnings": [],
+            "backend": "neo4j" if settings.neo4j_enabled else "postgres",
         }
 
     kg_res = await sync_canvas_graph_updates(
         session,
         project_uuid=str(project_uuid),
-        session_uuid=session_uuid,
+        session_uuid=resolved_session_uuid,
         message_uuid=str(last_msg_uuid) if last_msg_uuid else None,
         user_uuid=str(user_uuid),
         convo_uuid=sess.get("convo_uuid"),
         nodes=pending_nodes,
         edges=pending_edges,
     )
-    state["pending_graph_updates"] = {"nodes": [], "edges": [], "last_message_uuid": last_msg_uuid}
+    synced_nodes = kg_res.get("synced_nodes") or []
+    synced_edges = kg_res.get("synced_edges") or []
+    warnings = kg_res.get("warnings") or []
+    # Only clear pending updates that actually succeeded (preserve staged updates on total sync failure).
+    if synced_nodes or synced_edges or not warnings:
+        synced_node_names = {str(n.get("name") or "").strip().lower() for n in synced_nodes}
+        remaining_nodes = [
+            n for n in pending_nodes if str(n.get("name") or "").strip().lower() not in synced_node_names
+        ]
+        remaining_edges = [] if synced_edges or not pending_edges else pending_edges
+        state["pending_graph_updates"] = {
+            "nodes": remaining_nodes,
+            "edges": remaining_edges,
+            "last_message_uuid": last_msg_uuid,
+        }
     await session.execute(
         text(
             """
@@ -944,16 +2292,94 @@ async def sync_canvas_session_to_graph(
             WHERE session_uuid = :s
             """
         ),
-        {"st": json.dumps(state), "s": session_uuid},
+        {"st": json.dumps(state), "s": resolved_session_uuid},
     )
     if hasattr(session, "commit"):
         await session.commit()
+    invalidate_allowed_nodes_cache(str(project_uuid))
+    invalidate_project_cache(str(project_uuid))
+
+    rem_pending = state.get("pending_graph_updates") or {}
+    return {
+        "synced_nodes": synced_nodes,
+        "synced_edges": synced_edges,
+        "total_nodes": kg_res.get("total_nodes", sess.get("graph_node_count", 0)),
+        "pending_nodes": len(rem_pending.get("nodes") or []),
+        "pending_edges": len(rem_pending.get("edges") or []),
+        "warnings": warnings,
+        "backend": "neo4j" if settings.neo4j_enabled else "postgres",
+    }
+
+
+async def sync_project_graph_to_postgres(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+) -> dict[str, Any]:
+    """Commit all staged canvas graph updates for `project_uuid` into PostgreSQL and refresh caches."""
+    p_str = str(project_uuid)
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT session_uuid, convo_uuid, state_json
+                FROM canvas_sessions
+                WHERE project_uuid = :p
+                ORDER BY updated_at DESC
+                """
+            ),
+            {"p": p_str},
+        )
+    ).mappings().all()
+
+    total_synced_nodes = 0
+    total_synced_edges = 0
+    warnings: list[str] = []
+    for row in rows:
+        raw_state = row.get("state_json")
+        state: dict[str, Any] = dict(raw_state) if isinstance(raw_state, dict) else {}
+        pending = state.get("pending_graph_updates")
+        if not isinstance(pending, dict):
+            continue
+        p_nodes = [dict(n) for n in (pending.get("nodes") or []) if isinstance(n, dict)]
+        p_edges = [dict(e) for e in (pending.get("edges") or []) if isinstance(e, dict)]
+        if not p_nodes and not p_edges:
+            continue
+        res = await sync_canvas_session_to_graph(
+            session,
+            project_uuid=p_str,
+            user_uuid=str(user_uuid),
+            session_uuid=str(row["session_uuid"]),
+            convo_uuid=str(row["convo_uuid"]) if row.get("convo_uuid") else None,
+        )
+        total_synced_nodes += len(res.get("synced_nodes") or [])
+        total_synced_edges += len(res.get("synced_edges") or [])
+        warnings.extend(res.get("warnings") or [])
+
+    invalidate_allowed_nodes_cache(p_str)
+    invalidate_project_cache(p_str)
+
+    counts = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    (SELECT count(*) FROM nodes WHERE project_uuid = :p) AS total_nodes,
+                    (SELECT count(*) FROM edges WHERE project_uuid = :p) AS total_edges
+                """
+            ),
+            {"p": p_str},
+        )
+    ).mappings().first()
 
     return {
-        "synced_nodes": kg_res.get("synced_nodes") or [],
-        "synced_edges": kg_res.get("synced_edges") or [],
-        "total_nodes": kg_res.get("total_nodes", sess.get("graph_node_count", 0)),
-        "pending_nodes": 0,
-        "pending_edges": 0,
-        "warnings": kg_res.get("warnings") or [],
+        "backend": "postgres",
+        "neo4j_enabled": bool(settings.neo4j_enabled),
+        "applied": total_synced_nodes + total_synced_edges,
+        "synced_nodes": total_synced_nodes,
+        "synced_edges": total_synced_edges,
+        "total_nodes": int((counts or {}).get("total_nodes") or 0),
+        "total_edges": int((counts or {}).get("total_edges") or 0),
+        "warnings": warnings,
     }

@@ -356,7 +356,8 @@ def _extract_pdf_raster_figures(data: bytes, page_count: int) -> dict[int, list[
         seen_on_page: set[str] = set()
         try:
             images_iter = list(page.images)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed listing embedded images on PDF page: %s", exc)
             images_iter = []
         for img_file in images_iter:
             try:
@@ -442,17 +443,29 @@ def parse_pdf_local(
     rendered_pages: dict[int, bytes] = {}
 
     if include_vision_crops:
+        from src.kc.core.config import settings
+
         try:
             raster_by_page = _extract_pdf_raster_figures(data, report.page_count)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PDF raster figure extraction failed for %s: %s", filename, exc)
             raster_by_page = {}
 
         # Render pages that contain vector diagrams or scanned content (which `pypdf.images` misses)
         pages_to_render = sorted(set(report.diagram_pages) | set(report.scanned_pages))
         if pages_to_render:
+            max_render = max(1, int(getattr(settings, "pdf_max_rendered_pages", 25)))
+            if len(pages_to_render) > max_render:
+                logger.warning(
+                    "PDF %s has %d visual/scanned pages; rendering first %d (pdf_max_rendered_pages)",
+                    filename,
+                    len(pages_to_render),
+                    max_render,
+                )
             try:
-                rendered_pages = _render_pdf_pages_png(data, pages_to_render[:10])
-            except Exception:  # noqa: BLE001
+                rendered_pages = _render_pdf_pages_png(data, pages_to_render[:max_render])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("PDF page rendering failed for %s: %s", filename, exc)
                 rendered_pages = {}
 
     pages: list[ParsedPage] = []

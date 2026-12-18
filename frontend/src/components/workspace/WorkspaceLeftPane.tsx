@@ -9,6 +9,7 @@ import type {
 } from '@/lib/workspaceStore'
 import {
   WorkspaceConversationList,
+  type ConversationKindFilter,
   type ConversationVisibilityFilter,
 } from './WorkspaceConversationList'
 import { WorkspaceProjectSummary } from './WorkspaceProjectSummary'
@@ -44,6 +45,8 @@ export interface WorkspaceLeftPaneProps {
   onConvoSearchQueryChange: (query: string) => void
   convoVisibilityFilter: ConversationVisibilityFilter
   onConvoVisibilityFilterChange: (filter: ConversationVisibilityFilter) => void
+  convoKindFilter?: ConversationKindFilter
+  onConvoKindFilterChange?: (filter: ConversationKindFilter) => void
   renamingConvoUuid: string | null
   titleDraft: string
   onTitleDraftChange: (title: string) => void
@@ -58,6 +61,7 @@ export interface WorkspaceLeftPaneProps {
   onRequestDelete: (convo: WorkspaceConversation) => void
   isConversationWorking: (convoUuid: string) => boolean
   onStartNewChat: () => void
+  onStartNewCanvas?: () => void
 }
 
 export function WorkspaceLeftPane({
@@ -85,6 +89,8 @@ export function WorkspaceLeftPane({
   onConvoSearchQueryChange,
   convoVisibilityFilter,
   onConvoVisibilityFilterChange,
+  convoKindFilter = 'all',
+  onConvoKindFilterChange,
   renamingConvoUuid,
   titleDraft,
   onTitleDraftChange,
@@ -96,6 +102,7 @@ export function WorkspaceLeftPane({
   onRequestDelete,
   isConversationWorking,
   onStartNewChat,
+  onStartNewCanvas,
 }: WorkspaceLeftPaneProps): React.ReactElement {
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground">
@@ -172,6 +179,8 @@ export function WorkspaceLeftPane({
           onSearchQueryChange={onConvoSearchQueryChange}
           visibilityFilter={convoVisibilityFilter}
           onVisibilityFilterChange={onConvoVisibilityFilterChange}
+          kindFilter={convoKindFilter}
+          onKindFilterChange={onConvoKindFilterChange}
           renamingConvoUuid={renamingConvoUuid}
           titleDraft={titleDraft}
           onTitleDraftChange={onTitleDraftChange}
@@ -184,6 +193,7 @@ export function WorkspaceLeftPane({
           isConversationWorking={isConversationWorking}
           theme={theme}
           onStartNewChat={onStartNewChat}
+          onStartNewCanvas={onStartNewCanvas}
         />
       )}
     </div>

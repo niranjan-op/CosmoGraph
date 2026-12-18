@@ -88,33 +88,6 @@ class ConversationWindowFullError(Exception):
         }
 
 
-def _fallback_compact_summary(
-    existing_summary: str | None,
-    messages: list[dict[str, Any]],
-    max_chars: int,
-) -> str:
-    """Deterministic extractive fallback summary when LLM compaction fails transiently."""
-    lines: list[str] = []
-    if existing_summary and existing_summary.strip():
-        lines.append(existing_summary.strip())
-    if messages:
-        if lines:
-            lines.append("\n### Earlier Turn Highlights")
-        else:
-            lines.append("## Conversation Memory")
-        for msg in messages:
-            role = "User" if str(msg.get("type") or "").lower() in ("human", "user") else "Assistant"
-            snippet = " ".join(str(msg.get("content") or "").split())[:220]
-            if snippet:
-                lines.append(f"- **{role}:** {snippet}")
-
-    combined = "\n".join(lines).strip()
-    if len(combined) <= max_chars:
-        return combined
-    # Prefer keeping the newest highlights if trimming is needed
-    return combined[-max_chars:] if max_chars > 80 else combined[:max_chars]
-
-
 async def get_conversation_window_state(
     session: AsyncSession,
     convo_uuid: str,
@@ -369,12 +342,34 @@ async def compact_conversation(
             )
     except AppShutdownError:
         raise
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("LLM compaction failed, using extractive fallback (%s): %s", c_str, scrub_secrets(str(exc)))
-        new_summary = ""
+    except Exception as exc:
+        logger.warning("LLM compaction failed (%s): %s", c_str, scrub_secrets(str(exc)))
+        if force:
+            raise
+        return {
+            "compacted": False,
+            "convo_uuid": c_str,
+            "summary": existing_summary,
+            "newly_compacted_messages": 0,
+            "compacted_message_count": prev_count,
+            "remaining_recent_messages": len(uncompacted),
+            "compacted_at": compacted_at_iso,
+            "error": scrub_secrets(str(exc)),
+        }
 
     if not new_summary.strip():
-        new_summary = _fallback_compact_summary(existing_summary, to_compact, max_summary_chars)
+        if force:
+            raise RuntimeError("Compaction model returned an empty summary")
+        return {
+            "compacted": False,
+            "convo_uuid": c_str,
+            "summary": existing_summary,
+            "newly_compacted_messages": 0,
+            "compacted_message_count": prev_count,
+            "remaining_recent_messages": len(uncompacted),
+            "compacted_at": compacted_at_iso,
+            "error": "Empty compaction summary",
+        }
 
     new_wm = to_compact[-1]["created_at"]
     updated_row = (
@@ -452,7 +447,7 @@ def format_conversation_memory_block(
     if summary and summary.strip():
         parts.append(f"Compacted Summary of Earlier Turns:\n{summary.strip()}")
 
-    recent = list(recent_history or [])[-max(1, int(max_recent)) :]
+    recent = list(recent_history or [])[-int(max_recent) :] if int(max_recent) > 0 else []
     recent_lines: list[str] = []
     for item in recent:
         role = "User" if str(item.get("type") or item.get("role") or "user").lower() in ("human", "user") else "Assistant"

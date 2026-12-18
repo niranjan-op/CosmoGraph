@@ -2,14 +2,20 @@ import React, { useState } from 'react'
 import { Link } from 'react-router'
 import {
   ArchiveIcon,
+  ChevronDownIcon,
   GitBranchIcon,
   LayersIcon,
+  LayoutGridIcon,
+  MessageSquareIcon,
+  MessageSquarePlusIcon,
   MoonIcon,
+  PenToolIcon,
   PlusIcon,
   Redo2Icon,
   RefreshCwIcon,
   ScanEyeIcon,
   SettingsIcon,
+  SparklesIcon,
   SunIcon,
   Trash2Icon,
   Undo2Icon,
@@ -25,6 +31,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from '../ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../ui/dropdown-menu'
 import { Field, FieldGroup, FieldLabel } from '../ui/field'
 import { Input } from '../ui/input'
 import {
@@ -38,7 +53,14 @@ import {
 import { Tabs, TabsList, TabsTrigger } from '../ui/tabs'
 import { ToggleGroup, ToggleGroupItem } from '../ui/toggle-group'
 import { WorkspaceModeNav } from '../workspace/WorkspaceModeNav'
-import type { CanvasBoardRecord, CanvasPhase, DiagramKind } from './types'
+import type {
+  BoardTemplateId,
+  CanvasBoardLimits,
+  CanvasBoardRecord,
+  CanvasPhase,
+  CanvasSessionSummary,
+  DiagramKind,
+} from './types'
 
 export interface CanvasHeaderProps {
   projectId: string | null
@@ -236,12 +258,25 @@ export function CanvasHeader({
 }
 
 export interface CanvasBoardBarProps {
+  projectId?: string | null
   theme: 'light' | 'dark'
   phase: CanvasPhase
   phaseReady: boolean
   canEdit: boolean
   boards: CanvasBoardRecord[]
+  boardLimits?: CanvasBoardLimits
   activeBoardUuid: string | null
+  sessions?: CanvasSessionSummary[]
+  activeSessionUuid?: string | null
+  activeSessionTitle?: string
+  onSelectSession?: (session: CanvasSessionSummary) => void
+  onCreateSession?: (payload: {
+    title: string
+    template_id: BoardTemplateId
+    board_title?: string
+    diagram_kind?: DiagramKind
+  }) => Promise<void>
+  onCreateThread?: (opts?: { boardUuid?: string | null }) => void
   onSwitchPhase: (phase: CanvasPhase) => void
   onSelectBoard: (boardUuid: string) => void
   onCreateBoard: (payload: {
@@ -249,6 +284,7 @@ export interface CanvasBoardBarProps {
     title: string
     diagram_kind: DiagramKind
   }) => Promise<void>
+  onCreateBoardPack?: (templateId: BoardTemplateId) => Promise<void>
   onDeleteBoard: (boardUuid: string) => Promise<void>
   canUndoAgent?: boolean
   canRedoAgent?: boolean
@@ -264,15 +300,24 @@ export interface CanvasBoardBarProps {
 }
 
 export function CanvasBoardBar({
+  projectId,
   theme,
   phase,
   phaseReady,
   canEdit,
   boards,
+  boardLimits,
   activeBoardUuid,
+  sessions = [],
+  activeSessionUuid,
+  activeSessionTitle,
+  onSelectSession,
+  onCreateSession,
+  onCreateThread,
   onSwitchPhase,
   onSelectBoard,
   onCreateBoard,
+  onCreateBoardPack,
   onDeleteBoard,
   canUndoAgent = false,
   canRedoAgent = false,
@@ -292,6 +337,18 @@ export function CanvasBoardBar({
     phase === 'system_design' ? 'architecture' : 'flowchart',
   )
   const [creatingBoard, setCreatingBoard] = useState(false)
+  const [newSessionOpen, setNewSessionOpen] = useState(false)
+  const [newSessionTitle, setNewSessionTitle] = useState('')
+  const [newSessionBoardTitle, setNewSessionBoardTitle] = useState('')
+  const [newSessionBoardKind, setNewSessionBoardKind] = useState<DiagramKind>('flowchart')
+  const [newSessionTemplate, setNewSessionTemplate] = useState<BoardTemplateId>('blank')
+  const [creatingSession, setCreatingSession] = useState(false)
+
+  const maxPerSession = boardLimits?.max_per_session ?? 15
+  const maxPerProject = boardLimits?.max_per_project ?? 45
+  const sessionBoardCount = boardLimits?.session_count ?? boards.length
+  const projectBoardCount = boardLimits?.project_count ?? boards.length
+  const atBoardCap = sessionBoardCount >= maxPerSession || projectBoardCount >= maxPerProject
 
   const phaseBoards = boards.filter((b) => b.phase === phase)
   const activeBoard = phaseBoards.find((b) => b.board_uuid === activeBoardUuid) || phaseBoards[0]
@@ -310,9 +367,115 @@ export function CanvasBoardBar({
     }
   }
 
+  const handleCreatePackClick = async (templateId: BoardTemplateId): Promise<void> => {
+    if (!onCreateBoardPack) return
+    setCreatingBoard(true)
+    try {
+      await onCreateBoardPack(templateId)
+      setNewBoardOpen(false)
+    } finally {
+      setCreatingBoard(false)
+    }
+  }
+
+  const handleCreateSessionSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!onCreateSession) return
+    setCreatingSession(true)
+    try {
+      const cleanBoard = newSessionBoardTitle.trim()
+      const cleanSession = newSessionTitle.trim() || cleanBoard || 'New Canvas Idea'
+      await onCreateSession({
+        title: cleanSession,
+        template_id: newSessionTemplate,
+        board_title: newSessionTemplate === 'blank' && cleanBoard ? cleanBoard : undefined,
+        diagram_kind: newSessionTemplate === 'blank' ? newSessionBoardKind : undefined,
+      })
+      setNewSessionTitle('')
+      setNewSessionBoardTitle('')
+      setNewSessionBoardKind('flowchart')
+      setNewSessionTemplate('blank')
+      setNewSessionOpen(false)
+    } finally {
+      setCreatingSession(false)
+    }
+  }
+
   return (
     <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/80 bg-card/70 px-3">
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        {onSelectSession && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="kc-canvas-session-switcher"
+                className="h-7 max-w-44 shrink-0 gap-1.5 px-2 text-xs font-medium"
+                title="Switch Canvas conversation or start a new idea"
+              >
+                <MessageSquareIcon className="size-3 shrink-0 text-cyan-500" aria-hidden="true" />
+                <span className="truncate">{activeSessionTitle || 'Canvas Session'}</span>
+                <ChevronDownIcon className="size-3 shrink-0 opacity-70" aria-hidden="true" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-64">
+              <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">
+                Canvas Conversations ({sessions.length || 1})
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup className="max-h-60 overflow-y-auto">
+                {sessions.map((s) => (
+                  <DropdownMenuItem
+                    key={s.session_uuid}
+                    onClick={() => onSelectSession(s)}
+                    className="flex items-center justify-between gap-2 text-xs"
+                  >
+                    <span
+                      className={
+                        s.session_uuid === activeSessionUuid
+                          ? 'truncate font-semibold text-primary'
+                          : 'truncate'
+                      }
+                    >
+                      {s.title}
+                    </span>
+                    <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                      {s.board_count}b{(s.thread_count ?? 1) > 1 ? ` · ${s.thread_count}c` : ''}
+                    </Badge>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuGroup>
+              {canEdit && onCreateSession && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem
+                      data-testid="kc-canvas-new-session-item"
+                      onClick={() => setNewSessionOpen(true)}
+                      className="gap-2 text-xs font-medium text-primary"
+                    >
+                      <PlusIcon className="size-3.5" aria-hidden="true" />
+                      <span>New board &amp; chat…</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </>
+              )}
+              {projectId && (
+                <DropdownMenuGroup>
+                  <DropdownMenuItem asChild className="gap-2 text-xs">
+                    <Link to={`/projects/${projectId}/boards`}>
+                      <LayoutGridIcon className="size-3.5" aria-hidden="true" />
+                      <span>All Boards Dashboard</span>
+                    </Link>
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
+
         <ToggleGroup
           type="single"
           variant="outline"
@@ -464,27 +627,106 @@ export function CanvasBoardBar({
               <Trash2Icon />
             </Button>
           )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="xs"
-            onClick={() => {
-              setNewBoardKind(phase === 'system_design' ? 'architecture' : 'flowchart')
-              setNewBoardOpen(true)
-            }}
-          >
-            <PlusIcon data-icon="inline-start" />
-            <span>New Board</span>
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                data-testid="kc-canvas-new-menu-btn"
+                aria-label="Create new board or chat"
+                className="h-7 px-2 text-xs font-medium"
+              >
+                <PlusIcon data-icon="inline-start" />
+                <span>New</span>
+                <ChevronDownIcon data-icon="inline-end" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent data-workspace-theme={theme} align="end" className="w-60">
+              <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                Create in Canvas
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuGroup>
+                <DropdownMenuItem
+                  data-testid="kc-canvas-new-board-in-chat-item"
+                  disabled={atBoardCap}
+                  onClick={() => {
+                    setNewBoardKind(phase === 'system_design' ? 'architecture' : 'flowchart')
+                    setNewBoardOpen(true)
+                  }}
+                  className="flex items-start gap-2 text-xs"
+                >
+                  <LayersIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="flex flex-col">
+                    <span className="font-medium text-foreground">Add board to this chat</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      Shares context ({sessionBoardCount}/{maxPerSession} in session)
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+                {onCreateSession && (
+                  <DropdownMenuItem
+                    data-testid="kc-canvas-new-board-and-chat-item"
+                    disabled={projectBoardCount >= maxPerProject}
+                    onClick={() => {
+                      setNewSessionBoardKind(phase === 'system_design' ? 'architecture' : 'flowchart')
+                      setNewSessionOpen(true)
+                    }}
+                    className="flex items-start gap-2 text-xs"
+                  >
+                    <PenToolIcon className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="flex flex-col">
+                      <span className="font-medium text-primary">New board &amp; new chat</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        Fresh diagram with a brand-new chat
+                      </span>
+                    </span>
+                  </DropdownMenuItem>
+                )}
+                {onCreateThread && activeBoard && (
+                  <DropdownMenuItem
+                    data-testid="kc-canvas-new-chat-on-board-item"
+                    disabled={agentBusy}
+                    onClick={() => onCreateThread({ boardUuid: activeBoard.board_uuid })}
+                    className="flex items-start gap-2 text-xs"
+                  >
+                    <MessageSquarePlusIcon className="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <span className="flex flex-col">
+                      <span className="font-medium text-foreground">New chat on this board</span>
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        Fresh thread on {activeBoard.title}
+                      </span>
+                    </span>
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+          {projectId && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              asChild
+              title="Open Boards Dashboard"
+              aria-label="Open Boards Dashboard"
+            >
+              <Link to={`/projects/${projectId}/boards`}>
+                <LayoutGridIcon />
+              </Link>
+            </Button>
+          )}
         </div>
       )}
 
       <Dialog open={newBoardOpen} onOpenChange={setNewBoardOpen}>
-        <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>Create Diagram Board</DialogTitle>
             <DialogDescription>
-              Add a new tab under {phase === 'inception' ? '1. Inception' : '2. System Design'}.
+              Add a new tab under {phase === 'inception' ? '1. Inception' : '2. System Design'} (
+              {sessionBoardCount}/{maxPerSession} session · {projectBoardCount}/{maxPerProject} workspace).
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={(e) => void handleCreateBoardSubmit(e)} className="flex flex-col gap-4">
@@ -522,12 +764,134 @@ export function CanvasBoardBar({
                 </Select>
               </Field>
             </FieldGroup>
+            {onCreateBoardPack && (
+              <div className="flex flex-col gap-1.5 rounded-lg border border-border/80 bg-muted/35 p-2.5">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                  <SparklesIcon className="size-3 text-cyan-500" aria-hidden="true" />
+                  <span>Or create a starter pack (up to {boardLimits?.max_batch ?? 3} boards at once)</span>
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={creatingBoard || sessionBoardCount + 2 > maxPerSession}
+                    onClick={() => void handleCreatePackClick('product_starter')}
+                    className="h-auto justify-start py-1.5 text-left text-[11px]"
+                  >
+                    <span className="flex flex-col">
+                      <span className="font-medium text-foreground">Product Starter</span>
+                      <span className="text-[10px] text-muted-foreground">User Flow + DFD (2)</span>
+                    </span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={creatingBoard || sessionBoardCount + 3 > maxPerSession}
+                    onClick={() => void handleCreatePackClick('system_blueprint')}
+                    className="h-auto justify-start py-1.5 text-left text-[11px]"
+                  >
+                    <span className="flex flex-col">
+                      <span className="font-medium text-foreground">System Blueprint</span>
+                      <span className="text-[10px] text-muted-foreground">Arch + DFD + Deploy (3)</span>
+                    </span>
+                  </Button>
+                </div>
+              </div>
+            )}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setNewBoardOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={creatingBoard || !newBoardTitle.trim()}>
+              <Button type="submit" disabled={creatingBoard || !newBoardTitle.trim() || atBoardCap}>
                 {creatingBoard ? 'Creating…' : 'Create Board'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={newSessionOpen} onOpenChange={setNewSessionOpen}>
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>New Board &amp; Chat</DialogTitle>
+            <DialogDescription>
+              Start a fresh Canvas conversation paired with its own diagram board while sharing this workspace&apos;s documents and Knowledge Graph.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleCreateSessionSubmit(e)} className="flex flex-col gap-4">
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="kc-new-session-title">Chat Title</FieldLabel>
+                <Input
+                  id="kc-new-session-title"
+                  placeholder="e.g. Realtime Sync Architecture"
+                  value={newSessionTitle}
+                  onChange={(e) => setNewSessionTitle(e.target.value)}
+                  autoFocus
+                  maxLength={100}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="kc-new-session-template">Starting Boards</FieldLabel>
+                <Select
+                  value={newSessionTemplate}
+                  onValueChange={(v) => setNewSessionTemplate(v as BoardTemplateId)}
+                >
+                  <SelectTrigger id="kc-new-session-template" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent data-workspace-theme={theme}>
+                    <SelectGroup>
+                      <SelectItem value="blank">Single blank board (1 board)</SelectItem>
+                      <SelectItem value="product_starter">Product Starter — Flow + DFD (2 boards)</SelectItem>
+                      <SelectItem value="system_blueprint">System Blueprint — Arch + DFD + Deploy (3 boards)</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </Field>
+              {newSessionTemplate === 'blank' && (
+                <>
+                  <Field>
+                    <FieldLabel htmlFor="kc-new-session-board-title">Board Title</FieldLabel>
+                    <Input
+                      id="kc-new-session-board-title"
+                      placeholder="e.g. Sync Sequence or User Journey"
+                      value={newSessionBoardTitle}
+                      onChange={(e) => setNewSessionBoardTitle(e.target.value)}
+                      maxLength={80}
+                    />
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="kc-new-session-board-kind">Diagram Type</FieldLabel>
+                    <Select
+                      value={newSessionBoardKind}
+                      onValueChange={(v) => setNewSessionBoardKind(v as DiagramKind)}
+                    >
+                      <SelectTrigger id="kc-new-session-board-kind" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent data-workspace-theme={theme}>
+                        <SelectGroup>
+                          {Object.entries(DIAGRAM_KIND_LABELS).map(([k, lbl]) => (
+                            <SelectItem key={k} value={k}>
+                              {lbl}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                </>
+              )}
+            </FieldGroup>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setNewSessionOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={creatingSession || projectBoardCount >= maxPerProject}>
+                {creatingSession ? 'Creating…' : 'Create Board & Chat'}
               </Button>
             </DialogFooter>
           </form>

@@ -44,7 +44,7 @@ def test_resolve_model_maps_tier_and_set(monkeypatch):
         "openrouter", settings.model_sets["nvidia"]["light"]
     )
     assert resolve_model(tier="vision", set_name="nvidia") == ModelSpec(
-        "openrouter", settings.model_sets["nvidia"]["vision"]
+        "openrouter", settings.model_sets["nvidia"]["vision"], supports_vision=True
     )
     assert resolve_model(tier="reasoning", set_name="gemini") == ModelSpec(
         "vertex", settings.model_sets["gemini"]["reasoning"]

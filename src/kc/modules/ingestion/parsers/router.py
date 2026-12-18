@@ -96,7 +96,13 @@ async def _parse_pdf_tiered(
                     base_url=settings.llamaparse_base_url,
                     expected_page_count=complexity.page_count,
                 )
-            except (CloudParserError, Exception) as exc:  # noqa: BLE001
+            except (CloudParserError, Exception) as exc:
+                from src.kc.modules.ingestion.parsers.parse import JobCancelledError
+                from src.kc.modules.usage.budget import AppShutdownError
+
+                if isinstance(exc, (JobCancelledError, AppShutdownError)):
+                    await refund_parser_quota(reservation)
+                    raise
                 logger.warning(
                     "Tier-1 LlamaParse failed for %s (%s); refunding %d credits and falling back to Tier 2",
                     filename,
@@ -131,7 +137,13 @@ async def _parse_pdf_tiered(
                     base_url=settings.reducto_base_url,
                     expected_page_count=complexity.page_count,
                 )
-            except (CloudParserError, Exception) as exc:  # noqa: BLE001
+            except (CloudParserError, Exception) as exc:
+                from src.kc.modules.ingestion.parsers.parse import JobCancelledError
+                from src.kc.modules.usage.budget import AppShutdownError
+
+                if isinstance(exc, (JobCancelledError, AppShutdownError)):
+                    await refund_parser_quota(reservation)
+                    raise
                 logger.warning(
                     "Tier-2 Reducto failed for %s (%s); refunding reservation and falling back to Tier 3",
                     filename,
@@ -168,12 +180,10 @@ async def parse_and_chunk(
     ext = Path(filename or "").suffix.lower()
     mime = (mime_type or "").lower()
 
-    if mime == "text/plain" or ext == ".txt":
-        return parse_txt(data, filename, doc_uuid)
-    if mime == "text/csv" or ext == ".csv":
+    # Match explicit file extensions BEFORE generic `text/plain` MIME so `.md`/`.csv` uploaded as `text/plain` keep structure.
+    if ext == ".csv" or mime == "text/csv":
         return parse_csv(data, filename, doc_uuid)
-
-    if mime == "text/markdown" or ext == ".md":
+    if ext == ".md" or mime == "text/markdown":
         parsed_doc = parse_markdown_doc(data, filename)
     elif (
         ext == ".docx"
@@ -185,10 +195,11 @@ async def parse_and_chunk(
         or mime == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     ):
         parsed_doc = await asyncio.to_thread(parse_xlsx_doc, data, filename)
-    elif mime == "application/pdf" or ext == ".pdf":
+    elif ext == ".pdf" or mime == "application/pdf":
         parsed_doc = await _parse_pdf_tiered(data, filename, user_uuid=user_uuid)
-    else:
-        # Best-effort plain-text fallback for any unexpected text-like MIME
+    elif ext == ".txt" or mime == "text/plain":
         return parse_txt(data, filename, doc_uuid)
+    else:
+        raise ValueError(f"Unsupported document format: filename={filename!r}, mime_type={mime_type!r}")
 
     return await build_chunks_from_document(parsed_doc, doc_uuid, storage_path=storage_path)

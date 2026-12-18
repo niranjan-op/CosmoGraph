@@ -46,10 +46,6 @@ _TOOL_BUDGET_EXHAUSTED_PROMPT = (
     "[TOOL BUDGET EXHAUSTED] No more tool calls are available this turn. Answer the user now in plain text "
     "using only what you already retrieved, and say clearly what you could not find."
 )
-_LOOP_FALLBACK_ANSWER = (
-    "I couldn't finish this answer within this turn's tool budget. Please try rephrasing the question "
-    "or narrowing it to specific files."
-)
 
 _SUBMIT_REQUIRED_PROMPT = (
     "[SUBMIT REQUIRED] Finish by calling submit_answer with your answer, the exact ids you cite, and "
@@ -285,8 +281,8 @@ async def _run_gate_step(
     )
     if (
         candidate.uses_project_facts
+        and bool(rt.ctx.source_scope)
         and not has_verified_citation
-        and not rt.has_ephemeral_attachments
         and not citation_retry
     ):
         rt.citation_retry_used = True
@@ -376,7 +372,9 @@ async def run_simple_agent(
     else:
         logger.warning("Simple agent hit round limit after %d LLM calls", rt.llm_calls)
         if rt.final_answer is None:
-            rt.final_answer = GroundedAgentAnswer(answer=_LOOP_FALLBACK_ANSWER)
+            raise RuntimeError(
+                "Agent reached its tool round limit without submitting a final answer. Please retry or narrow the question."
+            )
 
     final_ans = rt.final_answer or GroundedAgentAnswer(answer="")
     return SimpleAgentResult(

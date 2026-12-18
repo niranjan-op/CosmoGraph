@@ -182,12 +182,18 @@ async def parse_pdf_llamaparse(
     http = client or httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=60.0)
     try:
         # 1. Upload & kick off parse job (LlamaParse v2 requires JSON in the `configuration` multipart field)
+        from src.kc.core.config import settings
+
         try:
             upload_resp = await http.post(
                 "/api/v2/parse/upload",
                 headers=headers,
                 files={"file": (filename, data, "application/pdf")},
-                data={"configuration": json.dumps({"tier": tier, "version": "latest"})},
+                data={
+                    "configuration": json.dumps(
+                        {"tier": tier, "version": settings.llamaparse_api_version}
+                    )
+                },
             )
         except httpx.HTTPError as exc:
             raise CloudParserError("llamaparse", f"upload network error: {exc}") from exc

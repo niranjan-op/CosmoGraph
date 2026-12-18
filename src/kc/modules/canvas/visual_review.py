@@ -24,7 +24,6 @@ from src.kc.core.models import (
 )
 from src.kc.modules.canvas.patch_engine import (
     apply_semantic_patch_to_index,
-    auto_frame_semantic_index,
     lint_semantic_board,
 )
 from src.kc.modules.canvas.schemas import SemanticBoardPatch
@@ -121,7 +120,7 @@ async def review_and_repair_canvas_board(
         if mode == "byok":
             requested = (model or "").strip() or None
             if requested and not _is_vision_model(requested):
-                return {"status": "pass", "issues": [], "patch": None}
+                return {"status": "skipped", "issues": ["Selected BYOK model does not support vision"], "patch": None}
             vision_model, _ = chat_model_for_request(
                 mode="byok",
                 model=requested,
@@ -203,12 +202,12 @@ async def review_and_repair_canvas_board(
             ai_msg = await ainvoke_metered(vision_model, messages, session=session)
             raw_text = message_text(ai_msg).strip()
         else:
-            logger.warning("Canvas visual review skipped due to model error: %s", exc)
-            return {"status": "pass", "issues": [], "patch": None}
+            logger.warning("Canvas visual review failed due to model error: %s", exc)
+            return {"status": "error", "issues": [str(exc)[:200]], "patch": None}
 
     parsed = extract_json_object(raw_text)
     if not isinstance(parsed, dict):
-        return {"status": "pass", "issues": [], "patch": None}
+        return {"status": "error", "issues": ["Visual critic returned malformed JSON"], "patch": None}
 
     status = str(parsed.get("status") or "pass").strip().lower()
     raw_issues = parsed.get("issues")
@@ -221,8 +220,8 @@ async def review_and_repair_canvas_board(
     try:
         repair_spec = DiagramSpec.model_validate({**raw_repair, "action": "patch_active"})
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Visual critic repair_diagram failed validation: %s", exc)
-        return {"status": "pass", "issues": issues, "patch": None}
+        logger.warning("Visual critic repair_diagram failed validation: %s", exc)
+        return {"status": "error", "issues": issues, "patch": None}
 
     if not repair_spec.nodes and not repair_spec.remove_ids and not repair_spec.edges:
         return {"status": "pass", "issues": issues, "patch": None}
@@ -260,29 +259,34 @@ async def review_and_repair_canvas_board(
     if merged_node_count == 0 or merged_node_count < len(existing_node_ids) - max_allowed_node_removals:
         return {"status": "pass", "issues": [], "patch": None}
 
-    lint_report = lint_semantic_board(merged_index)
-    final_index = auto_frame_semantic_index(lint_report.normalized_index)
+    final_index = merged_index
+    lint_report = lint_semantic_board(final_index)
     final_direction: Literal["LR", "TB"] = (
         "TB" if str(final_index.get("direction") or "LR").upper() == "TB" else "LR"
     )
-    next_revision = int(target_board.get("revision") or 1) + 1
+    expected_rev = int(target_board.get("revision") or 1)
+    next_revision = expected_rev + 1
 
-    await session.execute(
+    upd = await session.execute(
         text(
             """
             UPDATE canvas_boards
             SET semantic_index_json = CAST(:sem AS jsonb),
                 revision = :rev,
                 updated_at = now()
-            WHERE board_uuid = :b
+            WHERE board_uuid = :b AND revision = :expected_rev
+            RETURNING board_uuid
             """
         ),
         {
             "sem": json.dumps(final_index),
             "rev": next_revision,
             "b": str(target_board["board_uuid"]),
+            "expected_rev": expected_rev,
         },
     )
+    if hasattr(upd, "first") and upd.first() is None:
+        return {"status": "skipped", "issues": ["Board was edited while visual review was running"], "patch": None}
     if hasattr(session, "commit"):
         await session.commit()
 

@@ -2,24 +2,54 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import ipaddress
 import re
 import socket
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
-_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
-_PUBLIC_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+_PUBLIC_URL_RE = re.compile(r"https?://[^\s<>\"'\]]+", re.IGNORECASE)
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
 _TRAILING_HEX_SLUG_RE = re.compile(r"(?:^|-)([0-9a-f]{8,})$", re.IGNORECASE)
+
+
+class _SafeTextHTMLParser(HTMLParser):
+    """Stdlib HTML parser that skips script/style/noscript/svg/template subtrees and extracts title + body text."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif low == "title" and self._skip_depth == 0:
+            self._in_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif low == "title":
+            self._in_title = False
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        self.text_parts.append(data)
 
 
 class SSRFBlockedError(ValueError):
@@ -41,6 +71,8 @@ def extract_explicit_urls(text_in: str, limit: int = 2) -> list[str]:
     seen: set[str] = set()
     for match in _PUBLIC_URL_RE.findall(text_in or ""):
         cleaned = match.rstrip(".,;:!?")
+        while cleaned.endswith(")") and cleaned.count(")") > cleaned.count("("):
+            cleaned = cleaned[:-1]
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             urls.append(cleaned)
@@ -207,12 +239,13 @@ async def resolve_and_validate_url(url: str) -> tuple[str, list[str]]:
 
 
 def sanitize_and_wrap_html(raw_html: str, source_url: str, max_chars: int = 12_000) -> str:
-    """Strip scripts/styles/tags and wrap untrusted web text in boundary delimiters (T102)."""
-    stripped = _SCRIPT_STYLE_RE.sub(" ", raw_html)
-    stripped = _COMMENT_RE.sub(" ", stripped)
-    stripped = _TAG_RE.sub(" ", stripped)
-    unescaped = html.unescape(stripped)
-    collapsed = _WHITESPACE_RE.sub(" ", unescaped).strip()
+    """Parse HTML safely via stdlib `HTMLParser`, neutralize closing delimiters, and wrap untrusted text."""
+    parser = _SafeTextHTMLParser()
+    parser.feed(raw_html or "")
+    parser.close()
+    collapsed = _WHITESPACE_RE.sub(" ", " ".join(parser.text_parts)).strip()
+    # Neutralize boundary tags AFTER entity decoding so `&lt;/untrusted_web_content&gt;` cannot break out.
+    collapsed = re.sub(r"</?\s*untrusted_web_content\b[^>]*>", "", collapsed, flags=re.IGNORECASE)
     if len(collapsed) > max_chars:
         collapsed = collapsed[:max_chars].rstrip() + "..."
     safe_url = source_url.replace('"', "%22").replace("<", "").replace(">", "")
@@ -220,10 +253,10 @@ def sanitize_and_wrap_html(raw_html: str, source_url: str, max_chars: int = 12_0
 
 
 def _extract_html_title(raw_html: str) -> str:
-    m = _TITLE_RE.search(raw_html)
-    if not m:
-        return ""
-    cleaned = _WHITESPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", m.group(1)))).strip()
+    parser = _SafeTextHTMLParser()
+    parser.feed(raw_html or "")
+    parser.close()
+    cleaned = _WHITESPACE_RE.sub(" ", " ".join(parser.title_parts)).strip()
     return cleaned[:160]
 
 

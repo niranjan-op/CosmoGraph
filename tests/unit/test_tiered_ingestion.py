@@ -119,13 +119,14 @@ async def test_parse_markdown_extracts_headings_tables_and_skips_toc():
 
     assert result["parser_tier"] == "local_markdown"
     chunks = result["chunks"]
-    assert len(chunks) == 2  # TOC skipped, 1 text chunk + 1 table chunk (HTML table converted cleanly)
-    assert chunks[0]["kind"] == "text"
-    assert chunks[0]["heading_path"] == "Architecture > Database"
-    assert "<table" not in chunks[0]["text"]
-    assert chunks[1]["kind"] == "table"
-    assert "| Service | Target | Port |" in chunks[1]["text"]
-    assert chunks[1]["payload"]["table"] == {"columns": ["Service", "Target", "Port"], "rows": [["Auth", "Postgres", "5432"]]}
+    assert len(chunks) == 3  # TOC preserved (no dot-leader deletion) + 1 text chunk + 1 table chunk
+    assert chunks[0]["heading_path"] == "Table of Contents"
+    assert chunks[1]["kind"] == "text"
+    assert chunks[1]["heading_path"] == "Architecture > Database"
+    assert "<table" not in chunks[1]["text"]
+    assert chunks[2]["kind"] == "table"
+    assert "| Service | Target | Port |" in chunks[2]["text"]
+    assert chunks[2]["payload"]["table"] == {"columns": ["Service", "Target", "Port"], "rows": [["Auth", "Postgres", "5432"]]}
 
 
 async def test_parse_docx_extracts_headings_tables_and_non_decorative_images(monkeypatch):
@@ -633,7 +634,8 @@ async def test_ingestion_chunker_forwards_user_uuid_and_stores_chunks(monkeypatc
 
     assert captured_parse_kwargs["user_uuid"] == "u1"
     inserts = [p for sql, p in executed_sql if "INSERT INTO chunks" in sql]
-    assert len(inserts) == 2
+    assert len(inserts) == 1
+    assert isinstance(inserts[0], list) and len(inserts[0]) == 2
     updates = [p for sql, p in executed_sql if "UPDATE documents" in sql and "status = 'ready'" in sql]
     assert len(updates) == 1
     assert updates[0]["page_count"] == 4

@@ -14,10 +14,14 @@ from src.kc.modules.search.keyword import bm25_search, tsvector_search
 
 logger = logging.getLogger(__name__)
 
+# Cache SQLAlchemy engines where `pg_textsearch` (`to_bm25query`) is confirmed absent so subsequent
+# searches skip the wasted failed-savepoint round-trip (fake test sessions have `bind=None`).
+_BM25_UNAVAILABLE_BINDS: set[int] = set()
+
 
 def _is_missing_bm25_extension_error(exc: Exception) -> bool:
-    """Return True ONLY when `exc` indicates `pg_textsearch` (`to_bm25query` / `<@>` / `bm25query`) is missing.
-    Never swallow missing partition (`42P01`) or syntax/connection errors."""
+    """Return True ONLY when `exc` specifically indicates `pg_textsearch` (`to_bm25query` / `<@>` / `bm25query`) is missing.
+    Never swallow missing partition (`42P01`) or generic SQLSTATE errors on unrelated functions/objects."""
     msg = str(exc).lower()
     if "42p01" in msg or ("relation" in msg and "does not exist" in msg):
         return False
@@ -26,8 +30,6 @@ def _is_missing_bm25_extension_error(exc: Exception) -> bool:
         "bm25query",
         "operator does not exist: text <@>",
         "pg_textsearch",
-        "42883",
-        "42704",
     )
     return any(m in msg for m in markers)
 
@@ -45,6 +47,12 @@ async def keyword_chunk_search(
         rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
         return rows, "tsvector"
 
+    bind = getattr(session, "bind", None)
+    bind_key = id(bind) if bind is not None else None
+    if bind_key is not None and bind_key in _BM25_UNAVAILABLE_BINDS:
+        rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
+        return rows, "tsvector"
+
     try:
         async with session.begin_nested():
             rows = await bm25_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
@@ -52,6 +60,8 @@ async def keyword_chunk_search(
     except Exception as exc:
         if not _is_missing_bm25_extension_error(exc):
             raise
+        if bind_key is not None:
+            _BM25_UNAVAILABLE_BINDS.add(bind_key)
         logger.warning("BM25 extension/operator unavailable (%s); falling back to tsvector", exc)
         rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
         return rows, "tsvector"

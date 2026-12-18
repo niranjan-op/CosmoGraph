@@ -19,12 +19,12 @@ from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.llm import scrub_secrets
-from src.kc.modules.chat.citations import extract_json_object
+from src.kc.core.models import ainvoke_metered
+from src.kc.modules.chat.conversations import compute_source_scope
 from src.kc.modules.chat.tools import TurnToolContext
 from src.kc.modules.research.schema import (
     EvidenceItem,
@@ -33,6 +33,7 @@ from src.kc.modules.research.schema import (
     TaskBudget,
 )
 from src.kc.modules.research.subagent import SubagentOutcome, run_subagent
+from src.kc.modules.usage.budget import AppShutdownError
 from src.kc.modules.websearch.fetch import (
     SSRFBlockedError,
     build_web_fetch_failure_payload,
@@ -97,53 +98,6 @@ Rules:
 """
 
 
-async def _load_project_doc_scope(
-    session: AsyncSession | None,
-    project_uuid: str,
-) -> tuple[list[str], dict[str, dict[str, Any]]]:
-    """Load uploaded project document UUIDs/metadata if any exist, so sub-agents can cite project docs too."""
-    if session is None:
-        return [], {}
-    try:
-        res = await session.execute(
-            text(
-                """
-                SELECT doc_uuid::text AS doc_uuid, filename, COALESCE(mime_type, '') AS mime_type
-                FROM documents
-                WHERE project_uuid = CAST(:p AS uuid)
-                  AND status = 'ready'
-                  AND deleted_at IS NULL
-                ORDER BY created_at DESC
-                LIMIT 30
-                """
-            ),
-            {"p": str(project_uuid)},
-        )
-        rows = [dict(r) for r in res.mappings().all()]
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Canvas mini-research doc scope lookup skipped: %s", exc)
-        if hasattr(session, "rollback"):
-            try:
-                await session.rollback()
-            except Exception:  # noqa: BLE001, S110
-                pass
-        return [], {}
-
-    scope: list[str] = []
-    meta: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        did = str(row.get("doc_uuid") or "").strip()
-        if not did:
-            continue
-        scope.append(did)
-        meta[did] = {
-            "doc_uuid": did,
-            "filename": str(row.get("filename") or did),
-            "mime_type": str(row.get("mime_type") or ""),
-        }
-    return scope, meta
-
-
 async def plan_canvas_research_tasks(
     *,
     planner_model: Any,
@@ -187,17 +141,21 @@ async def plan_canvas_research_tasks(
     sys_prompt = _PLANNER_SYSTEM_PROMPT.replace("MAX_TASKS", str(max_tasks))
     try:
         resp = await asyncio.wait_for(
-            planner_model.ainvoke(
+            ainvoke_metered(
+                planner_model,
                 [
                     SystemMessage(content=sys_prompt),
                     HumanMessage(content=json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
-                ]
+                ],
+                session=None,
             ),
             timeout=timeout_s,
         )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Canvas mini-research planner failed or timed out (skipping wave): %s", exc)
-        return []
+    except AppShutdownError:
+        raise
+    except Exception as exc:
+        logger.warning("Canvas mini-research planner failed or timed out: %s", scrub_secrets(str(exc)))
+        raise
 
     raw_content = getattr(resp, "content", resp)
     if isinstance(raw_content, list):
@@ -208,11 +166,14 @@ async def plan_canvas_research_tasks(
     else:
         text_out = str(raw_content or "")
 
+    from src.kc.modules.chat.citations import extract_json_object
+
     parsed_raw = extract_json_object(text_out)
     try:
         parsed = json.loads(parsed_raw) if parsed_raw else None
-    except json.JSONDecodeError:
-        parsed = None
+    except json.JSONDecodeError as exc:
+        logger.warning("Canvas mini-research planner returned invalid JSON: %s", exc)
+        raise ValueError("Canvas mini-research planner returned truncated or invalid JSON") from exc
     if not isinstance(parsed, dict) or parsed.get("should_research") is False:
         return []
 
@@ -275,6 +236,9 @@ async def run_canvas_mini_research(
     search_limits_override: dict[str, int] | None = None,
     recent_messages: list[dict[str, Any]] | None = None,
     quoted_elements: list[dict[str, Any]] | None = None,
+    source_scope: list[str] | None = None,
+    excluded_docs: list[str] | None = None,
+    docs_meta: dict[str, dict[str, Any]] | None = None,
     planner_model: Any | None = None,
     subagent_model_factory: Callable[[Literal["subagent", "subagent_escalated"]], BaseChatModel] | None = None,
     on_trace: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -291,8 +255,23 @@ async def run_canvas_mini_research(
     max_tool_calls = 5 if effort == "high" else (4 if effort == "medium" else 3)
     wave_timeout_s = 50.0 if effort == "high" else (20.0 if effort == "low" else 35.0)
 
-    source_scope, docs_meta = await _load_project_doc_scope(session, project_uuid)
     is_real_db_session = isinstance(session, AsyncSession)
+    if source_scope is None or docs_meta is None or excluded_docs is None:
+        if session is not None and hasattr(session, "execute"):
+            eff_scope, eff_excluded, eff_meta = await compute_source_scope(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=convo_uuid,
+            )
+        else:
+            eff_scope, eff_excluded, eff_meta = [], [], {}
+    else:
+        eff_scope = list(source_scope)
+        eff_excluded = list(excluded_docs)
+        eff_meta = dict(docs_meta)
+    source_scope = eff_scope
+    excluded_docs = eff_excluded
+    docs_meta = eff_meta
     if is_real_db_session and session is not None:
         await session.commit()
     vertex_ready = bool(
@@ -388,19 +367,41 @@ async def run_canvas_mini_research(
             }
         )
 
-    tasks = await plan_canvas_research_tasks(
-        planner_model=planner_model,
-        project_name=project_name,
-        phase=phase,
-        query=query,
-        vision=vision,
-        recent_messages=recent_messages,
-        quoted_elements=quoted_elements,
-        max_tasks=max_tasks,
-        max_tool_calls=max_tool_calls,
-        has_project_docs=bool(source_scope),
-        allow_web=has_live_web,
-    )
+    try:
+        tasks = await plan_canvas_research_tasks(
+            planner_model=planner_model,
+            project_name=project_name,
+            phase=phase,
+            query=query,
+            vision=vision,
+            recent_messages=recent_messages,
+            quoted_elements=quoted_elements,
+            max_tasks=max_tasks,
+            max_tool_calls=max_tool_calls,
+            has_project_docs=bool(source_scope),
+            allow_web=has_live_web,
+        )
+    except AppShutdownError:
+        raise
+    except Exception as plan_exc:  # noqa: BLE001
+        err_txt = scrub_secrets(str(plan_exc))
+        if on_trace is not None:
+            await on_trace(
+                {
+                    "id": "canvas-research-plan",
+                    "kind": "step",
+                    "status": "error",
+                    "title": "Research planning failed",
+                    "detail": err_txt[:180],
+                }
+            )
+        return {
+            "tasks": [],
+            "sources": list(direct_fetched_sources.values())[:6],
+            "failed_urls": list(failed_urls_by_url.values())[:6],
+            "llm_calls": 1,
+            "error": err_txt,
+        }
 
     if not tasks:
         if on_trace is not None:
@@ -449,7 +450,7 @@ async def run_canvas_mini_research(
             convo_uuid=convo_uuid,
             session=subagent_session,
             source_scope=list(source_scope),
-            excluded_docs=[],
+            excluded_docs=list(excluded_docs),
             search_mode="hybrid",
             allow_web=has_live_web,
             serp_api_key=serp_api_key,
@@ -458,7 +459,7 @@ async def run_canvas_mini_research(
             byok_api_key=byok_api_key,
             base_url=base_url,
             model=model,
-            use_graph=bool(source_scope),
+            use_graph=True,
             docs_meta=dict(docs_meta),
             max_tool_calls=task.budget.max_tool_calls,
             enforce_empty_scope=False,

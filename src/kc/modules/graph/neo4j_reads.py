@@ -48,13 +48,17 @@ def validate_edge_types(
         return [t for t in default if t in ALLOWED_EDGE_TYPES]
     out: list[str] = []
     seen: set[str] = set()
+    invalid: list[str] = []
     for raw in edge_types:
         val = str(raw).strip()
-        if val in ALLOWED_EDGE_TYPES and val not in seen:
-            seen.add(val)
-            out.append(val)
-    if not out:
-        return [t for t in default if t in ALLOWED_EDGE_TYPES]
+        if val in ALLOWED_EDGE_TYPES:
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        elif val:
+            invalid.append(val)
+    if invalid and not out:
+        raise ValueError(f"Unsupported edge types: {invalid}")
     return out
 
 
@@ -64,11 +68,17 @@ def validate_target_types(target_types: Sequence[str] | None) -> list[str] | Non
         return None
     out: list[str] = []
     seen: set[str] = set()
+    invalid: list[str] = []
     for raw in target_types:
         val = str(raw).strip()
-        if val in ALLOWED_NODE_TYPES and val not in seen:
-            seen.add(val)
-            out.append(val)
+        if val in ALLOWED_NODE_TYPES:
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        elif val:
+            invalid.append(val)
+    if invalid and not out:
+        raise ValueError(f"Unsupported target node types: {invalid}")
     return out or None
 
 
@@ -270,9 +280,10 @@ async def neo4j_architecture_lint(
       AND (
         b.status = 'superseded'
         OR EXISTS {
-          MATCH (sup:Node {project_uuid: $project_uuid})-[:SUPERSEDES]->(b)
+          MATCH (sup:Node {project_uuid: $project_uuid})-[sup_rel:SUPERSEDES]->(b)
           WHERE sup.node_uuid IN $allowed_ids
             AND coalesce(sup.status, 'agreed') <> 'rejected'
+            AND coalesce(sup_rel.scope, 'full') = 'full'
         }
       )
     RETURN a.node_uuid AS source_uuid, b.node_uuid AS target_uuid, type(r) AS edge_type

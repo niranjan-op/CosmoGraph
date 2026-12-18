@@ -23,12 +23,6 @@ from src.kc.modules.exports import (
 )
 from src.kc.modules.research import events as events_mod
 from src.kc.modules.research import graph as graph_mod
-from src.kc.modules.research.deslop import (
-    clean_document_title,
-    deslop_markdown,
-    infer_document_genre,
-    strip_internal_report_sections,
-)
 from src.kc.modules.research.graph import (
     AnalyseOutput,
     PlanOutput,
@@ -54,67 +48,6 @@ from src.kc.modules.research.schema import (
 from src.kc.modules.research.state import ResearchContext
 from src.kc.modules.research.subagent import SubagentOutcome
 from tests.unit.fakes import ScriptedChatModel
-
-
-def test_deslop_strips_ai_tells_and_preserves_code_urls_and_tables() -> None:
-    raw = """\
-Sure, here is the comprehensive SRS document for your project.
-
-## R1: System Overview
-
-According to the provided documents, the platform leverages cutting-edge PostgreSQL to delve into data seamlessly (proposal.pdf, p. 3).
-It is worth noting that the CLI runs `utilize --leverage` against https://example.com/delve-api.
-
-| Module | Purpose |
-| :--- | :--- |
-| Auth | Utilizes JWT tokens |
-
-```python
-# Do not touch code comments: leverage cutting-edge delve
-def utilize():
-    return "seamlessly"
-```
-
-## Evidence Gaps
-
-- Missing SLA target.
-
-## Conflicts
-
-- Budget mismatch.
-
-## Sources
-
-- proposal.pdf (p. 3)
-
-I hope this helps! Let me know if you would like me to revise anything.
-"""
-    cleaned = deslop_markdown(strip_internal_report_sections(raw))
-
-    assert "Sure, here is" not in cleaned
-    assert "I hope this helps" not in cleaned
-    assert "According to the provided documents" not in cleaned
-    assert "(proposal.pdf, p. 3)" not in cleaned
-    assert "It is worth noting" not in cleaned
-    assert "## R1:" not in cleaned
-    assert "## System Overview" in cleaned
-    assert "## Evidence Gaps" not in cleaned
-    assert "## Conflicts" not in cleaned
-    assert "## Sources" not in cleaned
-    assert "uses modern PostgreSQL to examine data cleanly." in cleaned
-    assert "| Auth | Uses JWT tokens |" in cleaned
-    # Inline code, URLs, and fenced code blocks must remain untouched.
-    assert "`utilize --leverage`" in cleaned
-    assert "https://example.com/delve-api" in cleaned
-    assert 'def utilize():\n    return "seamlessly"' in cleaned
-
-
-def test_infer_document_genre_and_clean_title() -> None:
-    assert infer_document_genre("Create an SRS following IEEE 830") == "Software Requirements Specification (SRS)"
-    assert infer_document_genre("Draft a project proposal for funding") == "Project Proposal"
-    assert infer_document_genre("Write an executive brief for leadership") == "Executive Brief"
-    assert clean_document_title("Create an SRS for Atlas Platform?") == "SRS for Atlas Platform"
-    assert clean_document_title("Deep Research Report: Payments Architecture") == "Payments Architecture"
 
 
 @pytest.mark.asyncio

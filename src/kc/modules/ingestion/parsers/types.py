@@ -3,7 +3,6 @@ from pathlib import Path
 
 from fastapi import HTTPException, UploadFile
 
-
 MAX_FILE_SIZE_MB = 5
 
 MAX_FILE_SIZE = MAX_FILE_SIZE_MB * 1024 * 1024

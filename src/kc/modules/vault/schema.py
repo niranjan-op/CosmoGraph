@@ -130,9 +130,9 @@ class VaultNodeRecord(BaseModel):
     @field_validator("status")
     @classmethod
     def _validate_status(cls, value: str | None) -> str:
-        norm = (value or "agreed").strip().lower()
+        norm = (value or "open").strip().lower()
         if norm not in ALLOWED_STATUSES:
-            return "agreed"
+            raise ValueError(f"Unsupported node status: {value!r} (allowed: {sorted(ALLOWED_STATUSES)})")
         return norm
 
     @model_validator(mode="after")

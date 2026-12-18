@@ -114,6 +114,10 @@ def _encode_texts_sync(texts: list[str], model_name: str) -> list[list[float]]:
     else:
         pooled = token_embeddings
 
+    if pooled.shape[-1] != EMBED_DIMS:
+        raise ValueError(
+            f"Embedding model {model_name!r} returned {pooled.shape[-1]} dims, expected EMBED_DIMS={EMBED_DIMS}"
+        )
     norms = np.linalg.norm(pooled, axis=1, keepdims=True)
     normalized = pooled / np.maximum(norms, 1e-12)
     return normalized.tolist()

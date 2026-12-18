@@ -320,6 +320,7 @@ async def test_auto_backend_falls_back_to_postgres_and_strict_neo4j_raises(monke
     ]
     edges = [{"edge_uuid": "e1", "src_node": n2, "dst_node": n1, "type": "RELIES_ON", "kind": None, "scope": None, "aspects": []}]
     sess_cls = _build_graph_pg_session(nodes=nodes, edges=edges)
+    monkeypatch.setattr(analytics.settings, "neo4j_enabled", True)
     monkeypatch.setattr(read_tools, "SessionLocal", sess_cls)
     monkeypatch.setattr(analytics, "SessionLocal", sess_cls)
     monkeypatch.setattr(sync, "SessionLocal", sess_cls)
@@ -353,6 +354,7 @@ async def test_sync_upsert_scopes_project_uuid_and_purge_deletes_project(monkeyp
 
     recorded: list[tuple[str, dict]] = []
     sess_cls = _build_graph_pg_session(nodes=[], edges=[])
+    monkeypatch.setattr(sync.settings, "neo4j_enabled", True)
     monkeypatch.setattr(sync, "SessionLocal", sess_cls)
     monkeypatch.setattr(sync, "get_driver", lambda: _make_neo_driver(recorded, lambda _q, _p: []))
 
@@ -619,6 +621,73 @@ async def test_proactive_blast_radius_routing_and_data_first_xml_prompts(monkeyp
     sys_prompt = str(scripted.calls[0][0].content)
     assert "<workspace_manifest>" in sys_prompt
     assert "analyze_impact" in sys_prompt
+
+
+async def test_disabled_neo4j_uses_postgres_directly_and_sync_route_updates_postgres(monkeypatch):
+    read_tools.invalidate_allowed_nodes_cache()
+    n1, n2 = str(uuid.uuid4()), str(uuid.uuid4())
+    nodes = [
+        {"node_uuid": n1, "type": "Decision", "role": "Decision", "layer": "Why", "name": "D1", "summary": "S1", "text": "", "status": "agreed", "doc_uuids": ["d1"], "active_doc_uuids": ["d1"]},
+        {"node_uuid": n2, "type": "Module", "role": "Structure", "layer": "What", "name": "M1", "summary": "S2", "text": "", "status": "agreed", "doc_uuids": ["d1"], "active_doc_uuids": ["d1"]},
+    ]
+    edges = [{"edge_uuid": "e1", "src_node": n2, "dst_node": n1, "type": "RELIES_ON", "kind": None, "scope": None, "aspects": []}]
+    sess_cls = _build_graph_pg_session(nodes=nodes, edges=edges)
+    monkeypatch.setattr(analytics.settings, "neo4j_enabled", False)
+    monkeypatch.setattr(read_tools, "SessionLocal", sess_cls)
+    monkeypatch.setattr(analytics, "SessionLocal", sess_cls)
+
+    def fail_if_neo4j_called():
+        raise AssertionError("Neo4j driver must not be called when neo4j_enabled=False")
+
+    monkeypatch.setattr(neo4j_reads, "get_driver", fail_if_neo4j_called)
+
+    impact_res = await analytics.impact_analysis("p1", n1, backend="auto")
+    assert impact_res["graph_source"] == "postgres"
+    assert impact_res["fallback_reason"] is None
+    assert [i["node_uuid"] for i in impact_res["impacted"]] == [n2]
+
+    path_res = await read_tools.path_between("p1", n1, n2, backend="auto")
+    assert len(path_res) == 2
+
+    # POST /projects/{project_uuid}/graph/sync updates PostgreSQL cleanly instead of calling AuraDB
+    proj_id = str(uuid.uuid4())
+
+    class WriteRouteSession:
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM project_members" in sql:
+                return FakePgResult(scalar="edit")
+            if "FROM canvas_sessions" in sql:
+                return FakePgResult(rows=[])
+            if "AS total_nodes" in sql:
+                return FakePgResult(rows=[{"total_nodes": 4, "total_edges": 3}])
+            return FakePgResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    async def override_user():
+        return {"user_uuid": str(uuid.uuid4()), "email": "dev@example.com", "display_name": "Dev"}
+
+    async def override_sess():
+        yield WriteRouteSession()
+
+    main.app.dependency_overrides[get_current_user] = override_user
+    main.app.dependency_overrides[get_session] = override_sess
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as ac:
+            r_sync = await ac.post(f"/projects/{proj_id}/graph/sync")
+            assert r_sync.status_code == 200
+            body = r_sync.json()
+            assert body["backend"] == "postgres"
+            assert body["neo4j_enabled"] is False
+            assert body["total_nodes"] == 4
+            assert body["total_edges"] == 3
+    finally:
+        main.app.dependency_overrides.clear()
 
 
 async def _async_val(val):

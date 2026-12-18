@@ -182,20 +182,27 @@ def _parse_table(tokens: list[Token], i: int) -> tuple[Table, int]:
 
 def _inline_runs(inline: Token) -> list[Run]:
     runs: list[Run] = []
-    bold = italic = strike = False
+    bold_depth = italic_depth = strike_depth = 0
     link: str | None = None
     for child in inline.children or []:
         kind = child.type
+        bold, italic, strike = bold_depth > 0, italic_depth > 0, strike_depth > 0
         if kind == "text":
             runs.append(Run(child.content, bold, italic, False, strike, link))
         elif kind == "code_inline":
             runs.append(Run(child.content, bold, italic, True, strike, link))
-        elif kind in ("strong_open", "strong_close"):
-            bold = kind == "strong_open"
-        elif kind in ("em_open", "em_close"):
-            italic = kind == "em_open"
-        elif kind in ("s_open", "s_close"):
-            strike = kind == "s_open"
+        elif kind == "strong_open":
+            bold_depth += 1
+        elif kind == "strong_close":
+            bold_depth = max(0, bold_depth - 1)
+        elif kind == "em_open":
+            italic_depth += 1
+        elif kind == "em_close":
+            italic_depth = max(0, italic_depth - 1)
+        elif kind == "s_open":
+            strike_depth += 1
+        elif kind == "s_close":
+            strike_depth = max(0, strike_depth - 1)
         elif kind == "link_open":
             link = safe_link(str(child.attrGet("href") or ""))
         elif kind == "link_close":
@@ -204,8 +211,10 @@ def _inline_runs(inline: Token) -> list[Run]:
             runs.append(Run(" ", bold, italic, False, strike, link))
         elif kind == "hardbreak":
             runs.append(Run("\n", bold, italic, False, strike, link))
-        elif kind == "image" and child.content:
-            runs.append(Run(child.content, bold, italic, False, strike, link))
+        elif kind == "image":
+            alt = child.content or "".join(c.content for c in (child.children or []) if c.content)
+            if alt:
+                runs.append(Run(alt, bold, italic, False, strike, link))
     return _merge_runs(runs)
 
 

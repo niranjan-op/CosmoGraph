@@ -11,12 +11,15 @@ class Settings(DbSettings):
 
     db_pool_size: int = 12
     db_max_overflow: int = 12
+    db_pool_pre_ping: bool = False
 
     firebase_project_id: str
     firebase_auth_emulator_host: str | None = None
+    allow_dev_auth_tokens: bool = False
 
     # S3 API: MinIO locally, Supabase/Oracle later. On GCS with no keys set, storage.py uses the
     # native client with the runtime service account (orgs often block HMAC/SA key creation).
+    storage_backend: Literal["s3", "gcs", "local"] | None = None
     s3_endpoint: str
     s3_access_key: str = Field(
         default="",
@@ -72,7 +75,13 @@ class Settings(DbSettings):
     research_min_new_findings_per_wave: int = 1
     research_plan_drafts_per_day: int = 3
     research_monthly_runs: int = 1
+    research_max_active_runs_per_user: int = 1
     research_checkpoint_pool_size: int = 4
+    artifact_tier: Literal["light", "medium", "reasoning"] = "medium"
+    max_file_size_mb: int = 5
+    max_figures_per_doc: int = 20
+    pdf_max_rendered_pages: int = 25
+    web_search_grounding_model: str = "gemini-2.5-flash"
     # OpenRouter :free limits (verified 2026-12-02): 20 req/min globally per account;
     # 50 req/day (<$10 lifetime credits) or 1,000 req/day (>=$10 lifetime credits), resetting 00:00 UTC.
     llm_max_concurrency: int = 8
@@ -110,6 +119,7 @@ class Settings(DbSettings):
     pdf_smart_skip_enabled: bool = True
     llamaparse_api_key: str | None = None
     llamaparse_base_url: str = "https://api.cloud.llamaindex.ai"
+    llamaparse_api_version: str = "2026-03-01"
     llamaparse_tier: Literal["fast", "cost_effective", "agentic", "agentic_plus"] = "cost_effective"
     llamaparse_global_monthly_credits: int = 10000
     llamaparse_user_monthly_credits: int = 400
@@ -127,6 +137,10 @@ class Settings(DbSettings):
     chat_compact_trigger_messages: int = 12
     chat_compact_trigger_chars: int = 12000
     chat_summary_max_chars: int = 3500
+    # Discovery Canvas Board Limits
+    canvas_max_boards_per_session: int = 15
+    canvas_max_boards_per_project: int = 45
+    canvas_max_batch_create_boards: int = 3
     # Per-turn agent tool caps (D029 §6.2)
     agent_tool_limits: dict[str, int] = Field(
         default_factory=lambda: {
@@ -135,7 +149,6 @@ class Settings(DbSettings):
             "web_search": 3,
             "web_fetch": 3,
             "create_document": 1,
-            "tree_of_thoughts": 2,
             "propose_graph_update": 2,
         }
     )
@@ -150,7 +163,8 @@ class Settings(DbSettings):
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
-    # Neo4j AuraDB (Graph projection from Postgres source-of-truth)
+    # Neo4j AuraDB (Graph projection from Postgres source-of-truth; disabled by default until NEO4J_ENABLED=true)
+    neo4j_enabled: bool = False
     neo4j_uri: str | None = None
     neo4j_username: str | None = None
     neo4j_password: str | None = None

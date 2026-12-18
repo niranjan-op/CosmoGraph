@@ -30,14 +30,8 @@ from src.kc.modules.graph.aura import AuraUnavailableError
 from src.kc.modules.graph.curation import create_pending_proposal
 from src.kc.modules.graph.sync import sync_project_to_aura_if_pending
 from src.kc.modules.ingestion.parsers.parse import (
-    complete as complete_job,
-)
-from src.kc.modules.ingestion.parsers.parse import (
     enqueue_job,
     set_job_stage,
-)
-from src.kc.modules.ingestion.parsers.parse import (
-    fail as fail_job,
 )
 from src.kc.modules.usage.budget import (
     AppShutdownError,
@@ -278,10 +272,14 @@ async def run_graph_garden_sweep(
         project_uuid=p_str,
         action="lint_persisted",
         dry_run=effective_dry_run,
-        details={"orphan_nodes": orphan_count, "issue_count": lint_report.get("issue_count", 0)},
+        details={
+            "orphan_nodes": orphan_count,
+            "issue_count": int((lint_report.get("summary") or {}).get("total_issues", 0)),
+        },
     )
 
-    # Pass 2: Semantic near-duplicate discovery via pgvector (+ optional light-tier verification)
+    # Pass 2: Semantic near-duplicate discovery via pgvector (+ light-tier verification required for proposals)
+    sweep_errors: list[str] = []
     dup_pairs = await _find_semantic_duplicate_pairs(
         session,
         project_uuid=p_str,
@@ -293,7 +291,7 @@ async def run_graph_garden_sweep(
         a_uuid = str(pair["a_uuid"])
         b_uuid = str(pair["b_uuid"])
         sim = round(float(pair.get("similarity") or 0.0), 4)
-        should_propose = True
+        should_propose = effective_dry_run
         rationale = f"High vector similarity ({sim:.2f}) between same-type {pair['node_type']} nodes."
         canonical_name = str(pair["a_name"])
 
@@ -336,7 +334,9 @@ async def run_graph_garden_sweep(
                 if verdict.rationale.strip():
                     rationale = verdict.rationale.strip()[:280]
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Garden duplicate LLM check fell back to similarity heuristic: %s", exc)
+                logger.warning("Garden duplicate LLM verification failed for %s/%s: %s", a_uuid, b_uuid, exc)
+                sweep_errors.append(f"duplicate_check:{exc}")
+                should_propose = False
 
         if not should_propose:
             continue
@@ -481,6 +481,7 @@ async def run_graph_garden_sweep(
                                         "dst_uuid": item.agreed_node_uuid,
                                         "type": "SUPERSEDES",
                                         "scope": "partial",
+                                        "aspects": [item.explanation[:120]],
                                         "quote": item.explanation[:240],
                                     }
                                 ],
@@ -495,7 +496,8 @@ async def run_graph_garden_sweep(
                             details=c_dict,
                         )
             except Exception as exc:  # noqa: BLE001
-                logger.debug("Garden contradiction sweep skipped: %s", exc)
+                logger.warning("Garden contradiction sweep failed: %s", exc)
+                sweep_errors.append(f"contradiction_sweep:{exc}")
 
     findings_summary["contradiction_proposals"] = len(proposed_contradictions)
 
@@ -514,9 +516,12 @@ async def run_graph_garden_sweep(
                     details={"applied": aura_synced},
                 )
         except (AuraUnavailableError, Exception) as exc:  # noqa: BLE001
-            logger.debug("Garden Aura sync skipped for %s: %s", p_str, exc)
+            logger.warning("Garden Aura sync failed for %s: %s", p_str, exc)
 
-    next_cursor = last_gardened_change_id if effective_dry_run else latest_change_id
+    # Do not advance cursor or mark 'ok' if Pass 2/3 experienced errors so changes are retried cleanly.
+    next_cursor = last_gardened_change_id if (effective_dry_run or sweep_errors) else latest_change_id
+    final_status = "error" if sweep_errors else "ok"
+    final_error = "; ".join(sweep_errors)[:500] if sweep_errors else None
     await session.execute(
         text(
             """
@@ -525,21 +530,23 @@ async def run_graph_garden_sweep(
                 last_status, last_findings, last_error, updated_at
             )
             VALUES (
-                CAST(:p AS uuid), :cid, now(), 'ok', CAST(:findings AS jsonb), NULL, now()
+                CAST(:p AS uuid), :cid, now(), :st, CAST(:findings AS jsonb), :err, now()
             )
             ON CONFLICT (project_uuid) DO UPDATE
             SET last_gardened_change_id = EXCLUDED.last_gardened_change_id,
                 last_gardened_at = now(),
-                last_status = 'ok',
+                last_status = EXCLUDED.last_status,
                 last_findings = EXCLUDED.last_findings,
-                last_error = NULL,
+                last_error = EXCLUDED.last_error,
                 updated_at = now()
             """
         ),
         {
             "p": p_str,
             "cid": next_cursor,
+            "st": final_status,
             "findings": json.dumps(findings_summary, default=str),
+            "err": final_error,
         },
     )
     await _record_audit(
@@ -675,17 +682,15 @@ async def enqueue_due_garden_jobs(
         u_uuid = str(row["user_uuid"]) if row.get("user_uuid") else None
         if not u_uuid:
             continue
-        job = await enqueue_job(
+        job_id = await enqueue_job(
             session,
             project_uuid=p_uuid,
             user_uuid=u_uuid,
             job_type="graph_garden",
             payload={"project_uuid": p_uuid, "dry_run": dry_run, "force": False},
             idempotency_key=f"garden:{p_uuid}:{day_tag}",
-            priority=50,
-            max_attempts=2,
         )
-        enqueued.append({"project_uuid": p_uuid, "job_id": str(job.get("job_id") or "")})
+        enqueued.append({"project_uuid": p_uuid, "job_id": str(job_id or "")})
     return enqueued
 
 
@@ -701,22 +706,16 @@ async def run_graph_garden_job(job: dict[str, Any]) -> None:
 
     async with SessionLocal() as session:
         try:
-            await set_job_stage(session, job_id, "sweeping", 25)
-            await session.commit()
-            result = await run_graph_garden_sweep(
+            await set_job_stage(job_id, "sweeping")
+            await run_graph_garden_sweep(
                 session,
                 project_uuid=project_uuid,
                 dry_run=dry_run,
                 force=force,
             )
-            await set_job_stage(session, job_id, "completed", 100)
-            await complete_job(session, job_id, result=result)
             await session.commit()
-        except Exception as exc:
+            await set_job_stage(job_id, "completed")
+        except Exception:
             logger.exception("Graph garden job %s failed for project %s", job_id, project_uuid)
-            try:
-                await session.rollback()
-                await fail_job(session, job_id, scrub_secrets(str(exc))[:500])
-                await session.commit()
-            except Exception:  # noqa: BLE001, S110
-                pass
+            await session.rollback()
+            raise

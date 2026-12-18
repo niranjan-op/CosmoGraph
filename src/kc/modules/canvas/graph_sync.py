@@ -10,8 +10,9 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.cache import invalidate_project_cache
 from src.kc.modules.canvas.schemas import CanvasCard
-from src.kc.modules.graph.aura import AuraUnavailableError
+from src.kc.modules.graph.aura import AuraUnavailableError, is_aura_configured
 from src.kc.modules.graph.gateway import (
     ALLOWED_EDGE_TYPES,
     ALLOWED_NODE_TYPES,
@@ -26,68 +27,16 @@ from src.kc.modules.graph.sync import sync_project_to_aura
 logger = logging.getLogger(__name__)
 _BG_SYNC_TASKS: set[asyncio.Task[Any]] = set()
 
-_CANONICAL_WORD_MAP: dict[str, str] = {
-    "application": "app",
-    "applications": "app",
-    "database": "store",
-    "databases": "store",
-    "datastore": "store",
-    "datastores": "store",
-    "db": "store",
-    "storage": "store",
-    "entry": "item",
-    "entries": "item",
-    "users": "user",
-    "audience": "user",
-}
-
-_EDGE_TYPE_ALIASES: dict[str, str] = {
-    "DEPENDS_ON": "RELIES_ON",
-    "USES": "RELIES_ON",
-    "REQUIRES": "RELIES_ON",
-    "CONSTRAINS": "JUSTIFIES",
-    "DRIVES": "JUSTIFIES",
-    "MOTIVATES": "JUSTIFIES",
-    "IMPLEMENTS": "SATISFIES",
-    "FULFILLS": "SATISFIES",
-    "CONTAINS": "DECOMPOSES_INTO",
-    "INCLUDES": "DECOMPOSES_INTO",
-    "STORES": "WRITES",
-    "SAVES": "WRITES",
-    "PERSISTS": "WRITES",
-    "QUERIES": "READS",
-    "FETCHES": "READS",
-    "ANSWERS": "RESOLVES",
-    "REPLACES": "SUPERSEDES",
-}
-
-
 def normalize_graph_node_key(name: str) -> str:
-    """Canonical lexical key for deduplicating trivial variants (e.g. 'Notes Application' == 'Notes App')."""
+    """Case-insensitive normalized lexical key for exact node name deduplication."""
     tokens: list[str] = re.findall(r"[a-z0-9]+", (name or "").lower())
-    # Collapse two-word 'data store' into 'store'
-    collapsed: list[str] = []
-    i = 0
-    while i < len(tokens):
-        if i + 1 < len(tokens) and tokens[i] == "data" and tokens[i + 1] == "store":
-            collapsed.append("store")
-            i += 2
-            continue
-        raw_tok = tokens[i]
-        tok = _CANONICAL_WORD_MAP.get(raw_tok, raw_tok)
-        if len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
-            tok = tok[:-1]
-        collapsed.append(tok)
-        i += 1
-    return " ".join(collapsed)
+    return " ".join(tokens)
 
 
 def normalize_graph_edge_type(raw_type: str) -> str | None:
-    """Map common LLM edge-type synonyms onto Graph Schema v1.1 `ALLOWED_EDGE_TYPES`."""
+    """Validate edge type against Graph Schema v1.1 `ALLOWED_EDGE_TYPES`."""
     cleaned = str(raw_type or "").strip().upper().replace(" ", "_").replace("-", "_")
-    if cleaned in ALLOWED_EDGE_TYPES:
-        return cleaned
-    return _EDGE_TYPE_ALIASES.get(cleaned)
+    return cleaned if cleaned in ALLOWED_EDGE_TYPES else None
 
 
 async def load_project_graph_summary(
@@ -170,21 +119,28 @@ async def count_project_graph_nodes(session: AsyncSession, *, project_uuid: str)
             )
         ).scalar_one()
         return int(cnt or 0)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to count project graph nodes for %s: %s", project_uuid, exc)
         return 0
 
 
 async def _best_effort_aura_sync(project_uuid: str) -> None:
     invalidate_allowed_nodes_cache(project_uuid)
+    invalidate_project_cache(project_uuid)
+    if not is_aura_configured():
+        return
     try:
         await sync_project_to_aura(str(project_uuid))
     except (AuraUnavailableError, Exception) as exc:  # noqa: BLE001
-        logger.debug("Non-blocking Aura sync skipped for %s: %s", project_uuid, exc)
+        logger.warning("Non-blocking Aura sync failed for %s: %s", project_uuid, exc)
 
 
 def _schedule_aura_sync(project_uuid: str) -> None:
-    """Invalidate local cache immediately and replay AuraDB sync in the background."""
+    """Invalidate local Postgres graph caches immediately and replay AuraDB sync only when enabled."""
     invalidate_allowed_nodes_cache(project_uuid)
+    invalidate_project_cache(project_uuid)
+    if not is_aura_configured():
+        return
     try:
         task = asyncio.create_task(_best_effort_aura_sync(project_uuid))
     except RuntimeError:
@@ -282,7 +238,6 @@ async def sync_canvas_graph_updates(
                         merge_into_uuid=item["existing_uuid"],
                     )
                 else:
-                    # Use gateway's semantic vector similarity check before inserting a new node
                     res = await create_or_merge_node(
                         project_uuid=p_str,
                         node_type=item["ntype"],
@@ -295,24 +250,38 @@ async def sync_canvas_graph_updates(
                         convo_uuid=convo_uuid,
                         evidence=evidence,
                         action="check",
-                        skip_embedding=True,
                     )
                     if res.get("status") == "duplicate_candidates" and res.get("candidates"):
-                        top_uuid = str(res["candidates"][0]["node_uuid"])
-                        res = await create_or_merge_node(
-                            project_uuid=p_str,
-                            node_type=item["ntype"],
-                            name=item["name"],
-                            summary=item["summary"],
-                            body_text=item["body_text"],
-                            aliases=item["aliases"],
-                            status=item["status"],
-                            created_by=user_uuid,
-                            convo_uuid=convo_uuid,
-                            evidence=evidence,
-                            action="merge_into",
-                            merge_into_uuid=top_uuid,
-                        )
+                        exact_hits = [c for c in res["candidates"] if c.get("match_kind") == "exact"]
+                        if exact_hits:
+                            res = await create_or_merge_node(
+                                project_uuid=p_str,
+                                node_type=item["ntype"],
+                                name=item["name"],
+                                summary=item["summary"],
+                                body_text=item["body_text"],
+                                aliases=item["aliases"],
+                                status=item["status"],
+                                created_by=user_uuid,
+                                convo_uuid=convo_uuid,
+                                evidence=evidence,
+                                action="merge_into",
+                                merge_into_uuid=str(exact_hits[0]["node_uuid"]),
+                            )
+                        else:
+                            res = await create_or_merge_node(
+                                project_uuid=p_str,
+                                node_type=item["ntype"],
+                                name=item["name"],
+                                summary=item["summary"],
+                                body_text=item["body_text"],
+                                aliases=item["aliases"],
+                                status=item["status"],
+                                created_by=user_uuid,
+                                convo_uuid=convo_uuid,
+                                evidence=evidence,
+                                action="create_new",
+                            )
                 return {
                     "node_uuid": str(res["node_uuid"]),
                     "name": item["name"],
@@ -404,10 +373,11 @@ async def sync_card_action_to_graph(
 
     if card.kind == "tradeoff" and card.tradeoff_options:
         if action == "adopt":
-            chosen = next(
-                (o for o in card.tradeoff_options if o.id == option_id),
-                card.tradeoff_options[0],
-            )
+            chosen = next((o for o in card.tradeoff_options if o.id == option_id), None)
+            if chosen is None:
+                if option_id:
+                    raise ValueError(f"Unknown tradeoff option_id: {option_id!r}")
+                chosen = card.tradeoff_options[0]
             decision_name = f"{card.title}: {chosen.name}"
             nodes.append(
                 {

@@ -432,7 +432,16 @@ async def test_query_rewriter_citation_scoping_and_agent_turn(monkeypatch):
             "c_allowed": {"chunk_id": "c_allowed", "doc_uuid": "d1", "text": "Cloud SQL rationale", "page_start": 2, "score": 0.91},
             "c_excluded_doc": {"chunk_id": "c_excluded_doc", "doc_uuid": "d2", "text": "Excluded doc"},
         },
-        shown_nodes={"n_allowed": {"node_uuid": "n_allowed", "name": "D026", "type": "Decision", "summary": "Cloud SQL"}},
+        shown_nodes={
+            "n_allowed": {
+                "node_uuid": "n_allowed",
+                "name": "D026",
+                "type": "Decision",
+                "summary": "Cloud SQL",
+                "doc_uuid": "d1",
+                "filename": "spec.pdf",
+            }
+        },
         shown_urls={"https://shown.example": {"title": "Docs", "url": "https://shown.example", "snippet": "Web text"}},
         allowed_doc_uuids={"d1"},
         excluded_doc_uuids={"d2"},
@@ -594,11 +603,29 @@ async def test_proposals_conflicts_and_artifact_versioning(monkeypatch):
                 )
             return FakeScalarResult()
 
+    from langchain_core.messages import AIMessage
+    from tests.unit.fakes import ScriptedChatModel
+
+    conflict_model = ScriptedChatModel(
+        responses=[
+            conflicts.ConflictReport(
+                conflicts=[
+                    conflicts.ConflictFinding(
+                        node_uuid="n-cloudsql",
+                        node_name="Cloud SQL Postgres",
+                        chunk_id="chk-1",
+                        explanation="Document advises avoiding Cloud SQL in favor of SQLite.",
+                        severity="high",
+                    )
+                ]
+            )
+        ]
+    )
     conf = await conflicts.check_document_conflicts(
         FakeConflictSession(),  # type: ignore[arg-type]
         project_uuid="p1",
         doc_uuid="d1",
-        use_llm=False,
+        model=conflict_model,
     )
     assert len(conf["conflicts"]) == 1
     assert conf["conflicts"][0]["node_uuid"] == "n-cloudsql"
@@ -650,6 +677,12 @@ async def test_proposals_conflicts_and_artifact_versioning(monkeypatch):
         ),
     )
     art_sess = FakeArtifactSession()
+    art_model = ScriptedChatModel(
+        responses=[
+            AIMessage(content="# System Plan\n\nCloud SQL architecture."),
+            AIMessage(content="# System Plan v2\n\nUpdated architecture."),
+        ]
+    )
     v1 = await generate_project_artifact(
         art_sess,  # type: ignore[arg-type]
         project_uuid="p1",
@@ -658,6 +691,7 @@ async def test_proposals_conflicts_and_artifact_versioning(monkeypatch):
         title="System Plan",
         mode="byok",
         byok_api_key="byok_key_123456",
+        model=art_model,
         consume_quota=False,
     )
     assert v1["type"] == "other"
@@ -671,6 +705,7 @@ async def test_proposals_conflicts_and_artifact_versioning(monkeypatch):
         artifact_uuid="art-1",
         mode="byok",
         byok_api_key="byok_key_123456",
+        model=art_model,
         consume_quota=False,
     )
     assert v2["version"] == 2
@@ -1382,15 +1417,14 @@ async def test_tool_loop_dedup_and_raw_tool_leak_synthesis_recovery(monkeypatch)
         ]
     )
     monkeypatch.setattr(agent, "chat_model_for_request", lambda **kw: (leaky, "nvidia/nemotron-3.5-lightning:free"))
-    fallback_res = await agent.run_agentic_turn(
-        project_uuid="p-dedup",
-        user_uuid="u-1",
-        query="How does sidebar filtering work?",
-        mode="managed",
-        use_tools=True,
-    )
-    assert "[TOOL " not in fallback_res["answer"]
-    assert "could not find enough grounded information" in fallback_res["answer"].lower()
+    with pytest.raises(RuntimeError, match="empty answer"):
+        await agent.run_agentic_turn(
+            project_uuid="p-dedup",
+            user_uuid="u-1",
+            query="How does sidebar filtering work?",
+            mode="managed",
+            use_tools=True,
+        )
 
 
 async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
@@ -1416,9 +1450,9 @@ async def test_serpapi_error_refund_and_web_mode_visibility(monkeypatch):
     assert sess.search_cache == {}
     assert sess.usage_rows[("user", "u1", "serp_search")] == 0
 
-    # 2. Usage summary reports boolean web_search_status without server SerpApi key
+    # 2. Usage summary reports boolean web_search_status from actual Vertex config (without server SerpApi key)
     assert not hasattr(usage_svc.settings, "serpapi_api_key")
-    monkeypatch.setattr(usage_svc.settings, "openrouter_api_key", "or_dummy_key")
+    monkeypatch.setattr(usage_svc.settings, "google_genai_use_vertexai", False)
     summary = await usage_svc.get_user_usage_summary(sess, "u1")  # type: ignore[arg-type]
     assert summary["web_search_status"] == {
         "vertex_enabled": False,

@@ -181,12 +181,17 @@ export interface WorkspaceMessage {
   created_at: string
 }
 
+export type ConversationKind = 'normal' | 'canvas'
+
 export interface WorkspaceConversation {
   convo_uuid: string
   project_uuid: string
   created_by: string
   title: string
   visibility: ConversationVisibility
+  kind?: ConversationKind
+  session_uuid?: string | null
+  board_count?: number
   excluded_doc_uuids: string[]
   summary?: string | null
   compacted_message_count?: number
@@ -873,6 +878,9 @@ export function mapApiConversationToWorkspace(
     created_by: convo.created_by,
     title: convo.title || 'New conversation',
     visibility: convo.visibility,
+    kind: convo.kind ?? 'normal',
+    session_uuid: convo.session_uuid ?? null,
+    board_count: convo.board_count ?? 0,
     excluded_doc_uuids: convo.excluded_doc_uuids || [],
     summary: convo.summary ?? null,
     compacted_message_count: convo.compacted_message_count ?? 0,

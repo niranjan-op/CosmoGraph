@@ -3,11 +3,15 @@ import io
 import json
 import logging
 import os
+import re
+import sys
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Annotated, Any, Literal, NoReturn
+
+logger = logging.getLogger(__name__)
 
 import firebase_admin
 import openai
@@ -23,6 +27,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -30,6 +35,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.auth import get_current_user
+from src.kc.core.cache import (
+    invalidate_project_cache,
+    project_tag,
+    read_response_cache,
+    user_tag,
+)
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal, engine, get_session
 from src.kc.core.llm import scrub_secrets
@@ -55,24 +66,50 @@ from src.kc.modules.canvas.graph_sync import (
     update_project_graph_node,
 )
 from src.kc.modules.canvas.schemas import (
+    BatchCreateBoardsRequest,
     CanvasActionRequest,
     CanvasBootstrapRequest,
     CanvasTurnRequest,
     CanvasVisualReviewRequest,
     CreateBoardRequest,
+    CreateCanvasSessionRequest,
+    CreateCanvasThreadRequest,
+    DuplicateBoardRequest,
     SaveBoardRequest,
     UpdateGraphNodeRequest,
 )
 from src.kc.modules.canvas.service import (
+    CanvasBoardLimitError,
     CanvasRevisionConflictError,
     apply_canvas_action,
     bootstrap_canvas_project,
-    create_board as create_canvas_board,
-    delete_board as delete_canvas_board,
+    create_canvas_session,
+    create_canvas_thread,
+    delete_canvas_thread,
     get_or_create_canvas_session,
+    list_boards_dashboard,
+    list_canvas_sessions,
+    list_canvas_threads,
     save_board_scene,
     sync_canvas_session_to_graph,
+    sync_project_graph_to_postgres,
 )
+from src.kc.modules.canvas.service import (
+    create_board as create_canvas_board,
+)
+from src.kc.modules.canvas.service import (
+    create_boards_batch as create_canvas_boards_batch,
+)
+from src.kc.modules.canvas.service import (
+    delete_board as delete_canvas_board,
+)
+from src.kc.modules.canvas.service import (
+    duplicate_board as duplicate_canvas_board,
+)
+from src.kc.modules.canvas.service import (
+    get_board_detail as get_canvas_board_detail,
+)
+from src.kc.modules.canvas.thumbnails import resolve_starter_template
 from src.kc.modules.canvas.visual_review import review_and_repair_canvas_board
 from src.kc.modules.chat.agent import (
     _finalize_ai_message,
@@ -198,10 +235,38 @@ from src.kc.modules.websearch.service import WebSearchRestrictedError
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
 
+def _install_windows_proactor_noise_filter() -> None:
+    """Suppress harmless Windows ProactorEventLoop WinError 10054 noise when remote peers close sockets."""
+    if sys.platform != "win32":
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    prev_handler = loop.get_exception_handler()
+
+    def _handler(cur_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        msg = str(context.get("message") or "")
+        if (
+            isinstance(exc, ConnectionResetError)
+            and getattr(exc, "winerror", None) == 10054
+            and "_ProactorBasePipeTransport._call_connection_lost" in msg
+        ):
+            return
+        if prev_handler is not None:
+            prev_handler(cur_loop, context)
+        else:
+            cur_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Keep startup free of blocking DB calls/migrations so Cloud Run binds $PORT immediately;
     # the research checkpointer initializes lazily on first use.
+    _install_windows_proactor_noise_filter()
     tasks = []
     if settings.run_local_workers:
         # local dev only; in production the worker is a Cloud Run Job (python -m src.kc.worker)
@@ -243,6 +308,27 @@ def _shutdown_json_response(exc: AppShutdownError) -> JSONResponse:
     )
 
 
+_PROJECT_PATH_UUID_RE = re.compile(
+    r"/projects/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+
+
+class _SelectiveGZipMiddleware:
+    """Apply GZip compression to normal JSON/SVG responses while keeping SSE streams unbuffered."""
+
+    def __init__(self, asgi_app: Any, *, minimum_size: int = 1024) -> None:
+        self._raw_app = asgi_app
+        self._gzip_app = GZipMiddleware(asgi_app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if "/stream" in path or path.endswith("/events"):
+                await self._raw_app(scope, receive, send)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
 @app.middleware("http")
 async def global_daily_limit_middleware(request: Request, call_next):
     if request.method == "OPTIONS" or request.url.path in ("/healthz", "/system/status"):
@@ -264,7 +350,22 @@ async def global_daily_limit_middleware(request: Request, call_next):
                 logging.getLogger(__name__).debug("Skipping global api_request DB meter (DB unavailable): %s", db_exc)
     except AppShutdownError as exc:
         return _shutdown_json_response(exc)
-    return await call_next(request)
+    response = await call_next(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and response.status_code < 500:
+        path = request.url.path
+        m = _PROJECT_PATH_UUID_RE.search(path)
+        if m:
+            invalidate_project_cache(m.group(1))
+        if (
+            path.startswith("/projects")
+            or path.startswith("/boards")
+            or path.startswith("/canvas")
+            or path.startswith("/invites")
+            or path.startswith("/jobs")
+        ):
+            read_response_cache.invalidate_tag("global:projects")
+            read_response_cache.invalidate_tag("global:boards")
+    return response
 
 
 cors_origins = [
@@ -276,6 +377,7 @@ cors_origins = [
     if origin.strip()
 ]
 
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
@@ -371,7 +473,7 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
                 detail={
                     "code": "UPSTREAM_TIMEOUT",
                     "message": (
-                        "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low."
+                        "The selected model took too long to respond. Try switching to a faster model or setting Reasoning Effort to Low."
                     ),
                 },
             )
@@ -388,13 +490,15 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
             detail={
                 "code": "UPSTREAM_TIMEOUT",
                 "message": (
-                    "The selected model took too long to respond. Try switching to Nemotron 3.5 Lightning or setting Reasoning Effort to Low."
+                    "The selected model took too long to respond. Try switching to a faster model or setting Reasoning Effort to Low."
                 ),
             },
         )
     if isinstance(exc, WebSearchRestrictedError):
         return HTTPException(status_code=403, detail=str(exc))
     if isinstance(exc, ConversationWindowFullError):
+        return HTTPException(status_code=409, detail=exc.to_dict())
+    if isinstance(exc, CanvasBoardLimitError):
         return HTTPException(status_code=409, detail=exc.to_dict())
     if isinstance(exc, CanvasRevisionConflictError):
         return HTTPException(status_code=409, detail=str(exc))
@@ -559,16 +663,19 @@ async def delete_my_profile(user: CurrentUser, session: DBSession):
     return {"deleted": True}
 
 
-MODEL_SET_NAMES = ("nvidia",)
 MODEL_TIER_NAMES = ("light", "medium", "reasoning")
+
+
+def _configured_model_sets() -> tuple[str, ...]:
+    return tuple(settings.model_sets.keys())
 
 
 @app.get("/models/catalog")
 async def get_models_catalog(user: CurrentUser) -> dict[str, dict[str, list[str]]]:
     _ = user
     out: dict[str, dict[str, list[str]]] = {}
-    for set_name in MODEL_SET_NAMES:
-        allowed = sorted(allowed_models_for_set(set_name))
+    for set_name in _configured_model_sets():
+        allowed = sorted(allowed_models_for_set(set_name))  # type: ignore[arg-type]
         out[set_name] = {tier: list(allowed) for tier in MODEL_TIER_NAMES}
     return out
 
@@ -576,14 +683,14 @@ async def get_models_catalog(user: CurrentUser) -> dict[str, dict[str, list[str]
 @app.get("/me/model-sets")
 async def get_my_model_sets(user: CurrentUser, session: DBSession):
     return {
-        name: await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=name)
-        for name in MODEL_SET_NAMES
+        name: await load_user_tier_map(session, user_uuid=str(user["user_uuid"]), set_name=name)  # type: ignore[arg-type]
+        for name in _configured_model_sets()
     }
 
 
 @app.put("/me/model-sets/{set_name}")
 async def put_my_model_set(set_name: str, body: dict[str, str], user: CurrentUser, session: DBSession):
-    if set_name not in MODEL_SET_NAMES:
+    if set_name not in _configured_model_sets():
         raise HTTPException(422, f"Unknown model set {set_name!r}")
     allowed = allowed_models_for_set(set_name)  # type: ignore[arg-type]
     for tier, model in body.items():
@@ -608,7 +715,7 @@ async def put_my_model_set(set_name: str, body: dict[str, str], user: CurrentUse
 
 @app.delete("/me/model-sets/{set_name}")
 async def delete_my_model_set(set_name: str, user: CurrentUser, session: DBSession):
-    if set_name not in MODEL_SET_NAMES:
+    if set_name not in _configured_model_sets():
         raise HTTPException(422, f"Unknown model set {set_name!r}")
     await session.execute(
         text("DELETE FROM user_model_prefs WHERE user_uuid = :u AND set_name = :s"),
@@ -725,6 +832,87 @@ async def create_project(name: str, user: CurrentUser, session: DBSession):
 
 @app.get("/projects")
 async def list_projects(user: CurrentUser, session: DBSession):
+    u_str = str(user["user_uuid"])
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"projects:{u_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+
+    if use_cache:
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT p.project_uuid, p.name, p.description, p.summary_md, p.summary_updated_at,
+                           p.summary_status, p.summary_error, p.summary_source_count,
+                           m.role, p.created_by, p.max_members, p.max_docs,
+                           p.max_chunks, p.max_graph_nodes, p.daily_llm_calls, p.daily_uploads,
+                           p.created_at,
+                           (
+                               SELECT count(*) FROM documents d
+                               WHERE d.project_uuid = p.project_uuid AND d.deleted_at IS NULL
+                           ) AS doc_count,
+                           (
+                               SELECT count(*) FROM conversations c
+                               WHERE c.project_uuid = p.project_uuid AND c.deleted_at IS NULL
+                                 AND (c.visibility = 'shared' OR c.created_by = :u)
+                           ) AS convo_count,
+                           coalesce(
+                               (
+                                   SELECT jsonb_agg(
+                                       jsonb_build_object(
+                                           'invite_uuid', inv.invite_uuid,
+                                           'project_uuid', inv.project_uuid,
+                                           'email', inv.email,
+                                           'role', inv.role,
+                                           'invited_by', inv.invited_by,
+                                           'expires_at', inv.expires_at,
+                                           'accepted_at', inv.accepted_at,
+                                           'created_at', inv.created_at
+                                       )
+                                       ORDER BY inv.created_at ASC
+                                   )
+                                   FROM invites inv
+                                   WHERE inv.project_uuid = p.project_uuid
+                               ),
+                               '[]'::jsonb
+                           ) AS invites_json
+                    FROM project_members m
+                    JOIN projects p USING (project_uuid)
+                    WHERE m.user_uuid = :u AND p.deleted_at IS NULL
+                    ORDER BY p.created_at DESC
+                    """
+                ),
+                {"u": user["user_uuid"]},
+            )
+        ).mappings().all()
+        result: list[dict[str, Any]] = []
+        tags = {user_tag(u_str), "global:projects"}
+        for r in rows:
+            pid = str(r["project_uuid"])
+            tags.add(project_tag(pid))
+            raw_invs = r.get("invites_json") or []
+            if isinstance(raw_invs, str):
+                raw_invs = json.loads(raw_invs)
+            invs = [
+                {
+                    "invite_uuid": str(ir["invite_uuid"]),
+                    "project_uuid": pid,
+                    "email": ir["email"],
+                    "role": ir["role"],
+                    "invited_by": str(ir["invited_by"]),
+                    "expires_at": ir.get("expires_at"),
+                    "accepted_at": ir.get("accepted_at"),
+                    "created_at": ir.get("created_at"),
+                }
+                for ir in raw_invs
+            ]
+            result.append(_serialize_project_row(r, invites=invs))
+        read_response_cache.set(cache_key, result, ttl=30.0, tags=tags)
+        return result
+
     rows = (
         await session.execute(
             text(
@@ -844,9 +1032,19 @@ async def update_project(
 async def read_project_summary(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     """Return the persisted LLM project summary immediately without triggering on-the-spot generation."""
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    summary = await get_project_summary(session, str(project_uuid))
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"summary:{p_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    summary = await get_project_summary(session, p_str)
     if summary is None:
         raise HTTPException(404, "Project not found")
+    if use_cache:
+        ttl = 3.0 if summary.get("summary_status") in ("queued", "generating") else 30.0
+        read_response_cache.set(cache_key, summary, ttl=ttl, tags=(project_tag(p_str),))
     return summary
 
 
@@ -1003,7 +1201,8 @@ async def delete_project_invite(
 
 
 @app.post("/upload")
-async def upload(project_uuid, user: CurrentUser, session: DBSession, file: UploadFile = File(...)):
+async def upload(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession, file: UploadFile = File(...)):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
     ext = await verify_file_type(file)
     size, doc_hash = await verify_file_size(file)
 
@@ -1115,6 +1314,13 @@ async def upload(project_uuid, user: CurrentUser, session: DBSession, file: Uplo
 @app.get("/projects/{project_uuid}/documents")
 async def list_project_documents(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"documents:{p_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
     rows = (
         await session.execute(
             text(
@@ -1127,10 +1333,10 @@ async def list_project_documents(project_uuid: uuid.UUID, user: CurrentUser, ses
                 ORDER BY created_at DESC
                 """
             ),
-            {"p": str(project_uuid)},
+            {"p": p_str},
         )
     ).mappings().all()
-    return [
+    payload = [
         {
             "doc_uuid": str(r["doc_uuid"]),
             "project_uuid": str(r["project_uuid"]),
@@ -1149,6 +1355,15 @@ async def list_project_documents(project_uuid: uuid.UUID, user: CurrentUser, ses
         }
         for r in rows
     ]
+    if use_cache:
+        has_in_progress = any(d["status"] in ("queued", "processing", "uploading") for d in payload)
+        read_response_cache.set(
+            cache_key,
+            payload,
+            ttl=2.0 if has_in_progress else 20.0,
+            tags=(project_tag(p_str),),
+        )
+    return payload
 
 
 @app.delete("/projects/{project_uuid}/documents/{doc_uuid}")
@@ -1167,8 +1382,8 @@ async def soft_delete_document(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, use
     if cascade.get("deleted_nodes") or cascade.get("deleted_edges"):
         try:
             await sync_project_to_aura(str(project_uuid))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as sync_exc:  # noqa: BLE001
+            logger.warning("Aura sync skipped after document delete (%s): %s", doc_uuid, scrub_secrets(str(sync_exc)))
     try:
         await enqueue_project_summary_refresh(
             session,
@@ -1306,7 +1521,23 @@ async def get_project_jobs(
     active_only: bool = Query(default=True),
 ):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    return await list_project_jobs(session, project_uuid=str(project_uuid), active_only=active_only)
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"jobs:{p_str}:{int(active_only)}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    jobs = await list_project_jobs(session, project_uuid=p_str, active_only=active_only)
+    if use_cache:
+        has_active = any(str(j.get("status") or "") in ("queued", "running") for j in jobs)
+        read_response_cache.set(
+            cache_key,
+            jobs,
+            ttl=2.0 if has_active else 15.0,
+            tags=(project_tag(p_str),),
+        )
+    return jobs
 
 
 @app.post("/jobs/{job_uuid}/cancel")
@@ -1389,6 +1620,8 @@ async def update_search_limits(body: SearchLimitsRequest, user: CurrentUser, ses
 class CreateConversationRequest(BaseModel):
     title: str | None = None
     visibility: Literal["shared", "private"] = "shared"
+    kind: Literal["normal", "canvas"] = "normal"
+    template_id: Literal["blank", "product_starter", "system_blueprint"] = "blank"
     carry_over_from_convo_uuid: uuid.UUID | None = None
 
 
@@ -1400,7 +1633,12 @@ async def create_project_conversation(
     session: DBSession,
     x_llm_api_key: str | None = Header(default=None),
 ):
-    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    await _ensure_member(
+        session,
+        project_uuid=project_uuid,
+        user_uuid=str(user["user_uuid"]),
+        require_write=(body.kind == "canvas"),
+    )
     initial_summary: str | None = None
     compacted_cnt = 0
     if body.carry_over_from_convo_uuid is not None:
@@ -1432,12 +1670,48 @@ async def create_project_conversation(
             await session.rollback()
             _raise_domain_http_error(exc)
 
+    if body.kind == "canvas":
+        try:
+            sess_payload = await create_canvas_session(
+                session,
+                project_uuid=str(project_uuid),
+                user_uuid=str(user["user_uuid"]),
+                title=body.title,
+                visibility=body.visibility,
+                template_id=body.template_id,
+                initial_summary=initial_summary,
+                compacted_message_count=compacted_cnt,
+                commit=True,
+            )
+            return {
+                "convo_uuid": sess_payload["convo_uuid"],
+                "project_uuid": sess_payload["project_uuid"],
+                "created_by": str(user["user_uuid"]),
+                "title": sess_payload["conversation_title"],
+                "visibility": body.visibility,
+                "kind": "canvas",
+                "session_uuid": sess_payload["session_uuid"],
+                "board_count": len(sess_payload.get("boards") or []),
+                "excluded_doc_uuids": [],
+                "summary": sess_payload.get("window", {}).get("summary"),
+                "compacted_message_count": sess_payload.get("window", {}).get("compacted_message_count", 0),
+                "compacted_at": sess_payload.get("window", {}).get("compacted_at"),
+                "message_count": 0,
+                "max_messages": settings.chat_max_messages_per_conversation,
+                "created_at": sess_payload.get("created_at"),
+                "updated_at": sess_payload.get("updated_at"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            await session.rollback()
+            _raise_domain_http_error(exc)
+
     convo = await create_conversation(
         session,
         project_uuid=str(project_uuid),
         user_uuid=str(user["user_uuid"]),
         title=body.title,
         visibility=body.visibility,
+        kind="normal",
         initial_summary=initial_summary,
         compacted_message_count=compacted_cnt,
     )
@@ -1446,9 +1720,36 @@ async def create_project_conversation(
 
 
 @app.get("/projects/{project_uuid}/conversations")
-async def list_project_conversations(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
+async def list_project_conversations(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    kind: Literal["all", "normal", "canvas"] = "all",
+):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    return await list_conversations(session, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"]))
+    p_str = str(project_uuid)
+    u_str = str(user["user_uuid"])
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"convos:{p_str}:{u_str}:{kind}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    convos = await list_conversations(
+        session,
+        project_uuid=p_str,
+        user_uuid=u_str,
+        kind=kind,
+    )
+    if use_cache:
+        has_active = any(bool(c.get("has_active_turn")) for c in convos)
+        read_response_cache.set(
+            cache_key,
+            convos,
+            ttl=3.0 if has_active else 20.0,
+            tags=(project_tag(p_str), user_tag(u_str)),
+        )
+    return convos
 
 
 @app.get("/projects/{project_uuid}/conversations/{convo_uuid}")
@@ -1662,8 +1963,12 @@ async def extract_temporary_attachment(
                 )
                 raw_text = message_text(reply).strip()
             except Exception as vis_exc:  # noqa: BLE001
-                logging.warning("Plain-text temporary image fallback failed for %s: %s", filename, scrub_secrets(str(vis_exc)))
-        raw_text = raw_text or f"Image file: {filename}"
+                logger.warning("Plain-text temporary image fallback failed for %s: %s", filename, scrub_secrets(str(vis_exc)))
+        if not raw_text:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not extract text or diagram content from image {filename!r}. Please retry or use a vision-capable model.",
+            )
     else:
         raw_text = await asyncio.to_thread(_extract_binary_file_text_sync, data, ext)
 
@@ -2049,6 +2354,14 @@ async def resume_conversation_message_stream(
                 return
             yield ": keepalive\n\n"
             await asyncio.sleep(2.0)
+        yield _format_sse_frame(
+            "error",
+            {
+                "status": 504,
+                "detail": {"code": "TURN_INTERRUPTED", "message": "Timed out waiting for response stream to finish."},
+                "headers": {},
+            },
+        )
 
     return StreamingResponse(
         _db_fallback_stream(),
@@ -2103,8 +2416,10 @@ async def cancel_conversation_message(
                 {"m": msg_id, "c": str(convo_uuid)},
             )
             await session.commit()
-        except Exception:  # noqa: BLE001
+        except Exception as exc:
             await session.rollback()
+            logger.warning("Failed to persist message cancellation for %s: %s", msg_id, scrub_secrets(str(exc)))
+            raise HTTPException(status_code=500, detail="Failed to cancel message in database") from exc
     return {
         "cancelled": True,
         "message_uuid": msg_id,
@@ -2240,7 +2555,7 @@ async def _poll_research_events_and_status(
                 {"r": run_uuid},
             )
         ).scalar_one_or_none()
-        return ev_rows, str(status or "cancelled")
+        return ev_rows, str(status) if status is not None else "not_found"
 
 
 def _raise_research_route_error(exc: Exception) -> NoReturn:
@@ -2587,6 +2902,9 @@ async def stream_research_run_events(
                     default=str,
                 )
                 yield f"id: {eid}\nevent: {kind}\ndata: {data}\n\n"
+            if run_status == "not_found":
+                yield _format_sse_frame("error", {"status": 404, "detail": "Research run not found"})
+                break
             if run_status in _TERMINAL_RESEARCH_STATUSES:
                 break
             await asyncio.sleep(_RESEARCH_SSE_POLL_SECONDS)
@@ -2607,10 +2925,20 @@ async def stream_research_run_events(
 async def read_knowledge_base_stats(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     """Return real Knowledge Graph and corpus stats for `project_uuid`."""
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    return await graph_analytics.get_project_knowledge_base_stats(
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"kb_stats:{p_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    stats = await graph_analytics.get_project_knowledge_base_stats(
         session,
-        project_uuid=str(project_uuid),
+        project_uuid=p_str,
     )
+    if use_cache:
+        read_response_cache.set(cache_key, stats, ttl=25.0, tags=(project_tag(p_str),))
+    return stats
 
 
 def _format_iso_ts(val: Any) -> str | None:
@@ -2622,6 +2950,13 @@ def _format_iso_ts(val: Any) -> str | None:
 @app.get("/projects/{project_uuid}/graph")
 async def read_project_graph(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"graph:{p_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
     node_limit = 500
     edge_limit = 2000
     evidence_limit = 8
@@ -2658,13 +2993,16 @@ async def read_project_graph(project_uuid: uuid.UUID, user: CurrentUser, session
     total_nodes = len(visible_nodes)
     returned_rows = visible_nodes[:node_limit]
     if not returned_rows:
-        return {
+        empty_graph = {
             "nodes": [],
             "edges": [],
             "total_nodes": 0,
             "total_edges": 0,
             "truncated": False,
         }
+        if use_cache:
+            read_response_cache.set(cache_key, empty_graph, ttl=30.0, tags=(project_tag(p_str),))
+        return empty_graph
 
     returned_node_ids = [str(r["node_uuid"]) for r in returned_rows]
     returned_node_set = set(returned_node_ids)
@@ -2768,18 +3106,27 @@ async def read_project_graph(project_uuid: uuid.UUID, user: CurrentUser, session
             }
         )
 
-    return {
+    graph_payload = {
         "nodes": nodes_out,
         "edges": valid_edges[:edge_limit],
         "total_nodes": total_nodes,
         "total_edges": total_edges,
         "truncated": total_nodes > node_limit or total_edges > edge_limit,
     }
+    if use_cache:
+        read_response_cache.set(cache_key, graph_payload, ttl=30.0, tags=(project_tag(p_str),))
+    return graph_payload
 
 
 @app.post("/projects/{project_uuid}/graph/sync")
 async def trigger_graph_sync(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    if not settings.neo4j_enabled:
+        return await sync_project_graph_to_postgres(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
     try:
         return await sync_project_to_aura(str(project_uuid))
     except AuraUnavailableError as exc:
@@ -3020,7 +3367,7 @@ async def trigger_graph_garden_route(
                 dry_run=body.dry_run,
                 force=body.force,
             )
-        job = await enqueue_job(
+        job_id = await enqueue_job(
             session,
             project_uuid=str(project_uuid),
             user_uuid=str(user["user_uuid"]),
@@ -3031,12 +3378,10 @@ async def trigger_graph_garden_route(
                 "force": body.force,
             },
             idempotency_key=f"garden:manual:{project_uuid}:{uuid.uuid4().hex[:8]}",
-            priority=50,
-            max_attempts=2,
         )
         await session.commit()
-        trigger_worker()
-        return {"queued": True, "job_id": str(job.get("job_id") or "")}
+        await trigger_worker()
+        return {"queued": True, "job_id": str(job_id or "")}
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):
             await session.rollback()
@@ -3059,7 +3404,7 @@ async def cron_enqueue_graph_garden_route(
     enqueued = await enqueue_due_garden_jobs(session, dry_run=settings.garden_dry_run)
     await session.commit()
     if enqueued:
-        trigger_worker()
+        await trigger_worker()
     return {"enqueued": enqueued, "count": len(enqueued)}
 
 
@@ -3194,7 +3539,17 @@ async def create_or_update_artifact(
 @app.get("/projects/{project_uuid}/artifacts")
 async def list_artifacts(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
-    return await list_project_artifacts(session, project_uuid=str(project_uuid))
+    p_str = str(project_uuid)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"artifacts:{p_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    items = await list_project_artifacts(session, project_uuid=p_str)
+    if use_cache:
+        read_response_cache.set(cache_key, items, ttl=25.0, tags=(project_tag(p_str),))
+    return items
 
 
 @app.get("/projects/{project_uuid}/artifacts/{artifact_uuid}")
@@ -3678,18 +4033,358 @@ async def bootstrap_discovery_canvas_route(
         _raise_domain_http_error(exc)
 
 
+@app.get("/boards")
+async def list_global_boards_dashboard_route(
+    user: CurrentUser,
+    session: DBSession,
+    project_uuid: uuid.UUID | None = None,
+    session_uuid: uuid.UUID | None = None,
+    diagram_kind: str | None = None,
+    search: str | None = None,
+    sort: Literal["updated_desc", "created_desc", "title_asc"] = "updated_desc",
+    limit: int = 120,
+):
+    u_str = str(user["user_uuid"])
+    p_str = str(project_uuid) if project_uuid else None
+    if project_uuid is not None:
+        await _ensure_member(session, project_uuid=project_uuid, user_uuid=u_str)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"boards:{u_str}:{p_str or ''}:{session_uuid or ''}:{diagram_kind or ''}:{(search or '').strip().lower()}:{sort}:{limit}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    try:
+        res = await list_boards_dashboard(
+            session,
+            user_uuid=u_str,
+            project_uuid=p_str,
+            session_uuid=str(session_uuid) if session_uuid else None,
+            diagram_kind=diagram_kind,
+            search=search,
+            sort=sort,
+            limit=limit,
+        )
+        if use_cache:
+            tags = {user_tag(u_str), "global:boards"}
+            if p_str:
+                tags.add(project_tag(p_str))
+            for b in res.get("boards", []):
+                if b.get("project_uuid"):
+                    tags.add(project_tag(str(b["project_uuid"])))
+            read_response_cache.set(cache_key, res, ttl=20.0, tags=tags)
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/boards")
+async def list_project_boards_dashboard_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    session_uuid: uuid.UUID | None = None,
+    diagram_kind: str | None = None,
+    search: str | None = None,
+    sort: Literal["updated_desc", "created_desc", "title_asc"] = "updated_desc",
+    limit: int = 120,
+):
+    u_str = str(user["user_uuid"])
+    p_str = str(project_uuid)
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=u_str)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"pboards:{u_str}:{p_str}:{session_uuid or ''}:{diagram_kind or ''}:{(search or '').strip().lower()}:{sort}:{limit}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    try:
+        res = await list_boards_dashboard(
+            session,
+            user_uuid=u_str,
+            project_uuid=p_str,
+            session_uuid=str(session_uuid) if session_uuid else None,
+            diagram_kind=diagram_kind,
+            search=search,
+            sort=sort,
+            limit=limit,
+        )
+        if use_cache:
+            read_response_cache.set(
+                cache_key,
+                res,
+                ttl=20.0,
+                tags=(project_tag(p_str), user_tag(u_str), "global:boards"),
+            )
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/canvas/sessions")
+async def list_project_canvas_sessions_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    u_str = str(user["user_uuid"])
+    p_str = str(project_uuid)
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=u_str)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"canvas_sessions:{p_str}:{u_str}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    try:
+        res = await list_canvas_sessions(
+            session,
+            project_uuid=p_str,
+            user_uuid=u_str,
+        )
+        if use_cache:
+            read_response_cache.set(
+                cache_key,
+                res,
+                ttl=20.0,
+                tags=(project_tag(p_str), user_tag(u_str)),
+            )
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/sessions", status_code=201)
+async def create_project_canvas_session_route(
+    project_uuid: uuid.UUID,
+    body: CreateCanvasSessionRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    initial_summary: str | None = None
+    compacted_cnt = 0
+    if body.carry_over_from_convo_uuid:
+        try:
+            src_convo = await get_accessible_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+            )
+            compact_mode: Literal["managed", "byok"] = "byok" if x_llm_api_key else "managed"
+            comp_res = await compact_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+                mode=compact_mode,
+                byok_api_key=x_llm_api_key,
+                force=True,
+                keep_recent=0,
+            )
+            initial_summary = comp_res.get("summary") or src_convo.get("summary")
+            compacted_cnt = int(
+                comp_res.get("compacted_message_count")
+                or src_convo.get("compacted_message_count")
+                or 0
+            )
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            _raise_domain_http_error(exc)
+
+    try:
+        return await create_canvas_session(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            title=body.title,
+            visibility=body.visibility,
+            template_id=body.template_id,
+            board_title=body.board_title,
+            diagram_kind=body.diagram_kind,
+            initial_summary=initial_summary,
+            compacted_message_count=compacted_cnt,
+            commit=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/canvas/threads")
+async def list_project_canvas_threads_route(
+    project_uuid: uuid.UUID,
+    session_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    board_uuid: uuid.UUID | None = None,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    try:
+        return await list_canvas_threads(
+            session,
+            project_uuid=str(project_uuid),
+            session_uuid=str(session_uuid),
+            user_uuid=str(user["user_uuid"]),
+            board_uuid=str(board_uuid) if board_uuid else None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/threads", status_code=201)
+async def create_project_canvas_thread_route(
+    project_uuid: uuid.UUID,
+    body: CreateCanvasThreadRequest,
+    user: CurrentUser,
+    session: DBSession,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    initial_summary: str | None = None
+    compacted_cnt = 0
+    if body.carry_over_from_convo_uuid:
+        try:
+            src_convo = await get_accessible_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+            )
+            compact_mode: Literal["managed", "byok"] = "byok" if x_llm_api_key else "managed"
+            comp_res = await compact_conversation(
+                session,
+                project_uuid=str(project_uuid),
+                convo_uuid=str(body.carry_over_from_convo_uuid),
+                user_uuid=str(user["user_uuid"]),
+                mode=compact_mode,
+                byok_api_key=x_llm_api_key,
+                force=True,
+                keep_recent=0,
+            )
+            initial_summary = comp_res.get("summary") or src_convo.get("summary")
+            compacted_cnt = int(
+                comp_res.get("compacted_message_count")
+                or src_convo.get("compacted_message_count")
+                or 0
+            )
+        except Exception as exc:  # noqa: BLE001
+            if hasattr(session, "rollback"):
+                await session.rollback()
+            _raise_domain_http_error(exc)
+
+    try:
+        return await create_canvas_thread(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            session_uuid=body.session_uuid,
+            board_uuid=body.board_uuid,
+            title=body.title,
+            visibility=body.visibility,
+            initial_summary=initial_summary,
+            compacted_message_count=compacted_cnt,
+            commit=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.delete("/projects/{project_uuid}/canvas/threads/{convo_uuid}")
+async def delete_project_canvas_thread_route(
+    project_uuid: uuid.UUID,
+    convo_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await delete_canvas_thread(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(convo_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.get("/projects/{project_uuid}/canvas")
 async def get_project_canvas_route(
     project_uuid: uuid.UUID,
     user: CurrentUser,
     session: DBSession,
+    session_uuid: uuid.UUID | None = None,
+    convo_uuid: uuid.UUID | None = None,
+    lazy: bool = False,
+):
+    u_str = str(user["user_uuid"])
+    p_str = str(project_uuid)
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=u_str)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"canvas:{p_str}:{u_str}:{session_uuid or ''}:{convo_uuid or ''}:{int(lazy)}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    try:
+        res = await get_or_create_canvas_session(
+            session,
+            project_uuid=p_str,
+            user_uuid=u_str,
+            session_uuid=str(session_uuid) if session_uuid else None,
+            convo_uuid=str(convo_uuid) if convo_uuid else None,
+            include_all_scenes=(not lazy),
+        )
+        if use_cache and not res.get("active_turn_id"):
+            read_response_cache.set(
+                cache_key,
+                res,
+                ttl=15.0,
+                tags=(project_tag(p_str), user_tag(u_str)),
+            )
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/projects/{project_uuid}/canvas/boards/{board_uuid}")
+async def get_canvas_board_detail_route(
+    project_uuid: uuid.UUID,
+    board_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
 ):
     await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
     try:
-        return await get_or_create_canvas_session(
+        return await get_canvas_board_detail(
             session,
             project_uuid=str(project_uuid),
-            user_uuid=str(user["user_uuid"]),
+            board_uuid=str(board_uuid),
         )
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):
@@ -3715,6 +4410,63 @@ async def create_canvas_board_route(
             phase=body.phase,
             title=body.title,
             diagram_kind=body.diagram_kind,
+            session_uuid=body.session_uuid,
+            convo_uuid=body.convo_uuid,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/boards/batch", status_code=201)
+async def create_canvas_boards_batch_route(
+    project_uuid: uuid.UUID,
+    body: BatchCreateBoardsRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    specs = (
+        [b.model_dump() for b in body.boards]
+        if body.boards
+        else resolve_starter_template(body.template_id)
+    )
+    try:
+        return await create_canvas_boards_batch(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            boards_spec=specs,
+            session_uuid=body.session_uuid,
+            convo_uuid=body.convo_uuid,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/projects/{project_uuid}/canvas/boards/{board_uuid}/duplicate", status_code=201)
+async def duplicate_canvas_board_route(
+    project_uuid: uuid.UUID,
+    board_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    body: DuplicateBoardRequest | None = None,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await duplicate_canvas_board(
+            session,
+            project_uuid=str(project_uuid),
+            board_uuid=str(board_uuid),
+            user_uuid=str(user["user_uuid"]),
+            new_title=body.title if body else None,
         )
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):
@@ -3822,6 +4574,47 @@ async def perform_canvas_action_route(
         _raise_domain_http_error(exc)
 
 
+@app.post("/projects/{project_uuid}/canvas/compact")
+async def compact_canvas_conversation_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    body: CompactConversationRequest | None = None,
+    session_uuid: uuid.UUID | None = None,
+    convo_uuid: uuid.UUID | None = None,
+    x_llm_api_key: str | None = Header(default=None),
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    req = body or CompactConversationRequest()
+    try:
+        sess = await get_or_create_canvas_session(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            session_uuid=str(session_uuid) if session_uuid else None,
+            convo_uuid=str(convo_uuid) if convo_uuid else None,
+            include_all_scenes=False,
+        )
+        res = await compact_conversation(
+            session,
+            project_uuid=str(project_uuid),
+            convo_uuid=str(sess["convo_uuid"]),
+            user_uuid=str(user["user_uuid"]),
+            model=req.model,
+            mode=req.mode,
+            byok_api_key=x_llm_api_key,
+            base_url=req.base_url,
+            force=req.force,
+        )
+        await session.commit()
+        return res
+    except Exception as exc:  # noqa: BLE001
+        await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.post("/projects/{project_uuid}/canvas/turns/stream")
 async def stream_canvas_turn_route(
     project_uuid: uuid.UUID,
@@ -3846,6 +4639,7 @@ async def stream_canvas_turn_route(
         turn_id=turn_id,
         project_uuid=str(project_uuid),
         user_uuid=str(user["user_uuid"]),
+        session_uuid=body.session_uuid,
     )
 
     async def _on_event(kind: str, payload: dict[str, Any]) -> None:
@@ -3860,10 +4654,13 @@ async def stream_canvas_turn_route(
                     user_uuid=str(user["user_uuid"]),
                     query=body.query,
                     turn_id=turn_id,
+                    session_uuid=body.session_uuid,
+                    convo_uuid=body.convo_uuid,
                     board_uuid=body.board_uuid,
                     phase=body.phase,
                     digest=body.digest,
                     quoted_elements=[q.model_dump() for q in body.quoted_elements],
+                    answered_question_ids=list(body.answered_question_ids or []),
                     freehand_snapshot_data_url=body.freehand_snapshot_data_url,
                     ephemeral_attachments=[a.model_dump() for a in body.ephemeral_attachments],
                     mode=body.mode,
@@ -4082,6 +4879,8 @@ async def sync_canvas_graph_route(
     project_uuid: uuid.UUID,
     user: CurrentUser,
     session: DBSession,
+    session_uuid: uuid.UUID | None = None,
+    convo_uuid: uuid.UUID | None = None,
 ):
     await _ensure_member(
         session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
@@ -4091,6 +4890,8 @@ async def sync_canvas_graph_route(
             session,
             project_uuid=str(project_uuid),
             user_uuid=str(user["user_uuid"]),
+            session_uuid=str(session_uuid) if session_uuid else None,
+            convo_uuid=str(convo_uuid) if convo_uuid else None,
         )
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):

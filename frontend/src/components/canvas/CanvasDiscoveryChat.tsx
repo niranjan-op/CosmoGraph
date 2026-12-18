@@ -2,6 +2,7 @@ import React, { useRef, useState } from 'react'
 import {
   ArrowUpIcon,
   CheckCircle2Icon,
+  CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CircleDashedIcon,
@@ -10,13 +11,18 @@ import {
   FileTextIcon,
   GlobeIcon,
   HelpCircleIcon,
+  LayersIcon,
   ListChecksIcon,
   MessageSquareIcon,
+  MessageSquarePlusIcon,
+  NotebookTextIcon,
   PanelRightCloseIcon,
   PaperclipIcon,
   QuoteIcon,
   SlidersHorizontalIcon,
   SquareIcon,
+  Trash2Icon,
+  TriangleAlertIcon,
   WrenchIcon,
   XIcon,
 } from 'lucide-react'
@@ -43,21 +49,35 @@ import {
   CollapsibleTrigger,
 } from '../ui/collapsible'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '../ui/dialog'
+import { Field, FieldDescription, FieldGroup, FieldLabel } from '../ui/field'
+import { Textarea } from '../ui/textarea'
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuGroup,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '../ui/dropdown-menu'
+import { HoverCard, HoverCardContent, HoverCardTrigger } from '../ui/hover-card'
 import {
   InputGroup,
   InputGroupAddon,
   InputGroupButton,
   InputGroupTextarea,
 } from '../ui/input-group'
+import { Progress } from '../ui/progress'
+import { Separator } from '../ui/separator'
 import { Message, MessageContent } from '../ui/message'
 import {
   MessageScroller,
@@ -81,15 +101,16 @@ import { extractClipboardFiles } from '@/lib/clipboard'
 import { EFFORTS, MODELS } from '@/lib/modelCatalog'
 import type { EffortLevel } from '@/lib/workspaceStore'
 import { CanvasCardView } from './CanvasCards'
+import { OpenQuestionsPane } from './OpenQuestionsPane'
 import {
   AnsweredQuestionsCard,
   parseAnsweredQuestionsMessage,
-  QuestionDeckCard,
 } from './QuestionDeckCard'
 import type {
   CanvasCard,
   CanvasMessageRecord,
   CanvasPhase,
+  CanvasThreadSummary,
   CanvasTraceStep,
   DiscoveryQuestion,
   FeatureItem,
@@ -127,9 +148,9 @@ export interface CanvasDiscoveryChatProps {
   onOpenKeysSettings?: () => void
   onSend: () => void
   onStop: () => void
-  onSubmitQuestionAnswers: (formattedAnswer: string) => void
+  onSubmitQuestionAnswers: (formattedAnswer: string, answeredIds?: string[]) => void
   onSkipQuestions: () => void
-  onDismissQuestions: () => void
+  onDismissQuestions: (questionIds?: string[]) => void
   busyCardAction: boolean
   onAdoptCard: (cardId: string, optionId?: string) => void
   onSkipCard: (cardId: string) => void
@@ -137,6 +158,34 @@ export interface CanvasDiscoveryChatProps {
   onUpdateFeatureStatus: (featureId: string, status: FeatureStatus) => void
   onOpenVault: () => void
   visitedResources?: VisitedResourceItem[]
+  isConvoWindowFull?: boolean
+  convoMessageCount?: number
+  maxConvoMessages?: number
+  contextPercent?: number
+  convoWindowPercent?: number
+  totalConvoTokens?: number
+  compactedMsgCount?: number
+  compactingConvo?: boolean
+  canCompactConvo?: boolean
+  docCount?: number
+  onCompactConversation?: () => void
+  onStartFreshCanvasWithMemory?: () => void
+  activeConvoUuid?: string | null
+  activeThreadTitle?: string
+  activeBoardUuid?: string | null
+  activeBoardTitle?: string | null
+  activeBoardMemory?: string
+  activeBoardUserNotes?: string
+  activeBoardMemoryUpdatedAt?: string | null
+  onSaveBoardMemory?: (payload: {
+    userMemoryNotes: string
+    memorySummary: string
+  }) => Promise<void>
+  threads?: CanvasThreadSummary[]
+  creatingThread?: boolean
+  onSelectThread?: (thread: CanvasThreadSummary) => void
+  onCreateThread?: (opts?: { boardUuid?: string | null }) => void
+  onDeleteThread?: (convoUuid: string) => void
 }
 
 export function CanvasDiscoveryChat({
@@ -179,10 +228,39 @@ export function CanvasDiscoveryChat({
   onUpdateFeatureStatus,
   onOpenVault,
   visitedResources = [],
+  isConvoWindowFull = false,
+  convoMessageCount = 0,
+  maxConvoMessages = 200,
+  contextPercent = 2,
+  convoWindowPercent = 0,
+  totalConvoTokens = 0,
+  compactedMsgCount = 0,
+  compactingConvo = false,
+  canCompactConvo = false,
+  docCount = 0,
+  onCompactConversation,
+  onStartFreshCanvasWithMemory,
+  activeConvoUuid = null,
+  activeThreadTitle,
+  activeBoardUuid = null,
+  activeBoardTitle = null,
+  activeBoardMemory = '',
+  activeBoardUserNotes = '',
+  activeBoardMemoryUpdatedAt = null,
+  onSaveBoardMemory,
+  threads = [],
+  creatingThread = false,
+  onSelectThread,
+  onCreateThread,
+  onDeleteThread,
 }: CanvasDiscoveryChatProps): React.ReactElement {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [checklistOpen, setChecklistOpen] = useState(false)
-  const [rightView, setRightView] = useState<'chat' | 'referred'>('chat')
+  const [rightView, setRightView] = useState<'chat' | 'questions' | 'referred'>('chat')
+  const [boardMemoryOpen, setBoardMemoryOpen] = useState(false)
+  const [userNotesDraft, setUserNotesDraft] = useState('')
+  const [boardMemoryDraft, setBoardMemoryDraft] = useState('')
+  const [savingBoardMemory, setSavingBoardMemory] = useState(false)
 
   const agreedCount = features.filter((f) => f.status === 'agreed').length
   const openCount = features.filter((f) => f.status === 'open').length
@@ -224,13 +302,28 @@ export function CanvasDiscoveryChat({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (!sending && (promptInput.trim() || stagedAttachments.length > 0)) {
+      if (!sending && !isConvoWindowFull && (promptInput.trim() || stagedAttachments.length > 0)) {
         onSend()
       }
     }
   }
 
-  const hasPendingQuestions = pendingQuestions.length > 0 && !sending
+  const openQuestionCount = pendingQuestions.length
+  const hasPendingQuestions = openQuestionCount > 0 && !sending
+  const hasBoardMemoryContent = Boolean(
+    activeBoardUserNotes.trim() || activeBoardMemory.trim(),
+  )
+  const activeThread =
+    threads.find((t) => t.convo_uuid === activeConvoUuid) || threads[0] || null
+  const boardScopedThreads = activeBoardUuid
+    ? threads.filter((t) => t.board_uuid === activeBoardUuid)
+    : []
+  const otherThreads = activeBoardUuid
+    ? threads.filter((t) => t.board_uuid !== activeBoardUuid)
+    : threads
+  const displayedThreadTitle =
+    activeThread?.title || activeThreadTitle || (activeBoardTitle ? `${activeBoardTitle} Chat` : 'Canvas Chat')
+  const isCurrentThreadBoardScoped = Boolean(activeThread?.board_uuid)
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-card/95 text-foreground">
@@ -238,20 +331,58 @@ export function CanvasDiscoveryChat({
       <Collapsible
         open={checklistOpen}
         onOpenChange={setChecklistOpen}
-        className="shrink-0 border-b border-border/80 bg-sidebar px-3.5 py-2 text-sidebar-foreground"
+        className="shrink-0 border-b border-border/80 bg-sidebar px-3.5 py-2.5 text-sidebar-foreground"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <Badge variant="outline" className="h-auto px-2 py-0.5 text-[13px] font-medium">
-              {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
-            </Badge>
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <Badge variant="outline" className="h-auto px-2 py-0.5 text-[13px] font-medium">
+                {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
+              </Badge>
+              {features.length > 0 && rightView === 'chat' && (
+                <CollapsibleTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-[13px] font-medium"
+                  >
+                    <ListChecksIcon data-icon="inline-start" />
+                    <span>
+                      {agreedCount}/{features.length} agreed
+                      {openCount > 0 ? ` · ${openCount} open` : ''}
+                    </span>
+                    {checklistOpen ? (
+                      <ChevronDownIcon data-icon="inline-end" />
+                    ) : (
+                      <ChevronRightIcon data-icon="inline-end" />
+                    )}
+                  </Button>
+                </CollapsibleTrigger>
+              )}
+            </div>
+
+            {onCollapseChat && (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={onCollapseChat}
+                aria-label="Collapse chat panel"
+                title="Collapse chat panel"
+                data-testid="kc-canvas-collapse-chat-btn"
+                className="size-8 shrink-0 text-muted-foreground hover:text-foreground"
+              >
+                <PanelRightCloseIcon className="size-4" aria-hidden="true" />
+              </Button>
+            )}
           </div>
 
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <div className="flex items-center">
             <div
               role="tablist"
               aria-label="Discovery side pane view"
-              className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5"
+              className="inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border/80 bg-muted/60 p-0.5"
             >
               <button
                 type="button"
@@ -267,6 +398,36 @@ export function CanvasDiscoveryChat({
               >
                 <MessageSquareIcon className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightView === 'questions'}
+                aria-label={
+                  openQuestionCount > 0
+                    ? `Questions (${openQuestionCount} open)`
+                    : 'Questions'
+                }
+                data-testid="kc-canvas-pane-tab-questions"
+                onClick={() => setRightView('questions')}
+                className={
+                  rightView === 'questions'
+                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
+                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
+                }
+              >
+                <HelpCircleIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>Questions</span>
+                {openQuestionCount > 0 ? (
+                  <span
+                    data-testid="kc-canvas-questions-badge"
+                    className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 font-mono text-[10px] font-semibold text-primary-foreground tabular-nums"
+                  >
+                    {openQuestionCount}
+                  </span>
+                ) : (
+                  <span className="text-xs opacity-65 tabular-nums">0</span>
+                )}
               </button>
               <button
                 type="button"
@@ -287,43 +448,322 @@ export function CanvasDiscoveryChat({
                 </span>
               </button>
             </div>
-            {features.length > 0 && rightView === 'chat' && (
-              <CollapsibleTrigger asChild>
+          </div>
+        </div>
+
+        {/* Board Chat Thread Switcher & 1-Click New Chat Row */}
+        {rightView === 'chat' && (onSelectThread || onCreateThread) && (
+          <>
+            <Separator className="my-2 opacity-70" />
+            <div className="flex items-center justify-between gap-2">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={sending || creatingThread}
+                    data-testid="kc-canvas-thread-switcher"
+                    aria-label={`Switch chat thread (${displayedThreadTitle})`}
+                    className="h-7 min-w-0 flex-1 justify-between gap-1.5 px-2 text-xs font-medium"
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <MessageSquareIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                      <span className="truncate text-foreground">{displayedThreadTitle}</span>
+                      <Badge
+                        variant="secondary"
+                        className="h-4 shrink-0 px-1.5 text-[10px] font-normal tabular-nums"
+                      >
+                        {isCurrentThreadBoardScoped ? 'Board' : 'Session'}
+                        {threads.length > 1 ? ` · ${threads.length}` : ''}
+                      </Badge>
+                    </span>
+                    <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent
+                  data-workspace-theme={theme}
+                  align="start"
+                  className="w-72"
+                >
+                  {boardScopedThreads.length > 0 && (
+                    <>
+                      <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                        On {activeBoardTitle || 'this board'} ({boardScopedThreads.length})
+                      </DropdownMenuLabel>
+                      <DropdownMenuGroup className="max-h-44 overflow-y-auto">
+                        {boardScopedThreads.map((t) => {
+                          const isActive = t.convo_uuid === activeConvoUuid
+                          return (
+                            <DropdownMenuItem
+                              key={t.convo_uuid}
+                              onClick={() => onSelectThread?.(t)}
+                              className="flex items-center justify-between gap-2 text-xs"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                {isActive ? (
+                                  <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                                ) : (
+                                  <span className="size-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                                <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
+                                  {t.title}
+                                </span>
+                              </span>
+                              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                                {t.message_count}
+                              </Badge>
+                            </DropdownMenuItem>
+                          )
+                        })}
+                      </DropdownMenuGroup>
+                      <DropdownMenuSeparator />
+                    </>
+                  )}
+                  {otherThreads.length > 0 && (
+                    <>
+                      <DropdownMenuLabel className="text-xs font-medium text-muted-foreground">
+                        {boardScopedThreads.length > 0 ? 'Session & other boards' : `Session threads (${otherThreads.length})`}
+                      </DropdownMenuLabel>
+                      <DropdownMenuGroup className="max-h-44 overflow-y-auto">
+                        {otherThreads.map((t) => {
+                          const isActive = t.convo_uuid === activeConvoUuid
+                          return (
+                            <DropdownMenuItem
+                              key={t.convo_uuid}
+                              onClick={() => onSelectThread?.(t)}
+                              className="flex items-center justify-between gap-2 text-xs"
+                            >
+                              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                {isActive ? (
+                                  <CheckIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                                ) : (
+                                  <span className="size-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                                <span className="flex min-w-0 flex-col">
+                                  <span className={isActive ? 'truncate font-semibold text-primary' : 'truncate'}>
+                                    {t.title}
+                                  </span>
+                                  <span className="truncate text-[10px] text-muted-foreground">
+                                    {t.board_title ? `Board: ${t.board_title}` : 'All boards in session'}
+                                  </span>
+                                </span>
+                              </span>
+                              <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                                {t.message_count}
+                              </Badge>
+                            </DropdownMenuItem>
+                          )
+                        })}
+                      </DropdownMenuGroup>
+                    </>
+                  )}
+                  {onCreateThread && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuGroup>
+                        {activeBoardUuid && (
+                          <DropdownMenuItem
+                            data-testid="kc-canvas-menu-new-board-thread"
+                            onClick={() => onCreateThread({ boardUuid: activeBoardUuid })}
+                            className="gap-2 text-xs font-medium text-primary"
+                          >
+                            <MessageSquarePlusIcon className="size-3.5" aria-hidden="true" />
+                            <span>New chat on {activeBoardTitle || 'this board'}</span>
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuItem
+                          data-testid="kc-canvas-menu-new-session-thread"
+                          onClick={() => onCreateThread({ boardUuid: null })}
+                          className="gap-2 text-xs"
+                        >
+                          <LayersIcon className="size-3.5" aria-hidden="true" />
+                          <span>New chat across all boards</span>
+                        </DropdownMenuItem>
+                      </DropdownMenuGroup>
+                    </>
+                  )}
+                  {onDeleteThread && activeConvoUuid && threads.length > 1 && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuGroup>
+                        <DropdownMenuItem
+                          data-testid="kc-canvas-menu-delete-thread"
+                          onClick={() => onDeleteThread(activeConvoUuid)}
+                          className="gap-2 text-xs text-destructive focus:text-destructive"
+                        >
+                          <Trash2Icon className="size-3.5" aria-hidden="true" />
+                          <span>Delete current chat thread</span>
+                        </DropdownMenuItem>
+                      </DropdownMenuGroup>
+                    </>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              {onSaveBoardMemory && activeBoardUuid && (
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
-                  className="h-7 gap-1 px-2 text-[13px] font-medium"
+                  size="xs"
+                  disabled={sending}
+                  onClick={() => {
+                    setUserNotesDraft(activeBoardUserNotes || '')
+                    setBoardMemoryDraft(activeBoardMemory || '')
+                    setBoardMemoryOpen(true)
+                  }}
+                  data-testid="kc-canvas-board-memory-btn"
+                  aria-label={`View or edit board memory for ${activeBoardTitle || 'current board'}`}
+                  title={
+                    hasBoardMemoryContent
+                      ? `Board memory active for ${activeBoardTitle || 'this board'} — click to view or edit`
+                      : `Add persistent context for ${activeBoardTitle || 'this board'}`
+                  }
+                  className="relative h-7 shrink-0 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
                 >
-                  <ListChecksIcon data-icon="inline-start" className="size-3.5" />
-                  <span>
-                    {agreedCount}/{features.length} agreed
-                    {openCount > 0 ? ` · ${openCount} open` : ''}
-                  </span>
-                  {checklistOpen ? (
-                    <ChevronDownIcon data-icon="inline-end" className="size-3.5" />
-                  ) : (
-                    <ChevronRightIcon data-icon="inline-end" className="size-3.5" />
+                  <NotebookTextIcon data-icon="inline-start" />
+                  <span className="hidden sm:inline">Memory</span>
+                  {hasBoardMemoryContent && (
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full bg-primary"
+                    />
                   )}
                 </Button>
-              </CollapsibleTrigger>
-            )}
-            {onCollapseChat && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                onClick={onCollapseChat}
-                aria-label="Collapse chat panel"
-                title="Collapse chat panel"
-                data-testid="kc-canvas-collapse-chat-btn"
-                className="size-7"
-              >
-                <PanelRightCloseIcon className="size-3.5" />
-              </Button>
-            )}
-          </div>
-        </div>
+              )}
+
+              {onCreateThread && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={sending || creatingThread}
+                  onClick={() => onCreateThread({ boardUuid: activeBoardUuid })}
+                  data-testid="kc-canvas-new-thread-btn"
+                  aria-label={
+                    activeBoardTitle
+                      ? `New chat on ${activeBoardTitle}`
+                      : 'New chat on current board'
+                  }
+                  className="h-7 shrink-0 px-2.5 text-xs font-medium"
+                >
+                  {creatingThread ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <MessageSquarePlusIcon data-icon="inline-start" />
+                  )}
+                  <span>New chat</span>
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+
+        <Dialog open={boardMemoryOpen} onOpenChange={setBoardMemoryOpen}>
+          <DialogContent data-workspace-theme={theme} className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>
+                Board Memory — {activeBoardTitle || 'Active Board'}
+              </DialogTitle>
+              <DialogDescription>
+                Co-authored by you and the agent for this board, shared across all chat threads on it alongside your workspace documents (Vector RAG) and Knowledge Graph.
+              </DialogDescription>
+            </DialogHeader>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (!onSaveBoardMemory) return
+                setSavingBoardMemory(true)
+                void onSaveBoardMemory({
+                  userMemoryNotes: userNotesDraft.trim(),
+                  memorySummary: boardMemoryDraft.trim(),
+                })
+                  .then(() => setBoardMemoryOpen(false))
+                  .finally(() => setSavingBoardMemory(false))
+              }}
+              className="flex flex-col gap-4"
+            >
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="kc-board-user-notes-textarea">
+                    Your Notes &amp; Pinned Context
+                  </FieldLabel>
+                  <Textarea
+                    id="kc-board-user-notes-textarea"
+                    rows={4}
+                    maxLength={2000}
+                    value={userNotesDraft}
+                    onChange={(e) => setUserNotesDraft(e.target.value)}
+                    placeholder="Record decisions made offline, hard constraints, or context the agent must always remember for this board…"
+                    className="resize-y font-sans text-xs leading-relaxed"
+                  />
+                  <FieldDescription className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span>Always honored by the model and never overwritten automatically.</span>
+                    <span>{userNotesDraft.length}/2000</span>
+                  </FieldDescription>
+                </Field>
+
+                <Field>
+                  <FieldLabel htmlFor="kc-board-memory-textarea">
+                    Agent Rolling Memory
+                  </FieldLabel>
+                  <Textarea
+                    id="kc-board-memory-textarea"
+                    rows={5}
+                    maxLength={2000}
+                    value={boardMemoryDraft}
+                    onChange={(e) => setBoardMemoryDraft(e.target.value)}
+                    placeholder="- Goal of this board&#10;- Key decisions, constraints, and rejected options&#10;- Links to already-implemented Graph/RAG components"
+                    className="resize-y font-sans text-xs leading-relaxed"
+                  />
+                  <FieldDescription className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span>
+                      {activeBoardMemoryUpdatedAt
+                        ? `Last updated ${new Date(activeBoardMemoryUpdatedAt).toLocaleString()}`
+                        : 'Auto-updated after agent turns — you can refine or correct it anytime.'}
+                    </span>
+                    <span>{boardMemoryDraft.length}/2000</span>
+                  </FieldDescription>
+                </Field>
+              </FieldGroup>
+              <DialogFooter className="gap-2">
+                {Boolean(userNotesDraft.trim() || boardMemoryDraft.trim()) && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={savingBoardMemory}
+                    onClick={() => {
+                      setUserNotesDraft('')
+                      setBoardMemoryDraft('')
+                    }}
+                    className="mr-auto text-xs text-muted-foreground"
+                  >
+                    Clear both
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setBoardMemoryOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={savingBoardMemory}>
+                  {savingBoardMemory ? (
+                    <>
+                      <Spinner data-icon="inline-start" />
+                      <span>Saving…</span>
+                    </>
+                  ) : (
+                    <span>Save Board Memory</span>
+                  )}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
 
         <CollapsibleContent>
           <div className="mt-2 flex max-h-48 flex-col gap-1.5 overflow-y-auto border-t border-border/70 pt-2">
@@ -368,7 +808,19 @@ export function CanvasDiscoveryChat({
         </CollapsibleContent>
       </Collapsible>
 
-      {rightView === 'referred' ? (
+      {rightView === 'questions' ? (
+        <OpenQuestionsPane
+          questions={pendingQuestions}
+          activeBoardUuid={activeBoardUuid}
+          activeBoardTitle={activeBoardTitle}
+          disabled={sending}
+          onAnswerQuestions={(formattedAnswer, answeredIds) => {
+            onSubmitQuestionAnswers(formattedAnswer, answeredIds)
+          }}
+          onDismissQuestion={(questionId) => onDismissQuestions([questionId])}
+          onDismissAll={() => onDismissQuestions()}
+        />
+      ) : rightView === 'referred' ? (
         <VisitedResourcesPane
           resources={visitedResources}
           emptyDescription="Web pages, blocked links, and project sources checked by the Discovery agent will appear here."
@@ -493,7 +945,15 @@ export function CanvasDiscoveryChat({
                               }
                             >
                               <TraceIcon>
-                                {tr.kind === 'tool' ? <GlobeIcon /> : <WrenchIcon />}
+                                {tr.kind === 'rag_hybrid' ? (
+                                  <FileTextIcon />
+                                ) : tr.kind === 'memory' || tr.id === 'tr-compact' ? (
+                                  <LayersIcon />
+                                ) : tr.kind === 'web_search' || tr.kind === 'tool' ? (
+                                  <GlobeIcon />
+                                ) : (
+                                  <WrenchIcon />
+                                )}
                               </TraceIcon>
                               <TraceTitle>{tr.title}</TraceTitle>
                             </TraceLine>
@@ -518,41 +978,78 @@ export function CanvasDiscoveryChat({
                   </Message>
                 </MessageScrollerItem>
               )}
-              {hasPendingQuestions && (
-                <MessageScrollerItem messageId="canvas-waiting-for-answers">
-                  <div className="kc-fade-in-smooth flex items-center pt-1">
-                    <Badge
-                      variant="secondary"
-                      className="gap-1.5 rounded-full border border-border/80 bg-muted/80 px-2.5 py-1 text-xs font-medium text-muted-foreground"
-                    >
-                      <HelpCircleIcon className="size-3.5 text-primary" aria-hidden="true" />
-                      <span>Waiting for answers</span>
-                    </Badge>
-                  </div>
-                </MessageScrollerItem>
-              )}
             </MessageScrollerContent>
           </MessageScrollerViewport>
           <MessageScrollerButton />
         </MessageScroller>
       </MessageScrollerProvider>
 
-      {/* Interactive Question Deck (docked above composer so user can ALWAYS write freely too) */}
+      {/* Non-intrusive open-questions notification bar (replaces modal/docked pop-up) */}
       {hasPendingQuestions && (
-        <div className="max-h-[46%] shrink-0 overflow-y-auto border-t border-border/70 bg-card/90 p-3 pb-1.5">
-          <QuestionDeckCard
-            key={pendingQuestions.map((q) => q.id).join('|')}
-            questions={pendingQuestions}
-            disabled={sending}
-            onSubmitAnswers={onSubmitQuestionAnswers}
-            onSkipAll={onSkipQuestions}
-            onDismiss={onDismissQuestions}
-          />
+        <div
+          role="status"
+          data-testid="kc-canvas-open-questions-notice"
+          className="flex shrink-0 items-center justify-between gap-2 border-t border-border/70 bg-muted/40 px-3.5 py-1.5 text-xs"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
+            <HelpCircleIcon className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate font-medium text-foreground tabular-nums">
+              {openQuestionCount} open {openQuestionCount === 1 ? 'question' : 'questions'} waiting
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              variant="secondary"
+              size="xs"
+              onClick={() => setRightView('questions')}
+              data-testid="kc-canvas-open-questions-review-btn"
+              className="h-6 px-2.5 text-[11px] font-medium"
+            >
+              Answer in Questions
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onSkipQuestions}
+              className="h-6 px-2 text-[11px] text-muted-foreground"
+            >
+              Use defaults
+            </Button>
+          </div>
         </div>
       )}
 
       {/* Bottom Prompt Composer (always available for freeform suggestions & quoted diagram elements) */}
       <div className="shrink-0 border-t border-border/80 bg-card/80 p-3">
+        {isConvoWindowFull && (
+          <div
+            role="status"
+            data-testid="kc-canvas-window-full-banner"
+            className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-foreground"
+          >
+            <div className="flex items-start gap-2">
+              <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              <span>
+                This canvas conversation reached its {maxConvoMessages}-message window limit.
+                {compactedMsgCount > 0 ? ` (${compactedMsgCount} earlier messages compacted.)` : ''}
+              </span>
+            </div>
+            {onStartFreshCanvasWithMemory && (
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={compactingConvo}
+                onClick={onStartFreshCanvasWithMemory}
+                className="h-6 px-2 text-[11px]"
+              >
+                {compactingConvo ? 'Carrying over…' : 'Carry over to new Canvas'}
+              </Button>
+            )}
+          </div>
+        )}
         {webSearchEnabled && !hasSerpApiKey && (
           <div
             role="status"
@@ -675,7 +1172,7 @@ export function CanvasDiscoveryChat({
                   : 'Share budget/scale constraints, paste a UI link, or refine architecture…'
             }
             rows={2}
-            disabled={sending}
+            disabled={sending || isConvoWindowFull}
           />
           <InputGroupAddon align="block-end" className="justify-between">
             <div className="flex items-center gap-1">
@@ -761,28 +1258,112 @@ export function CanvasDiscoveryChat({
               </Button>
             </div>
 
-            {sending ? (
-              <Button
-                type="button"
-                variant="destructive"
-                size="icon-sm"
-                onClick={onStop}
-                aria-label="Stop response"
-              >
-                <SquareIcon />
-              </Button>
-            ) : (
-              <Button
-                type="button"
-                size="icon-sm"
-                disabled={!promptInput.trim() && stagedAttachments.length === 0 && quotedElements.length === 0}
-                onClick={onSend}
-                aria-label="Send message"
-                data-testid="kc-canvas-send-btn"
-              >
-                <ArrowUpIcon />
-              </Button>
-            )}
+            <div className="flex items-center gap-1">
+              {/* Chat Window & Memory HoverCard (same pattern as workspace chats) */}
+              <HoverCard openDelay={150} closeDelay={100}>
+                <HoverCardTrigger asChild>
+                  <InputGroupButton
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    data-testid="kc-canvas-window-trigger"
+                    aria-label={`Canvas window and memory: ${convoMessageCount} of ${maxConvoMessages} messages, ${contextPercent}% context used`}
+                    className="h-7 shrink-0 whitespace-nowrap rounded-full px-2 text-[11px] font-medium tabular-nums text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    {convoMessageCount}/{maxConvoMessages} · {contextPercent}%
+                  </InputGroupButton>
+                </HoverCardTrigger>
+                <HoverCardContent
+                  data-workspace-theme={theme}
+                  align="end"
+                  side="top"
+                  sideOffset={8}
+                  className="flex w-72 flex-col gap-2.5 p-3 text-xs"
+                >
+                  <div className="flex items-center justify-between font-medium">
+                    <span>Chat Window &amp; Memory</span>
+                    <span className="font-mono tabular-nums">
+                      {convoMessageCount} / {maxConvoMessages} msgs
+                    </span>
+                  </div>
+                  <Progress value={Math.max(contextPercent, convoWindowPercent)} />
+                  <Separator />
+                  <div className="flex flex-col gap-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                    <div className="flex justify-between">
+                      <span>Tokens used</span>
+                      <span>{totalConvoTokens.toLocaleString()} / 128k tok</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Compacted memory</span>
+                      <span>
+                        {compactedMsgCount > 0 ? `${compactedMsgCount} msgs` : 'None yet'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Project documents</span>
+                      <span>{docCount} indexed</span>
+                    </div>
+                  </div>
+                  {canCompactConvo && onCompactConversation && (
+                    <>
+                      <Separator />
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid="kc-canvas-compact-btn"
+                          disabled={compactingConvo || sending || convoMessageCount < 2}
+                          onClick={onCompactConversation}
+                          className="h-7 flex-1 text-[11px]"
+                        >
+                          {compactingConvo ? 'Compacting...' : 'Compact now'}
+                        </Button>
+                        {onStartFreshCanvasWithMemory && (convoWindowPercent >= 80 || isConvoWindowFull) && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="secondary"
+                            data-testid="kc-canvas-carry-over-btn"
+                            disabled={compactingConvo || sending}
+                            onClick={onStartFreshCanvasWithMemory}
+                            className="h-7 flex-1 text-[11px]"
+                          >
+                            Carry over
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </HoverCardContent>
+              </HoverCard>
+
+              {sending ? (
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="icon-sm"
+                  onClick={onStop}
+                  aria-label="Stop response"
+                >
+                  <SquareIcon />
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  disabled={
+                    isConvoWindowFull ||
+                    (!promptInput.trim() && stagedAttachments.length === 0 && quotedElements.length === 0)
+                  }
+                  onClick={onSend}
+                  aria-label="Send message"
+                  data-testid="kc-canvas-send-btn"
+                >
+                  <ArrowUpIcon />
+                </Button>
+              )}
+            </div>
           </InputGroupAddon>
         </InputGroup>
       </div>

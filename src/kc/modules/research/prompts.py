@@ -429,11 +429,15 @@ def build_report_writer_prompt(
         "Verified findings:\n" + ("\n".join(finding_lines) if finding_lines else "- (none)"),
     ]
     if ledger:
-        # Surface retrieved source excerpts directly so the writer can still synthesize grounded
-        # sections even when sub-agents produced sparse findings for a requirement.
+        # Prioritize evidence items referenced by verified findings before other ledger entries.
+        cited_eids = {ev_ref.id for f in verified_findings for ev_ref in f.evidence}
+        ordered_items = [
+            *(item for item in ledger.items() if item[0] in cited_eids),
+            *(item for item in ledger.items() if item[0] not in cited_eids),
+        ]
         excerpt_lines: list[str] = []
         total_chars = 0
-        for eid, ev in ledger.items():
+        for eid, ev in ordered_items:
             if ev.type == "user":
                 continue
             snippet = " ".join((ev.text or "").split())[:900]
@@ -441,7 +445,7 @@ def build_report_writer_prompt(
                 continue
             label = f" ({ev.title})" if ev.title else ""
             line = f"- [{eid}]{label}: {snippet}"
-            if total_chars + len(line) > 18000:
+            if total_chars + len(line) > 24000:
                 break
             excerpt_lines.append(line)
             total_chars += len(line)
@@ -464,6 +468,29 @@ def build_report_writer_prompt(
     return "\n\n".join(sections)
 
 
+def _window_excerpt_for_claim(text_body: str, claim_text: str, window_chars: int = 2500) -> str:
+    """Return a `window_chars` slice centered around the best keyword match for `claim_text`."""
+    if len(text_body) <= window_chars:
+        return text_body
+    tokens = [tok.lower() for tok in claim_text.split() if len(tok) >= 4]
+    low_body = text_body.lower()
+    best_pos = -1
+    for tok in sorted(tokens, key=len, reverse=True)[:10]:
+        pos = low_body.find(tok)
+        if pos != -1:
+            best_pos = pos
+            break
+    if best_pos == -1:
+        return text_body[:window_chars]
+    half = window_chars // 2
+    start = max(0, best_pos - half)
+    end = min(len(text_body), start + window_chars)
+    start = max(0, end - window_chars)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text_body) else ""
+    return f"{prefix}{text_body[start:end]}{suffix}"
+
+
 def build_report_verifier_prompt(
     *,
     candidates: list[dict[str, object]],
@@ -475,23 +502,22 @@ def build_report_verifier_prompt(
     for item in candidates:
         sec_idx = item["section_index"]
         sent_idx = item["sentence_index"]
-        text = item["text"]
+        text = str(item["text"])
         eids = item["evidence_ids"]
         excerpts = []
         for eid in eids:  # type: ignore[union-attr]
             ev = ledger.get(str(eid))
             if ev is not None:
-                excerpts.append(f"[{ev.id}] {ev.text[:2500]}")
+                excerpts.append(f"[{ev.id}] {_window_excerpt_for_claim(ev.text, text, 2500)}")
         lines.append(
             f"- section={sec_idx}, sentence={sent_idx}: {text!r}\n"
             f"  cited excerpts: {'; '.join(excerpts)}"
         )
     prompt = "Verify every sentence against its cited excerpts:\n\n" + "\n".join(lines)
     if summary_sentences:
-        # The summary carries no per-sentence citations, so it is checked against the evidence
-        # behind the report body, listed once instead of repeated per sentence.
+        summary_blob = " ".join(summary_sentences)
         shared = [
-            f"[{ev.id}] {ev.text[:2500]}"
+            f"[{ev.id}] {_window_excerpt_for_claim(ev.text, summary_blob, 2500)}"
             for eid in (summary_evidence_ids or [])
             if (ev := ledger.get(str(eid))) is not None
         ]

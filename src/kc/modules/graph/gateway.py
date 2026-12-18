@@ -248,13 +248,14 @@ async def create_or_merge_node(
                         SELECT node_uuid, name, type, summary, aliases
                         FROM nodes
                         WHERE project_uuid = :p
+                          AND type = :type
                           AND (
                               lower(name) = lower(:name)
                               OR EXISTS (SELECT 1 FROM unnest(aliases) a WHERE lower(a) = lower(:name))
                           )
                         """
                     ),
-                    {"p": project_uuid, "name": clean_name},
+                    {"p": project_uuid, "type": node_type, "name": clean_name},
                 )
             ).mappings().all()
             if exact_matches:

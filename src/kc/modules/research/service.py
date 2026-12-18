@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
@@ -28,35 +27,15 @@ from src.kc.modules.chat.manifest import build_workspace_manifest
 from src.kc.modules.ingestion.parsers.parse import enqueue_job
 from src.kc.modules.research import events
 from src.kc.modules.research.checkpoint import get_checkpointer
-from src.kc.modules.research.graph import build_research_graph
+from src.kc.modules.research.graph import _drop_run_semaphore, build_research_graph
 from src.kc.modules.research.policy import load_user_tier_map
 from src.kc.modules.research.state import ResearchContext
 
 logger = logging.getLogger(__name__)
 
-_VALID_MODEL_SETS = frozenset({"nvidia"})
-_EXPORT_FORMAT_PATTERNS: tuple[tuple[re.Pattern[str], Literal["pdf", "docx", "txt", "md"]], ...] = (
-    (re.compile(r"(?:\b|\.)pdf\b", re.IGNORECASE), "pdf"),
-    (re.compile(r"(?:\b|\.)docx\b|\bword\s+doc(?:ument)?\b", re.IGNORECASE), "docx"),
-    (re.compile(r"(?:\b|\.)txt\b|\bplain\s+text\b", re.IGNORECASE), "txt"),
-    (re.compile(r"(?:\b|\.)md\b|\bmarkdown\b", re.IGNORECASE), "md"),
-)
 
-
-def _infer_preferred_format(
-    question: str,
-    clarifications: list[dict[str, Any]] | None = None,
-) -> Literal["txt", "md", "pdf", "docx"]:
-    haystack = " ".join(
-        [
-            str(question or ""),
-            *(str(c.get("answer") or "") for c in (clarifications or []) if isinstance(c, dict)),
-        ]
-    )
-    for pattern, fmt in _EXPORT_FORMAT_PATTERNS:
-        if pattern.search(haystack):
-            return fmt
-    return "md"
+def _valid_model_sets() -> frozenset[str]:
+    return frozenset(settings.model_sets.keys())
 
 
 class ResearchConflictError(RuntimeError):
@@ -270,8 +249,10 @@ async def create_run(
     clean_q = (question or "").strip()
     if not clean_q:
         raise ValueError("Research question must not be empty")
-    if not model_set or model_set not in _VALID_MODEL_SETS:
-        raise ValueError("model_set is required and must be 'nvidia' or 'gemini'")
+    valid_sets = _valid_model_sets()
+    if not model_set or model_set not in valid_sets:
+        allowed_txt = ", ".join(sorted(valid_sets))
+        raise ValueError(f"model_set is required and must be one of: {allowed_txt}")
     if mode not in ("managed", "byok"):
         raise ValueError("mode must be 'managed' or 'byok'")
     if mode == "byok" and not (byok_api_key or "").strip():
@@ -941,6 +922,8 @@ async def advance_run(
             await session.commit()
         await events.emit(str(run_uuid), "run_failed", {"error": err_msg[:300]})
         return
+    finally:
+        _drop_run_semaphore(str(run_uuid))
 
     res_map = result if isinstance(result, dict) else {}
     interrupts = res_map.get("__interrupt__") or []
@@ -961,11 +944,14 @@ async def advance_run(
             )
         else:
             report = res_map.get("report")
-            stop_reason = str(res_map.get("stop_reason") or "satisfied")
+            stop_reason = str(res_map.get("stop_reason") or "unknown")
             if isinstance(report, dict) and str(report.get("markdown") or "").strip():
-                plan_meta = _parse_json(run.get("plan"))
-                run_clarifications = plan_meta.get("clarifications") if isinstance(plan_meta, dict) else []
-                pref_fmt = _infer_preferred_format(str(run.get("question") or ""), run_clarifications)
+                raw_fmt = str(report.get("preferred_format") or "md").strip().lower()
+                pref_fmt: Literal["txt", "md", "pdf", "docx"] = (
+                    cast(Literal["txt", "md", "pdf", "docx"], raw_fmt)
+                    if raw_fmt in ("txt", "md", "pdf", "docx")
+                    else "md"
+                )
                 try:
                     from src.kc.modules.artifacts.service import (
                         generate_project_artifact,
@@ -1012,7 +998,7 @@ async def advance_run(
                                 report=report,
                             )
                     except Exception as cur_exc:  # noqa: BLE001
-                        logger.debug(
+                        logger.warning(
                             "Research graph curation skipped for run %s: %s",
                             run_uuid,
                             scrub_secrets(str(cur_exc)),

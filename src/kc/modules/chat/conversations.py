@@ -7,6 +7,7 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.kc.core.cache import membership_cache, project_tag, user_tag
 from src.kc.core.config import settings
 from src.kc.modules.chat.citations import format_page_paragraph_label
 
@@ -19,6 +20,19 @@ async def verify_project_membership(
     require_write: bool = False,
 ) -> str:
     """Return user's role in `project_uuid`, raising `PermissionError` if not authorized."""
+    p_str = str(project_uuid)
+    u_str = str(user_uuid)
+    cache_key = f"{p_str}:{u_str}"
+    use_cache = isinstance(session, AsyncSession)
+    if use_cache:
+        hit, cached_role = membership_cache.get(cache_key)
+        if hit:
+            if cached_role is None:
+                raise PermissionError("Not a member of this project")
+            if require_write and cached_role not in ("owner", "edit"):
+                raise PermissionError("Insufficient permissions in this project")
+            return str(cached_role)
+
     role = (
         await session.execute(
             text(
@@ -28,14 +42,29 @@ async def verify_project_membership(
                 WHERE project_uuid = :p AND user_uuid = :u
                 """
             ),
-            {"p": str(project_uuid), "u": str(user_uuid)},
+            {"p": p_str, "u": u_str},
         )
     ).scalar_one_or_none()
     if role is None:
+        if use_cache:
+            membership_cache.set(
+                cache_key,
+                None,
+                ttl=10.0,
+                tags=(project_tag(p_str), user_tag(u_str)),
+            )
         raise PermissionError("Not a member of this project")
-    if require_write and role not in ("owner", "edit"):
+    role_str = str(role)
+    if use_cache:
+        membership_cache.set(
+            cache_key,
+            role_str,
+            ttl=30.0,
+            tags=(project_tag(p_str), user_tag(u_str)),
+        )
+    if require_write and role_str not in ("owner", "edit"):
         raise PermissionError("Insufficient permissions in this project")
-    return str(role)
+    return role_str
 
 
 async def create_conversation(
@@ -45,10 +74,13 @@ async def create_conversation(
     user_uuid: str,
     title: str | None = None,
     visibility: Literal["shared", "private"] = "shared",
+    kind: Literal["normal", "canvas"] = "normal",
     initial_summary: str | None = None,
     compacted_message_count: int = 0,
 ) -> dict[str, Any]:
-    """Create a conversation in `project_uuid`, optionally seeded with carried-over compacted memory."""
+    """Create a conversation (`normal` or `canvas`) in `project_uuid`, optionally seeded with carried-over memory."""
+    clean_kind: Literal["normal", "canvas"] = "canvas" if kind == "canvas" else "normal"
+    default_title = "New Canvas Idea" if clean_kind == "canvas" else "New conversation"
     clean_summary = initial_summary.strip() if initial_summary and initial_summary.strip() else None
     if clean_summary is not None:
         row = (
@@ -56,19 +88,20 @@ async def create_conversation(
                 text(
                     """
                     INSERT INTO conversations (
-                        project_uuid, created_by, title, visibility,
+                        project_uuid, created_by, title, visibility, kind,
                         summary, compacted_message_count, compacted_at
                     )
-                    VALUES (:p, :u, :t, :v, :sum, :cnt, now())
-                    RETURNING convo_uuid, project_uuid, created_by, title, visibility,
+                    VALUES (:p, :u, :t, :v, :k, :sum, :cnt, now())
+                    RETURNING convo_uuid, project_uuid, created_by, title, visibility, kind,
                               summary, compacted_message_count, compacted_at, created_at, updated_at
                     """
                 ),
                 {
                     "p": str(project_uuid),
                     "u": str(user_uuid),
-                    "t": title.strip() if title else "New conversation",
+                    "t": title.strip() if title and title.strip() else default_title,
                     "v": visibility,
+                    "k": clean_kind,
                     "sum": clean_summary,
                     "cnt": max(0, int(compacted_message_count)),
                 },
@@ -79,16 +112,17 @@ async def create_conversation(
             await session.execute(
                 text(
                     """
-                    INSERT INTO conversations (project_uuid, created_by, title, visibility)
-                    VALUES (:p, :u, :t, :v)
-                    RETURNING convo_uuid, project_uuid, created_by, title, visibility, created_at, updated_at
+                    INSERT INTO conversations (project_uuid, created_by, title, visibility, kind)
+                    VALUES (:p, :u, :t, :v, :k)
+                    RETURNING convo_uuid, project_uuid, created_by, title, visibility, kind, created_at, updated_at
                     """
                 ),
                 {
                     "p": str(project_uuid),
                     "u": str(user_uuid),
-                    "t": title.strip() if title else "New conversation",
+                    "t": title.strip() if title and title.strip() else default_title,
                     "v": visibility,
+                    "k": clean_kind,
                 },
             )
         ).mappings().one()
@@ -99,6 +133,9 @@ async def create_conversation(
         "created_by": str(row["created_by"]),
         "title": row["title"],
         "visibility": row["visibility"],
+        "kind": str(row.get("kind") or clean_kind),
+        "session_uuid": None,
+        "board_count": 0,
         "excluded_doc_uuids": [],
         "summary": row.get("summary"),
         "compacted_message_count": int(row.get("compacted_message_count") or 0),
@@ -115,13 +152,18 @@ async def list_conversations(
     *,
     project_uuid: str,
     user_uuid: str,
+    kind: Literal["all", "normal", "canvas"] = "all",
 ) -> list[dict[str, Any]]:
-    """List conversations visible to `user_uuid` in `project_uuid` along with their excluded docs."""
+    """List conversations visible to `user_uuid` in `project_uuid`, optionally filtered by `kind`."""
+    kind_filter = kind if kind in ("normal", "canvas") else None
     rows = (
         await session.execute(
             text(
                 """
                 SELECT c.convo_uuid, c.project_uuid, c.created_by, c.title, c.visibility,
+                       COALESCE(c.kind, 'normal') AS kind,
+                       cs.session_uuid,
+                       (SELECT count(*) FROM canvas_boards cb WHERE cb.session_uuid = cs.session_uuid) AS board_count,
                        c.summary, c.compacted_message_count, c.compacted_at,
                        (SELECT count(*) FROM messages m2 WHERE m2.convo_uuid = c.convo_uuid) AS message_count,
                        (
@@ -143,15 +185,17 @@ async def list_conversations(
                            '{}'
                        ) AS excluded_doc_uuids
                 FROM conversations c
+                LEFT JOIN canvas_sessions cs ON cs.convo_uuid = c.convo_uuid
                 LEFT JOIN conversation_excluded_sources ces ON ces.convo_uuid = c.convo_uuid
                 WHERE c.project_uuid = :p
                   AND c.deleted_at IS NULL
                   AND (c.visibility = 'shared' OR c.created_by = :u)
-                GROUP BY c.convo_uuid
+                  AND (CAST(:kind AS text) IS NULL OR COALESCE(c.kind, 'normal') = CAST(:kind AS text))
+                GROUP BY c.convo_uuid, cs.session_uuid
                 ORDER BY c.updated_at DESC
                 """
             ),
-            {"p": str(project_uuid), "u": str(user_uuid)},
+            {"p": str(project_uuid), "u": str(user_uuid), "kind": kind_filter},
         )
     ).mappings().all()
 
@@ -162,6 +206,9 @@ async def list_conversations(
             "created_by": str(r["created_by"]),
             "title": r["title"],
             "visibility": r["visibility"],
+            "kind": str(r.get("kind") or "normal"),
+            "session_uuid": str(r["session_uuid"]) if r.get("session_uuid") else None,
+            "board_count": int(r.get("board_count") or 0),
             "excluded_doc_uuids": [str(d) for d in (r["excluded_doc_uuids"] or []) if d is not None],
             "summary": r.get("summary"),
             "compacted_message_count": int(r.get("compacted_message_count") or 0),
@@ -193,6 +240,8 @@ async def get_accessible_conversation(
             text(
                 """
                 SELECT convo_uuid, project_uuid, created_by, title, visibility,
+                       COALESCE(kind, 'normal') AS kind,
+                       (SELECT cs.session_uuid FROM canvas_sessions cs WHERE cs.convo_uuid = conversations.convo_uuid LIMIT 1) AS session_uuid,
                        summary, compacted_through_created_at, compacted_message_count, compacted_at,
                        created_at, updated_at
                 FROM conversations
@@ -337,7 +386,9 @@ async def get_conversation_detail(
                 }
             )
             if sk == "chunk":
-                cinfo = chunk_map.get(sid) or {}
+                cinfo = chunk_map.get(sid)
+                if not cinfo:
+                    continue
                 page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(cinfo)
                 citations_by_msg[mid].append(
                     {
@@ -345,7 +396,7 @@ async def get_conversation_detail(
                         "source_kind": "chunk",
                         "source_id": sid,
                         "doc_uuid": str(cinfo["doc_uuid"]) if cinfo.get("doc_uuid") else None,
-                        "filename": str(cinfo.get("filename") or "Document Source"),
+                        "filename": str(cinfo.get("filename") or "Unknown document"),
                         "heading_path": str(cinfo.get("heading_path") or "Retrieved Section"),
                         "page_label": page_label,
                         "page_start": p_start,
@@ -358,7 +409,9 @@ async def get_conversation_detail(
                     }
                 )
             elif sk == "node":
-                ninfo = node_map.get(sid) or {}
+                ninfo = node_map.get(sid)
+                if not ninfo:
+                    continue
                 page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(ninfo)
                 citations_by_msg[mid].append(
                     {
@@ -366,7 +419,7 @@ async def get_conversation_detail(
                         "source_kind": "chunk",
                         "source_id": str(ninfo.get("chunk_id") or sid),
                         "doc_uuid": str(ninfo["doc_uuid"]) if ninfo.get("doc_uuid") else None,
-                        "filename": str(ninfo.get("filename") or "Document Source"),
+                        "filename": str(ninfo.get("filename") or ninfo.get("name") or "Unknown document"),
                         "heading_path": str(ninfo.get("heading_path") or ninfo.get("name") or "Document Section"),
                         "page_label": page_label,
                         "page_start": p_start,
@@ -400,6 +453,8 @@ async def get_conversation_detail(
         "created_by": str(convo["created_by"]),
         "title": convo["title"],
         "visibility": convo["visibility"],
+        "kind": str(convo.get("kind") or "normal"),
+        "session_uuid": str(convo["session_uuid"]) if convo.get("session_uuid") else None,
         "excluded_doc_uuids": [str(d) for d in excluded if d is not None],
         "summary": convo.get("summary"),
         "compacted_message_count": int(convo.get("compacted_message_count") or 0),
@@ -417,7 +472,7 @@ async def get_conversation_detail(
                 "type": m["type"],
                 "status": m["status"],
                 "mode": m["mode"] or "managed",
-                "model": m["model"] or "gemini-2.5-flash",
+                "model": m["model"],
                 "input_tokens": int(m["input_tokens"] or 0),
                 "output_tokens": int(m["output_tokens"] or 0),
                 "source_scope": [str(s) for s in (m["source_scope"] or [])],

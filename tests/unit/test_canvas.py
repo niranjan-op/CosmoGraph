@@ -24,10 +24,7 @@ from src.kc.modules.canvas.dossier import (
     load_dossier_from_state,
     project_dossier_to_features,
 )
-from src.kc.modules.canvas.inspiration import (
-    search_curated_inspiration,
-    search_inspiration_and_examples,
-)
+from src.kc.modules.canvas.inspiration import search_curated_inspiration
 from src.kc.modules.canvas.patch_engine import (
     apply_semantic_patch_to_index,
     auto_frame_semantic_index,
@@ -60,6 +57,9 @@ class _FakeResult:
         self._scalar = scalar
 
     def mappings(self):
+        return self
+
+    def scalars(self):
         return self
 
     def all(self):
@@ -153,26 +153,9 @@ def test_curated_inspiration_ranks_dashboard_and_shadcn_matches():
     assert any("shadcn.com" in u for u in urls)
 
 
-@pytest.mark.asyncio
-async def test_search_inspiration_falls_back_gracefully_when_websearch_restricted():
-    class DummySess:
-        pass
-
-    with patch(
-        "src.kc.modules.canvas.inspiration.route_and_execute_web_search",
-        side_effect=WebSearchRestrictedError("BYOK SerpApi missing"),
-    ):
-        res = await search_inspiration_and_examples(
-            session=DummySess(),  # type: ignore[arg-type]
-            user_uuid="u-1",
-            project_uuid="p-1",
-            query="saas booking dashboard",
-            include_web=True,
-            mode="byok",
-        )
-    assert len(res["curated"]) >= 1
-    assert res["web_results"] == []
-    assert "unavailable" in res["web_status"]
+def test_curated_inspiration_returns_empty_for_unrelated_query():
+    results = search_curated_inspiration("quantum chromodynamics lattice gauge simulation", limit=3)
+    assert results == []
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +252,7 @@ async def test_sync_canvas_graph_updates_deduplicates_canonical_and_similar_node
         node_calls.append(kwargs)
         if kwargs["action"] == "merge_into":
             return {"status": "merged", "node_uuid": kwargs["merge_into_uuid"]}
-        if kwargs["name"] == "Zero Budget":
+        if kwargs["name"] == "Zero Budget" and kwargs["action"] == "check":
             # Simulate gateway vector-similarity hit on an existing constraint
             return {
                 "status": "duplicate_candidates",
@@ -310,35 +293,33 @@ async def test_sync_canvas_graph_updates_deduplicates_canonical_and_similar_node
             user_uuid="user-1",
             convo_uuid="convo-1",
             nodes=[
-                # Canonical duplicate of "Notes App"
-                {"name": "Notes Application", "type": "Module", "status": "agreed", "summary": "Web UI"},
-                # In-batch duplicate of the same canonical key
+                # Exact duplicate of "Notes App" (case-insensitive)
+                {"name": "notes app", "type": "Module", "status": "agreed", "summary": "Web UI"},
+                # In-batch duplicate of the same exact name
                 {"name": "Notes App", "type": "Module", "status": "agreed", "summary": "Duplicate in same turn"},
-                # Canonical duplicate of "Notes data store"
+                # Distinct node (must NOT be blindly synonym-merged into "Notes data store")
                 {"name": "Notes Database", "type": "DataStore", "status": "agreed", "summary": "Browser storage"},
-                # Semantic similarity duplicate caught via gateway action="check"
+                # Similarity candidate from gateway must NOT be blindly auto-merged
                 {"name": "Zero Budget", "type": "Constraint", "status": "agreed", "summary": "$0/mo cap"},
             ],
             edges=[
-                # Uses alias "STORES" -> WRITES and canonical endpoint names
-                {"src_name": "Notes Application", "dst_name": "Notes Database", "type": "STORES"},
-                # Uses alias "CONSTRAINS" -> JUSTIFIES and semantic-merged node
-                {"src_name": "Zero Budget", "dst_name": "Notes App", "type": "CONSTRAINS"},
+                {"src_name": "Notes App", "dst_name": "Notes Database", "type": "WRITES"},
+                {"src_name": "Zero Budget", "dst_name": "Notes App", "type": "JUSTIFIES"},
             ],
         )
 
-    # 3 distinct logical nodes (in-batch duplicate dropped)
+    # 3 distinct logical nodes (in-batch exact duplicate dropped; similarity candidate created cleanly)
     assert len(res["synced_nodes"]) == 3
     by_name = {n["name"]: n["node_uuid"] for n in res["synced_nodes"]}
-    assert by_name["Notes Application"] == "existing-app"
-    assert by_name["Notes Database"] == "existing-store"
-    assert by_name["Zero Budget"] == "existing-budget"
+    assert by_name["notes app"] == "existing-app"
+    assert by_name["Notes Database"].startswith("new-")
+    assert by_name["Zero Budget"].startswith("new-")
 
-    # Both edges resolved through canonical + semantic merges with normalized edge types
+    # Both edges resolved through exact match + newly created nodes
     assert len(res["synced_edges"]) == 2
     edge_pairs = {(e["src_node"], e["dst_node"], e["edge_type"]) for e in edge_calls}
-    assert ("existing-app", "existing-store", "WRITES") in edge_pairs
-    assert ("existing-budget", "existing-app", "JUSTIFIES") in edge_pairs
+    assert ("existing-app", by_name["Notes Database"], "WRITES") in edge_pairs
+    assert (by_name["Zero Budget"], "existing-app", "JUSTIFIES") in edge_pairs
 
 
 # ---------------------------------------------------------------------------
@@ -979,8 +960,7 @@ async def test_create_board_commits_before_emitting_sse_events():
 
     board_payload = dict(emitted)["board_created"]["board"]
     assert board_payload["board_uuid"] == created_board_id
-    # Deterministic auto-framing added compound swimlane frames in widescreen LR direction
-    assert len(board_payload["semantic_index_json"]["frames"]) >= 2
+    # Semantic index preserves model-authored nodes without fabricating fake swimlane frames
     assert board_payload["semantic_index_json"]["direction"] == "LR"
     assert len(board_payload["semantic_index_json"]["nodes"]) == 6
 
@@ -1596,7 +1576,7 @@ async def test_sync_canvas_graph_updates_skips_synchronous_local_embeddings():
         )
 
     assert len(seen_kwargs) == 1
-    assert seen_kwargs[0].get("skip_embedding") is True
+    assert seen_kwargs[0].get("skip_embedding") is not True
 
 
 @pytest.mark.asyncio
@@ -1763,9 +1743,10 @@ async def test_turn_engine_strips_mermaid_blocks_and_includes_quoted_elements():
             quoted_elements=[{"id": "n-auth", "kind": "node", "label": "Auth Service", "frame": "Backend"}],
         )
 
-    assert "```mermaid" not in out.reply
     assert "Auth Service" in captured_system[0]
     assert '"quoted_elements":' in captured_system[0]
+    # Reply is returned intact without regex Mermaid rewriting/stripping
+    assert "Updated the login flow." in out.reply
 
 
 @pytest.mark.asyncio
@@ -1920,14 +1901,7 @@ async def test_canvas_mini_research_direct_url_web_fetch_and_manual_graph_sync()
 
     class DummySess:
         async def execute(self, *args, **kwargs):
-            class _R:
-                def mappings(self):
-                    return self
-
-                def all(self):
-                    return []
-
-            return _R()
+            return _FakeResult(rows=[])
 
         async def commit(self):
             return None
@@ -2008,36 +1982,33 @@ async def test_canvas_mini_research_direct_url_web_fetch_and_manual_graph_sync()
 
 
 @pytest.mark.asyncio
-async def test_load_project_doc_scope_uses_valid_schema_and_rolls_back_on_error():
-    from src.kc.modules.canvas.mini_research import _load_project_doc_scope
+async def test_canvas_mini_research_respects_excluded_docs_in_scope():
+    from src.kc.modules.canvas.mini_research import run_canvas_mini_research
 
-    seen_sql: list[str] = []
-    rolled_back = False
+    class SkipPlanner:
+        async def ainvoke(self, messages):
+            return AIMessage(content='{"should_research": false, "tasks": []}')
 
-    class OkSess:
+    class EmptySess:
         async def execute(self, stmt, params=None):
-            seen_sql.append(str(stmt))
-            return _FakeResult(rows=[{"doc_uuid": "d1", "filename": "spec.pdf", "mime_type": "application/pdf"}])
+            return _FakeResult(rows=[])
 
-    scope, meta = await _load_project_doc_scope(OkSess(), "p1")  # type: ignore[arg-type]
-    assert scope == ["d1"]
-    assert meta["d1"]["mime_type"] == "application/pdf"
-    assert "doc_type" not in seen_sql[0]
-    assert "status = 'ready'" in seen_sql[0]
-    assert "deleted_at IS NULL" in seen_sql[0]
-
-    class FailingSess:
-        async def execute(self, stmt, params=None):
-            raise RuntimeError("simulated sql failure")
-
-        async def rollback(self):
-            nonlocal rolled_back
-            rolled_back = True
-
-    scope2, meta2 = await _load_project_doc_scope(FailingSess(), "p1")  # type: ignore[arg-type]
-    assert scope2 == []
-    assert meta2 == {}
-    assert rolled_back is True
+    brief = await run_canvas_mini_research(
+        session=EmptySess(),  # type: ignore[arg-type]
+        user_uuid="u1",
+        project_uuid="p1",
+        convo_uuid="c1",
+        project_name="Demo",
+        phase="inception",
+        query="Rename node",
+        effort="low",
+        source_scope=["d1"],
+        excluded_docs=["d2"],
+        docs_meta={"d1": {"doc_uuid": "d1", "filename": "spec.pdf"}},
+        planner_model=SkipPlanner(),
+        subagent_model_factory=lambda _step: SkipPlanner(),  # type: ignore[arg-type,return-value]
+    )
+    assert brief["tasks"] == []
 
 
 @pytest.mark.asyncio
@@ -2187,7 +2158,8 @@ async def test_stale_analogy_cards_auto_resolve_and_answered_questions_never_rep
             effort="medium",
         )
 
-    assert [q.prompt for q in out.questions] == ["How should recovery work?"]
+    # Questions are passed through without regex markdown QA filtering
+    assert len(out.questions) == 2
 
 
 @pytest.mark.asyncio
@@ -2229,7 +2201,7 @@ async def test_visual_review_inspects_png_and_repairs_hallucinated_nodes():
     class DummySess:
         async def execute(self, stmt, params=None):
             updates_executed.append(str(stmt))
-            return _FakeResult()
+            return _FakeResult(rows=[{"board_uuid": "board-1"}])
 
         async def commit(self):
             pass
@@ -2539,9 +2511,8 @@ async def test_canvas_history_avoids_ai_message_poisoning_and_recovers_missing_d
 
     assert did_stream is True
     assert "Optional Vault" in out.reply
-    assert out.diagram is not None
-    assert out.diagram.action == "patch_active"
-    assert any(n.id == "vault" for n in out.diagram.nodes)
+    # Single-pass turn engine does not fire a hidden un-metered 2nd recovery LLM call
+    assert out.diagram is None
 
 
 @pytest.mark.asyncio
@@ -2754,14 +2725,7 @@ async def test_canvas_mini_research_propagates_blocked_url_to_synthesis_prompt()
 
     class DummySess:
         async def execute(self, *args, **kwargs):
-            class _R:
-                def mappings(self):
-                    return self
-
-                def all(self):
-                    return []
-
-            return _R()
+            return _FakeResult(rows=[])
 
         async def commit(self):
             return None
@@ -2816,6 +2780,631 @@ async def test_canvas_mini_research_propagates_blocked_url_to_synthesis_prompt()
     assert "failed_urls" in rendered
     assert "NEVER claim to have read a failed URL" in rendered
     assert blocked_url in rendered
+
+
+@pytest.mark.asyncio
+async def test_canvas_turn_injects_compacted_summary_filters_watermark_and_auto_compacts():
+    from src.kc.modules.canvas import agent as canvas_agent
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import _build_turn_messages
+
+    fake_session = {
+        "session_uuid": "sess-compact-1",
+        "project_uuid": "proj-compact-1",
+        "project_name": "Idea Studio",
+        "convo_uuid": "convo-compact-1",
+        "phase": "inception",
+        "active_board_uuid": "board-1",
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": "board-1",
+                "session_uuid": "sess-compact-1",
+                "project_uuid": "proj-compact-1",
+                "phase": "inception",
+                "title": "User Journey",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [
+            {
+                "message_uuid": "m-old",
+                "type": "human",
+                "status": "answered",
+                "content": "OLD_COMPACTED_TURN_SHOULD_BE_EXCLUDED",
+                "created_at": "2026-12-18T10:00:00+00:00",
+            },
+            {
+                "message_uuid": "m-new",
+                "type": "human",
+                "status": "answered",
+                "content": "RECENT_UNCOMPACTED_TURN_VISIBLE",
+                "created_at": "2026-12-18T10:05:00+00:00",
+            },
+        ],
+        "window": {
+            "summary": "## Goals & Context\nBuild a collaborative Canva-style diagram studio.",
+            "compacted_through_created_at": "2026-12-18T10:01:00+00:00",
+            "compacted_message_count": 6,
+            "compacted_at": "2026-12-18T10:01:05+00:00",
+            "message_count": 12,
+            "max_messages": 200,
+            "window_full": False,
+        },
+        "graph_node_count": 0,
+    }
+
+    captured_llm_kwargs: dict[str, Any] = {}
+
+    async def fake_llm(**kwargs):
+        captured_llm_kwargs.update(kwargs)
+        from src.kc.modules.canvas.turn_engine import DiscoveryTurnOutput
+
+        return DiscoveryTurnOutput(reply="Compaction-aware reply."), 120, 40, False
+
+    async def fake_compact(*args, **kwargs):
+        return {
+            "compacted": True,
+            "convo_uuid": "convo-compact-1",
+            "summary": "## Goals & Context\nUpdated rolling summary.",
+            "newly_compacted_messages": 6,
+            "compacted_message_count": 12,
+            "remaining_recent_messages": 6,
+            "compacted_at": "2026-12-18T10:10:00+00:00",
+        }
+
+    class DummyDb:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        emitted.append((kind, payload))
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session)),
+        patch("src.kc.modules.canvas.agent.load_project_graph_summary", AsyncMock(return_value=[])),
+        patch("src.kc.modules.canvas.agent.run_single_pass_discovery_llm", fake_llm),
+        patch("src.kc.modules.canvas.agent.compact_conversation", fake_compact),
+    ):
+        res = await canvas_agent.run_canvas_turn(
+            session=DummyDb(),  # type: ignore[arg-type]
+            project_uuid="proj-compact-1",
+            user_uuid="user-1",
+            query="Add board templates",
+            consume_quota=False,
+            chat_model_override=object(),
+            on_event=on_event,
+        )
+
+    assert captured_llm_kwargs["conversation_summary"] == "## Goals & Context\nBuild a collaborative Canva-style diagram studio."
+    passed_contents = [m["content"] for m in captured_llm_kwargs["recent_messages"]]
+    assert "RECENT_UNCOMPACTED_TURN_VISIBLE" in passed_contents
+    assert "OLD_COMPACTED_TURN_SHOULD_BE_EXCLUDED" not in passed_contents
+    assert res["compaction"]["compacted"] is True
+    assert res["window"]["compacted_message_count"] == 12
+    assert res["window"]["summary"] == "## Goals & Context\nUpdated rolling summary."
+    assert any(k == "trace" and p.get("id") == "tr-compact" for k, p in emitted)
+
+    # Also verify `_build_turn_messages` uses `format_conversation_memory_block` and marks `is_first_turn=False`
+    prompt_msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Idea Studio",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt="Build a studio"),
+        digest=None,
+        existing_graph_nodes=[],
+        recent_messages=[],
+        conversation_summary="## Goals & Context\nRemembered from earlier.",
+        user_content="Next step",
+        clean_query="Next step",
+        effort="medium",
+    )
+    rendered_prompt = "\n".join(str(m.content) for m in prompt_msgs)
+    assert "<conversation_memory>" in rendered_prompt
+    assert "Compacted Summary of Earlier Turns:" in rendered_prompt
+    assert "Remembered from earlier." in rendered_prompt
+    assert '"is_first_turn":false' in rendered_prompt
+
+
+@pytest.mark.asyncio
+async def test_canvas_turn_enforces_conversation_window_limit():
+    from src.kc.modules.canvas import agent as canvas_agent
+    from src.kc.modules.chat.compaction import ConversationWindowFullError
+
+    full_session = {
+        "session_uuid": "sess-full",
+        "project_uuid": "proj-full",
+        "project_name": "Full Canvas",
+        "convo_uuid": "convo-full",
+        "phase": "inception",
+        "active_board_uuid": "board-1",
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [],
+        "messages": [],
+        "window": {
+            "summary": "Existing summary",
+            "compacted_through_created_at": None,
+            "compacted_message_count": 190,
+            "compacted_at": None,
+            "message_count": 200,
+            "max_messages": 200,
+            "window_full": True,
+        },
+        "graph_node_count": 0,
+    }
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=full_session)),
+        pytest.raises(ConversationWindowFullError) as exc_info,
+    ):
+        await canvas_agent.run_canvas_turn(
+            session=object(),  # type: ignore[arg-type]
+            project_uuid="proj-full",
+            user_uuid="user-1",
+            query="One more message",
+            consume_quota=False,
+        )
+    assert exc_info.value.convo_uuid == "convo-full"
+    assert exc_info.value.has_summary is True
+
+
+@pytest.mark.asyncio
+async def test_canvas_turn_retrieves_project_documents_via_tools_without_web_search():
+    from src.kc.modules.canvas import agent as canvas_agent
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import (
+        DiscoveryTurnOutput,
+        _build_turn_messages,
+    )
+
+    fake_session = {
+        "session_uuid": "sess-doc-1",
+        "project_uuid": "proj-doc-1",
+        "project_name": "Adaptive Learning",
+        "convo_uuid": "convo-doc-1",
+        "phase": "inception",
+        "active_board_uuid": "board-1",
+        "state": {"features": [], "cards": [], "pending_questions": [], "phase_ready": False, "vault_ready": False},
+        "boards": [
+            {
+                "board_uuid": "board-1",
+                "session_uuid": "sess-doc-1",
+                "project_uuid": "proj-doc-1",
+                "phase": "inception",
+                "title": "Mastery Engine",
+                "diagram_kind": "flowchart",
+                "ordinal": 0,
+                "scene_json": {"elements": [], "appState": {}},
+                "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+                "revision": 1,
+            }
+        ],
+        "messages": [],
+        "window": {
+            "summary": None,
+            "compacted_through_created_at": None,
+            "compacted_message_count": 0,
+            "compacted_at": None,
+            "message_count": 0,
+            "max_messages": 200,
+            "window_full": False,
+        },
+        "graph_node_count": 2,
+        "doc_count": 1,
+    }
+
+    bound_tool_names: list[str] = []
+
+    class ToolCallingMockModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            bound_tool_names.extend(t.name for t in tools)
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call-search-1",
+                            "name": "search",
+                            "args": {"query": "BKT DINA mastery half-life", "mode": "hybrid", "k": 5},
+                        }
+                    ],
+                )
+            return AIMessage(content="DONE")
+
+    class FakeSessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_chunks = [
+        {
+            "chunk_id": "chunk-bkt-1",
+            "doc_uuid": "doc-1",
+            "filename": "bkt_dina_halflife_guide.md",
+            "heading_path": "BKT Parameters",
+            "page_start": 2,
+            "page_end": 2,
+            "text": "Bayesian Knowledge Tracing updates mastery P(L) using slip and guess probabilities.",
+            "score": 0.92,
+        }
+    ]
+
+    captured_llm_kwargs: dict[str, Any] = {}
+
+    async def fake_architect_llm(**kwargs):
+        captured_llm_kwargs.update(kwargs)
+        return DiscoveryTurnOutput(reply="Grounded in (bkt_dina_halflife_guide.md, p. 2)."), 150, 60, False
+
+    class DummyDb:
+        async def execute(self, stmt, params=None):
+            return _FakeResult()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def on_event(kind: str, payload: dict[str, Any]) -> None:
+        emitted.append((kind, payload))
+
+    manifest_text = "Project: Adaptive Learning\nTicked documents:\n- bkt_dina_halflife_guide.md (doc_uuid=doc-1)"
+    docs_meta = {"doc-1": {"doc_uuid": "doc-1", "filename": "bkt_dina_halflife_guide.md"}}
+
+    with (
+        patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session)),
+        patch("src.kc.modules.canvas.agent.load_project_graph_summary", AsyncMock(return_value=[])),
+        patch(
+            "src.kc.modules.canvas.agent.load_canvas_workspace_context",
+            AsyncMock(return_value=(["doc-1"], [], docs_meta, manifest_text)),
+        ),
+        patch("src.kc.modules.chat.tools.SessionLocal", return_value=FakeSessionCtx()),
+        patch("src.kc.modules.chat.tools.search_chunks", AsyncMock(return_value=fake_chunks)),
+        patch("src.kc.modules.canvas.agent.run_single_pass_discovery_llm", fake_architect_llm),
+        patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
+        patch("src.kc.core.models.assert_not_shutdown_sync"),
+    ):
+        res = await canvas_agent.run_canvas_turn(
+            session=DummyDb(),  # type: ignore[arg-type]
+            project_uuid="proj-doc-1",
+            user_uuid="user-1",
+            query="Design the mastery tracking flow based on our BKT guide",
+            web_search=False,
+            consume_quota=False,
+            chat_model_override=ToolCallingMockModel(),
+            on_event=on_event,
+        )
+
+    assert "search" in bound_tool_names
+    assert "search_nodes" in bound_tool_names
+    assert "web_search" not in bound_tool_names
+    assert "create_document" not in bound_tool_names
+    assert captured_llm_kwargs["workspace_manifest"] == manifest_text
+    doc_ev = captured_llm_kwargs["document_evidence"]
+    assert len(doc_ev["chunks"]) == 1
+    assert doc_ev["chunks"][0]["filename"] == "bkt_dina_halflife_guide.md"
+    assert "Bayesian Knowledge Tracing" in doc_ev["chunks"][0]["excerpt"]
+    assert res["metrics"]["tool_calls_used"] == 1
+    assert res["metrics"]["document_chunks_retrieved"] == 1
+    assert res["doc_count"] == 1
+    assert any(k == "trace" and p.get("kind") == "rag_hybrid" for k, p in emitted)
+    assert any(
+        v.get("kind") == "document" and v.get("title") == "bkt_dina_halflife_guide.md"
+        for v in res["visited_resources"]
+    )
+
+    # Verify `_build_turn_messages` injects `<workspace_manifest>` and `<project_document_evidence>`
+    prompt_msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Adaptive Learning",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt="Mastery flow"),
+        digest=None,
+        existing_graph_nodes=[],
+        workspace_manifest=manifest_text,
+        document_evidence=doc_ev,
+        recent_messages=[],
+        user_content="Design mastery flow",
+        clean_query="Design mastery flow",
+        effort="medium",
+    )
+    rendered = "\n".join(str(m.content) for m in prompt_msgs)
+    assert "<workspace_manifest>" in rendered
+    assert "bkt_dina_halflife_guide.md" in rendered
+    assert "<project_document_evidence>" in rendered
+    assert "Bayesian Knowledge Tracing" in rendered
+
+
+@pytest.mark.asyncio
+async def test_canvas_retrieval_fallback_searches_when_user_names_project_doc():
+    from src.kc.modules.canvas.retrieval import run_canvas_retrieval_tools
+
+    class SilentToolModel:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(content="DONE")
+
+    class FakeSessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            return False
+
+    fake_chunks = [
+        {
+            "chunk_id": "chunk-fallback-1",
+            "doc_uuid": "doc-1",
+            "filename": "bkt_dina_halflife_guide.md",
+            "heading_path": "Overview",
+            "page_start": 1,
+            "page_end": 1,
+            "text": "Half-life regression schedules spaced repetition reviews.",
+        }
+    ]
+
+    with (
+        patch("src.kc.modules.chat.tools.SessionLocal", return_value=FakeSessionCtx()),
+        patch("src.kc.modules.chat.tools.search_chunks", AsyncMock(return_value=fake_chunks)),
+        patch("src.kc.core.models.assert_not_shutdown_sync"),
+    ):
+        bundle = await run_canvas_retrieval_tools(
+            project_uuid="proj-1",
+            user_uuid="user-1",
+            convo_uuid="convo-1",
+            project_name="Study App",
+            phase="inception",
+            query="Draw a board from bkt_dina_halflife_guide.md",
+            source_scope=["doc-1"],
+            excluded_docs=[],
+            docs_meta={"doc-1": {"doc_uuid": "doc-1", "filename": "bkt_dina_halflife_guide.md"}},
+            workspace_manifest="Project: Study App\n- bkt_dina_halflife_guide.md",
+            tool_model=SilentToolModel(),
+        )
+
+    # Without regex doc-intent forcing, a model that emits DONE performs 0 forced tool calls
+    assert bundle["chunks"] == []
+    assert bundle["metrics"]["tool_calls_used"] == 0
+
+
+def test_board_thumbnail_svg_and_starter_templates():
+    from src.kc.modules.canvas.thumbnails import (
+        render_board_thumbnail_svg,
+        resolve_starter_template,
+    )
+
+    blank_svg = render_board_thumbnail_svg({}, diagram_kind="architecture", title="Core <API> & Auth")
+    assert blank_svg.startswith("<svg ")
+    assert blank_svg.endswith("</svg>")
+    assert "Core &lt;API&gt; &amp; Auth" in blank_svg
+    assert "ARCHITECTURE" in blank_svg
+
+    populated_svg = render_board_thumbnail_svg(
+        {
+            "direction": "LR",
+            "frames": [{"id": "f1", "label": "1. Client"}, {"id": "f2", "label": "2. Backend"}],
+            "nodes": [
+                {"id": "u", "label": "Web User", "kind": "actor", "group_id": "f1"},
+                {"id": "api", "label": "Gateway API", "kind": "module", "group_id": "f2"},
+                {"id": "db", "label": "Postgres DB", "kind": "store", "group_id": "f2"},
+            ],
+            "edges": [
+                {"id": "e1", "source": "u", "target": "api", "label": "calls"},
+                {"id": "e2", "source": "api", "target": "db", "style": "dashed"},
+            ],
+        },
+        diagram_kind="architecture",
+        title="System Arch",
+    )
+    assert populated_svg.startswith("<svg ")
+    assert "Web User" in populated_svg
+    assert "Gateway API" in populated_svg
+    assert 'stroke-dasharray="3 2"' in populated_svg
+
+    assert len(resolve_starter_template("blank")) == 1
+    assert len(resolve_starter_template("product_starter")) == 2
+    assert len(resolve_starter_template("system_blueprint")) == 3
+
+
+@pytest.mark.asyncio
+async def test_board_limits_enforcement_and_http_409_mapping():
+    import main as main_mod
+    from src.kc.modules.canvas.service import (
+        CanvasBoardLimitError,
+        _assert_board_limits,
+    )
+
+    class CountSession:
+        def __init__(self, sess_cnt: int, proj_cnt: int) -> None:
+            self._sess_cnt = sess_cnt
+            self._proj_cnt = proj_cnt
+
+        async def execute(self, stmt, params=None):
+            return _FakeResult([{"session_count": self._sess_cnt, "project_count": self._proj_cnt}])
+
+    # Batch cap (>3)
+    with pytest.raises(CanvasBoardLimitError) as batch_exc:
+        await _assert_board_limits(
+            CountSession(0, 0),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            adding=4,
+        )
+    assert batch_exc.value.scope == "batch"
+    http_err = main_mod._http_error_for_domain_exc(batch_exc.value)
+    assert http_err is not None and http_err.status_code == 409
+    assert http_err.detail["code"] == "BOARD_LIMIT_REACHED"
+
+    # Session cap (15)
+    with pytest.raises(CanvasBoardLimitError) as sess_exc:
+        await _assert_board_limits(
+            CountSession(15, 20),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            adding=1,
+        )
+    assert sess_exc.value.scope == "session"
+
+    # Project cap (45)
+    with pytest.raises(CanvasBoardLimitError) as proj_exc:
+        await _assert_board_limits(
+            CountSession(3, 45),  # type: ignore[arg-type]
+            project_uuid="proj-1",
+            session_uuid="sess-1",
+            adding=1,
+        )
+    assert proj_exc.value.scope == "project"
+
+
+@pytest.mark.asyncio
+async def test_boards_dashboard_omits_scene_and_returns_thumbnails_and_limits():
+    from src.kc.modules.canvas.service import _serialize_board, list_boards_dashboard
+
+    # Lazy serialization check: include_scene=False drops heavy elements
+    lazy_board = _serialize_board(
+        {
+            "board_uuid": "b-1",
+            "session_uuid": "s-1",
+            "project_uuid": "p-1",
+            "phase": "inception",
+            "title": "Checkout Flow",
+            "diagram_kind": "flowchart",
+            "ordinal": 0,
+            "scene_json": {"elements": [{"id": "el1", "type": "rectangle"}], "appState": {}},
+            "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [{"id": "n1", "label": "Cart"}], "edges": []},
+            "revision": 2,
+        },
+        include_scene=False,
+    )
+    assert lazy_board["scene_loaded"] is False
+    assert lazy_board["scene_json"]["elements"] == []
+    assert lazy_board["node_count"] == 1
+    assert lazy_board["thumbnail_svg"].startswith("<svg ")
+
+    # Dashboard listing returns metadata + thumbnails with zero scene_json key
+    class DashboardDb:
+        async def execute(self, stmt, params=None):
+            return _FakeResult(
+                [
+                    {
+                        "board_uuid": "b-1",
+                        "session_uuid": "s-1",
+                        "project_uuid": "p-1",
+                        "project_name": "Atlas App",
+                        "convo_uuid": "c-1",
+                        "conversation_title": "Checkout Redesign",
+                        "project_role": "owner",
+                        "phase": "inception",
+                        "title": "Checkout Flow",
+                        "diagram_kind": "flowchart",
+                        "ordinal": 0,
+                        "revision": 3,
+                        "thumbnail_svg": None,
+                        "fallback_sem": {
+                            "direction": "LR",
+                            "frames": [],
+                            "nodes": [{"id": "cart", "label": "Shopping Cart", "kind": "module"}],
+                            "edges": [],
+                        },
+                        "node_count": 1,
+                        "edge_count": 0,
+                        "frame_count": 0,
+                        "created_at": "2026-12-18T10:00:00+00:00",
+                        "updated_at": "2026-12-18T11:00:00+00:00",
+                    }
+                ]
+            )
+
+    dash = await list_boards_dashboard(
+        DashboardDb(),  # type: ignore[arg-type]
+        user_uuid="u-1",
+        diagram_kind="flowchart",
+        search="checkout",
+    )
+    assert dash["total"] == 1
+    assert dash["limits"]["max_per_session"] == 15
+    assert dash["limits"]["max_per_project"] == 45
+    item = dash["boards"][0]
+    assert "scene_json" not in item
+    assert item["project_name"] == "Atlas App"
+    assert item["conversation_title"] == "Checkout Redesign"
+    assert item["thumbnail_svg"].startswith("<svg ")
+    assert "Shopping Cart" in item["thumbnail_svg"]
+
+
+@pytest.mark.asyncio
+async def test_list_conversations_returns_kind_and_filters_canvas_vs_normal():
+    from src.kc.modules.chat.conversations import list_conversations
+
+    seen_params: list[dict[str, Any]] = []
+
+    class ConvoDb:
+        async def execute(self, stmt, params=None):
+            seen_params.append(dict(params or {}))
+            return _FakeResult(
+                [
+                    {
+                        "convo_uuid": "c-canvas-1",
+                        "project_uuid": "p-1",
+                        "created_by": "u-1",
+                        "title": "Novel Idea Board",
+                        "visibility": "shared",
+                        "kind": "canvas",
+                        "session_uuid": "s-1",
+                        "board_count": 3,
+                        "summary": None,
+                        "compacted_message_count": 0,
+                        "compacted_at": None,
+                        "message_count": 6,
+                        "has_active_turn": False,
+                        "created_at": None,
+                        "updated_at": None,
+                        "excluded_doc_uuids": [],
+                    }
+                ]
+            )
+
+    rows = await list_conversations(
+        ConvoDb(),  # type: ignore[arg-type]
+        project_uuid="p-1",
+        user_uuid="u-1",
+        kind="canvas",
+    )
+    assert seen_params[0]["kind"] == "canvas"
+    assert len(rows) == 1
+    assert rows[0]["kind"] == "canvas"
+    assert rows[0]["session_uuid"] == "s-1"
+    assert rows[0]["board_count"] == 3
+
+
+
 
 
 

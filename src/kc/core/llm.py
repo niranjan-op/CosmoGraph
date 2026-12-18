@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from functools import cache
 import logging
 import threading
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from functools import cache
 from typing import TypeVar
 
+import openai
 from google import genai
 
 from src.kc.core.config import settings
@@ -16,7 +18,8 @@ from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sy
 T = TypeVar("T")
 
 _SECRET_LOCK = threading.Lock()
-_REDACTED_SECRETS: set[str] = set()
+_MAX_REDACTED_SECRETS = 512
+_REDACTED_SECRETS: OrderedDict[str, None] = OrderedDict()
 _FILTER_INSTALLED = False
 _LLM_SEMAPHORE: asyncio.Semaphore | None = None
 _SEMAPHORE_LOOP_ID: int | None = None
@@ -64,7 +67,10 @@ def register_secret_for_redaction(secret: str | None) -> None:
     if len(clean) < 6:
         return
     with _SECRET_LOCK:
-        _REDACTED_SECRETS.add(clean)
+        _REDACTED_SECRETS[clean] = None
+        _REDACTED_SECRETS.move_to_end(clean)
+        while len(_REDACTED_SECRETS) > _MAX_REDACTED_SECRETS:
+            _REDACTED_SECRETS.popitem(last=False)
         if not _FILTER_INSTALLED:
             root = logging.getLogger()
             flt = RedactSecretsFilter()
@@ -97,10 +103,25 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return False
-    if getattr(exc, "status_code", None) == 504:
+    status_code = getattr(exc, "status_code", None)
+    if status_code == 504:
         return False
+    if isinstance(exc, (openai.RateLimitError, openai.APIConnectionError)):
+        return True
+    if status_code in (429, 502, 503, 529):
+        return True
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("429", "503", "rate limit", "resource_exhausted", "temporarily unavailable"))
+    return any(
+        tok in msg
+        for tok in (
+            "too many requests",
+            "rate limit",
+            "resource_exhausted",
+            "temporarily unavailable",
+            "service unavailable",
+            "overloaded",
+        )
+    )
 
 
 async def call_with_retries(

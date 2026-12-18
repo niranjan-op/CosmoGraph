@@ -59,18 +59,23 @@ def _quote_matches(quote: str, source_text: str) -> bool:
     segments = [_norm(seg) for seg in _ELLIPSIS_RE.split(quote or "")]
     non_empty = [seg for seg in segments if seg]
     if not non_empty:
-        return True
-    if len(non_empty) == 1:
-        q = non_empty[0]
-        return len(q) < _MIN_QUOTE_LEN or q in _norm(source_text)
-    if sum(len(seg) for seg in non_empty) < _MIN_QUOTE_LEN:
-        return True
+        return False
     norm_source = _norm(source_text)
+    if not norm_source:
+        return False
     cursor = 0
     for seg in non_empty:
         pos = norm_source.find(seg, cursor)
         if pos == -1:
-            return False
+            # Resilient fallback for minor PDF/OCR spacing diffs: require ordered token match when >= 4 tokens
+            seg_tokens = seg.split()
+            if len(seg_tokens) < 4:
+                return False
+            src_tokens = norm_source[cursor:].split()
+            it = iter(src_tokens)
+            if not all(tok in it for tok in seg_tokens):
+                return False
+            continue
         cursor = pos + len(seg)
     return True
 

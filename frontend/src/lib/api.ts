@@ -1,5 +1,9 @@
 import { getDeviceId } from './device'
 import { getFirebaseAuth } from './firebase'
+import {
+  fetchDedupedQuery,
+  invalidateCachesForMutationUrl,
+} from './queryCache'
 import type {
   CanvasBoardRecord,
   CanvasCard,
@@ -71,6 +75,9 @@ export interface ConversationApiRecord {
   created_by: string
   title: string
   visibility: 'shared' | 'private'
+  kind?: 'normal' | 'canvas'
+  session_uuid?: string | null
+  board_count?: number
   excluded_doc_uuids: string[]
   summary?: string | null
   compacted_message_count?: number
@@ -599,6 +606,9 @@ export async function apiFetch(
         await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)))
         continue
       }
+      if (res.ok && method !== 'GET' && method !== 'HEAD') {
+        invalidateCachesForMutationUrl(url)
+      }
       return res
     } catch (err) {
       if (allowRetry && isTransientNetworkError(err) && attempt + 1 < maxAttempts) {
@@ -1118,14 +1128,59 @@ export async function startDeviceSession(
   return readApiResponse<{ ok: boolean }>(res, 'Session start failed')
 }
 
+export function projectsQueryKey(): string {
+  return 'q:projects'
+}
+
+export function boardsDashboardQueryKey(opts?: {
+  projectUuid?: string | null
+  sessionUuid?: string | null
+  diagramKind?: DiagramKind | 'all' | null
+  search?: string | null
+  sort?: 'updated_desc' | 'created_desc' | 'title_asc'
+  limit?: number
+}): string {
+  const p = opts?.projectUuid || ''
+  const s = opts?.sessionUuid || ''
+  const k = opts?.diagramKind && opts.diagramKind !== 'all' ? opts.diagramKind : ''
+  const q = (opts?.search || '').trim().toLowerCase()
+  const sort = opts?.sort || 'updated_desc'
+  const lim = opts?.limit || 120
+  return `q:boards:${p}:${s}:${k}:${q}:${sort}:${lim}`
+}
+
+export function projectCanvasQueryKey(
+  projectUuid: string,
+  opts?: { sessionUuid?: string | null; convoUuid?: string | null; lazy?: boolean },
+): string {
+  return `q:canvas:${projectUuid}:${opts?.sessionUuid || ''}:${opts?.convoUuid || ''}:${opts?.lazy ? '1' : '0'}`
+}
+
+export function canvasSessionsQueryKey(projectUuid: string): string {
+  return `q:canvas_sessions:${projectUuid}`
+}
+
+export function projectArtifactsQueryKey(projectUuid: string): string {
+  return `q:artifacts:${projectUuid}`
+}
+
+export function projectJobsQueryKey(projectUuid: string, activeOnly = true): string {
+  return `q:jobs:${projectUuid}:${activeOnly ? '1' : '0'}`
+}
+
+export function kbStatsQueryKey(projectUuid: string): string {
+  return `q:kb_stats:${projectUuid}`
+}
+
 export async function fetchProjectsApi(idToken: string): Promise<ProjectRecord[]> {
-  const res = await fetch(`${API_BASE_URL}/projects`, {
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'X-Device-Id': getDeviceId(),
+  return fetchDedupedQuery(
+    projectsQueryKey(),
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects`, idToken)
+      return readApiResponse<ProjectRecord[]>(res, 'Failed to load projects')
     },
-  })
-  return readApiResponse<ProjectRecord[]>(res, 'Failed to load projects')
+    { staleMs: 30_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: ['global:projects'] },
+  )
 }
 
 export async function createProjectApi(
@@ -1133,10 +1188,7 @@ export async function createProjectApi(
   name: string,
 ): Promise<ProjectRecord> {
   const url = `${API_BASE_URL}/projects?name=${encodeURIComponent(name.trim())}`
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(url, idToken, { method: 'POST' })
   const data = await readApiResponse<ProjectRecord>(res, 'Failed to create project')
   return {
     ...data,
@@ -1150,10 +1202,7 @@ export async function updateProjectApi(
   name: string,
 ): Promise<{ project_uuid: string; name: string; description?: string | null }> {
   const url = `${API_BASE_URL}/projects/${projectUuid}?name=${encodeURIComponent(name.trim())}`
-  const res = await fetch(url, {
-    method: 'PATCH',
-    headers: buildRuntimeHeaders(idToken),
-  })
+  const res = await apiFetch(url, idToken, { method: 'PATCH' })
   return readApiResponse<{ project_uuid: string; name: string; description?: string | null }>(
     res,
     'Failed to update project',
@@ -1180,19 +1229,22 @@ export async function fetchProjectSummaryApi(
   idToken: string,
   projectUuid: string,
 ): Promise<ProjectSummaryRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/summary`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ProjectSummaryRecord>(res, 'Failed to load project summary')
+  return fetchDedupedQuery(
+    `q:summary:${projectUuid}`,
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/summary`, idToken)
+      return readApiResponse<ProjectSummaryRecord>(res, 'Failed to load project summary')
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function refreshProjectSummaryApi(
   idToken: string,
   projectUuid: string,
 ): Promise<ProjectSummaryRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/summary/refresh`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/summary/refresh`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<ProjectSummaryRecord>(res, 'Failed to queue project summary refresh')
 }
@@ -1201,9 +1253,8 @@ export async function deleteProjectApi(
   idToken: string,
   projectUuid: string,
 ): Promise<{ deleted: boolean; project_uuid: string }> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}`, idToken, {
     method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse<{ deleted: boolean; project_uuid: string }>(res, 'Failed to delete project')
 }
@@ -1258,10 +1309,14 @@ export async function fetchProjectDocumentsApi(
   idToken: string,
   projectUuid: string,
 ): Promise<ProjectDocumentRecord[]> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/documents`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ProjectDocumentRecord[]>(res, 'Failed to load documents')
+  return fetchDedupedQuery(
+    `q:documents:${projectUuid}`,
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/documents`, idToken)
+      return readApiResponse<ProjectDocumentRecord[]>(res, 'Failed to load documents')
+    },
+    { staleMs: 20_000, maxAgeMs: 3 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function deleteDocumentApi(
@@ -1275,9 +1330,8 @@ export async function deleteDocumentApi(
   deleted_nodes?: number
   deleted_edges?: number
 }> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/documents/${docUuid}`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/documents/${docUuid}`, idToken, {
     method: 'DELETE',
-    headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse(res, 'Failed to delete document')
 }
@@ -1333,13 +1387,17 @@ export async function fetchProjectJobsApi(
   projectUuid: string,
   activeOnly = true,
 ): Promise<JobStatusRecord[]> {
-  const res = await fetch(
-    `${API_BASE_URL}/projects/${projectUuid}/jobs?active_only=${activeOnly ? 'true' : 'false'}`,
-    {
-      headers: buildRuntimeHeaders(idToken),
+  return fetchDedupedQuery(
+    projectJobsQueryKey(projectUuid, activeOnly),
+    async () => {
+      const res = await apiFetch(
+        `${API_BASE_URL}/projects/${projectUuid}/jobs?active_only=${activeOnly ? 'true' : 'false'}`,
+        idToken,
+      )
+      return readApiResponse<JobStatusRecord[]>(res, 'Failed to load project jobs')
     },
+    { staleMs: 8_000, maxAgeMs: 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
   )
-  return readApiResponse<JobStatusRecord[]>(res, 'Failed to load project jobs')
 }
 
 export async function cancelJobApi(
@@ -1356,11 +1414,20 @@ export async function cancelJobApi(
 export async function fetchConversationsApi(
   idToken: string,
   projectUuid: string,
+  kind?: 'all' | 'normal' | 'canvas',
 ): Promise<ConversationApiRecord[]> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ConversationApiRecord[]>(res, 'Failed to load conversations')
+  const qs = kind && kind !== 'all' ? `?kind=${encodeURIComponent(kind)}` : ''
+  return fetchDedupedQuery(
+    `q:convos:${projectUuid}:${kind || 'all'}`,
+    async () => {
+      const res = await apiFetch(
+        `${API_BASE_URL}/projects/${projectUuid}/conversations${qs}`,
+        idToken,
+      )
+      return readApiResponse<ConversationApiRecord[]>(res, 'Failed to load conversations')
+    },
+    { staleMs: 20_000, maxAgeMs: 3 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function createConversationApi(
@@ -1369,14 +1436,17 @@ export async function createConversationApi(
   payload: {
     title?: string
     visibility?: 'shared' | 'private'
+    kind?: 'normal' | 'canvas'
+    template_id?: 'blank' | 'product_starter' | 'system_blueprint'
     carry_over_from_convo_uuid?: string
     byokKey?: string | null
   },
 ): Promise<ConversationApiRecord> {
   const { byokKey, ...bodyPayload } = payload
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations`, {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/conversations`, idToken, {
     method: 'POST',
-    headers: buildRuntimeHeaders(idToken, { json: true, byokKey }),
+    json: true,
+    byokKey: byokKey ?? null,
     body: JSON.stringify(bodyPayload),
   })
   return readApiResponse<ConversationApiRecord>(res, 'Failed to create conversation')
@@ -1416,10 +1486,17 @@ export async function fetchConversationDetailApi(
   projectUuid: string,
   convoUuid: string,
 ): Promise<ConversationDetailApiRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ConversationDetailApiRecord>(res, 'Failed to load conversation detail')
+  return fetchDedupedQuery(
+    `q:convo_detail:${projectUuid}:${convoUuid}`,
+    async () => {
+      const res = await apiFetch(
+        `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}`,
+        idToken,
+      )
+      return readApiResponse<ConversationDetailApiRecord>(res, 'Failed to load conversation detail')
+    },
+    { staleMs: 15_000, maxAgeMs: 3 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function updateConversationApi(
@@ -1866,20 +1943,31 @@ export async function fetchProjectGraphApi(
   idToken: string,
   projectUuid: string,
 ): Promise<ProjectGraphRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/graph`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ProjectGraphRecord>(res, 'Failed to load project graph')
+  return fetchDedupedQuery(
+    `q:graph:${projectUuid}`,
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/graph`, idToken)
+      return readApiResponse<ProjectGraphRecord>(res, 'Failed to load project graph')
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function fetchKnowledgeBaseStatsApi(
   idToken: string,
   projectUuid: string,
 ): Promise<KnowledgeBaseStatsRecord> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/knowledge-base/stats`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<KnowledgeBaseStatsRecord>(res, 'Failed to load knowledge base stats')
+  return fetchDedupedQuery(
+    kbStatsQueryKey(projectUuid),
+    async () => {
+      const res = await apiFetch(
+        `${API_BASE_URL}/projects/${projectUuid}/knowledge-base/stats`,
+        idToken,
+      )
+      return readApiResponse<KnowledgeBaseStatsRecord>(res, 'Failed to load knowledge base stats')
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function listResearchRunsApi(
@@ -2316,10 +2404,14 @@ export async function fetchProjectArtifactsApi(
   idToken: string,
   projectUuid: string,
 ): Promise<ArtifactRecord[]> {
-  const res = await fetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, {
-    headers: buildRuntimeHeaders(idToken),
-  })
-  return readApiResponse<ArtifactRecord[]>(res, 'Failed to load project artifacts')
+  return fetchDedupedQuery(
+    projectArtifactsQueryKey(projectUuid),
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/artifacts`, idToken)
+      return readApiResponse<ArtifactRecord[]>(res, 'Failed to load project artifacts')
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
 }
 
 export async function fetchArtifactDetailApi(
@@ -2605,15 +2697,142 @@ export async function bootstrapDiscoveryCanvasApi(
 export async function getProjectCanvasApi(
   idToken: string,
   projectUuid: string,
+  opts?: {
+    sessionUuid?: string | null
+    convoUuid?: string | null
+    lazy?: boolean
+  },
 ): Promise<CanvasSessionPayload> {
-  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas`, idToken)
-  return readApiResponse<CanvasSessionPayload>(res, 'Failed to load discovery canvas')
+  const params = new URLSearchParams()
+  if (opts?.sessionUuid) params.set('session_uuid', opts.sessionUuid)
+  if (opts?.convoUuid) params.set('convo_uuid', opts.convoUuid)
+  if (opts?.lazy) params.set('lazy', 'true')
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  return fetchDedupedQuery(
+    projectCanvasQueryKey(projectUuid, opts),
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas${qs}`, idToken)
+      return readApiResponse<CanvasSessionPayload>(res, 'Failed to load discovery canvas')
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
+}
+
+export async function listCanvasSessionsApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<import('../components/canvas/types').CanvasSessionSummary[]> {
+  return fetchDedupedQuery(
+    canvasSessionsQueryKey(projectUuid),
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/sessions`, idToken)
+      return readApiResponse<import('../components/canvas/types').CanvasSessionSummary[]>(
+        res,
+        'Failed to load canvas sessions',
+      )
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+  )
+}
+
+export async function createCanvasSessionApi(
+  idToken: string,
+  projectUuid: string,
+  payload?: {
+    title?: string
+    visibility?: 'shared' | 'private'
+    template_id?: import('../components/canvas/types').BoardTemplateId
+    board_title?: string
+    diagram_kind?: DiagramKind
+    carry_over_from_convo_uuid?: string
+    byokKey?: string | null
+  },
+): Promise<CanvasSessionPayload> {
+  const { byokKey, ...bodyPayload } = payload || {}
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/sessions`, idToken, {
+    method: 'POST',
+    json: true,
+    byokKey: byokKey ?? null,
+    body: JSON.stringify(bodyPayload),
+  })
+  return readApiResponse<CanvasSessionPayload>(res, 'Failed to create canvas session')
+}
+
+export async function listCanvasThreadsApi(
+  idToken: string,
+  projectUuid: string,
+  sessionUuid: string,
+  boardUuid?: string | null,
+): Promise<import('../components/canvas/types').CanvasThreadSummary[]> {
+  const params = new URLSearchParams({ session_uuid: sessionUuid })
+  if (boardUuid) params.set('board_uuid', boardUuid)
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/threads?${params.toString()}`,
+    idToken,
+  )
+  return readApiResponse<import('../components/canvas/types').CanvasThreadSummary[]>(
+    res,
+    'Failed to load canvas chat threads',
+  )
+}
+
+export async function createCanvasThreadApi(
+  idToken: string,
+  projectUuid: string,
+  payload?: {
+    session_uuid?: string | null
+    board_uuid?: string | null
+    title?: string
+    visibility?: 'shared' | 'private'
+    carry_over_from_convo_uuid?: string
+    byokKey?: string | null
+  },
+): Promise<CanvasSessionPayload> {
+  const { byokKey, ...bodyPayload } = payload || {}
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/threads`, idToken, {
+    method: 'POST',
+    json: true,
+    byokKey: byokKey ?? null,
+    body: JSON.stringify(bodyPayload),
+  })
+  return readApiResponse<CanvasSessionPayload>(res, 'Failed to create canvas chat thread')
+}
+
+export async function deleteCanvasThreadApi(
+  idToken: string,
+  projectUuid: string,
+  convoUuid: string,
+): Promise<{ deleted: boolean; convo_uuid: string; session_uuid: string; next_convo_uuid: string }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/threads/${convoUuid}`,
+    idToken,
+    { method: 'DELETE' },
+  )
+  return readApiResponse(res, 'Failed to delete canvas chat thread')
+}
+
+export async function getCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  boardUuid: string,
+): Promise<CanvasBoardRecord> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}`,
+    idToken,
+  )
+  return readApiResponse<CanvasBoardRecord>(res, 'Failed to load canvas board')
 }
 
 export async function createCanvasBoardApi(
   idToken: string,
   projectUuid: string,
-  payload: { phase: CanvasPhase; title: string; diagram_kind: DiagramKind },
+  payload: {
+    phase: CanvasPhase
+    title: string
+    diagram_kind: DiagramKind
+    session_uuid?: string | null
+    convo_uuid?: string | null
+  },
 ): Promise<CanvasBoardRecord> {
   const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/boards`, idToken, {
     method: 'POST',
@@ -2621,6 +2840,85 @@ export async function createCanvasBoardApi(
     body: JSON.stringify(payload),
   })
   return readApiResponse<CanvasBoardRecord>(res, 'Failed to create canvas board')
+}
+
+export async function createCanvasBoardsBatchApi(
+  idToken: string,
+  projectUuid: string,
+  payload: {
+    template_id?: import('../components/canvas/types').BoardTemplateId
+    boards?: Array<{ phase: CanvasPhase; title: string; diagram_kind: DiagramKind }>
+    session_uuid?: string | null
+    convo_uuid?: string | null
+  },
+): Promise<{
+  session_uuid: string
+  convo_uuid: string
+  active_board_uuid: string
+  boards: CanvasBoardRecord[]
+}> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/boards/batch`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      body: JSON.stringify(payload),
+    },
+  )
+  return readApiResponse(res, 'Failed to create starter boards')
+}
+
+export async function duplicateCanvasBoardApi(
+  idToken: string,
+  projectUuid: string,
+  boardUuid: string,
+  title?: string,
+): Promise<CanvasBoardRecord> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/boards/${boardUuid}/duplicate`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      body: JSON.stringify(title ? { title } : {}),
+    },
+  )
+  return readApiResponse<CanvasBoardRecord>(res, 'Failed to duplicate canvas board')
+}
+
+export async function listBoardsDashboardApi(
+  idToken: string,
+  opts?: {
+    projectUuid?: string | null
+    sessionUuid?: string | null
+    diagramKind?: DiagramKind | 'all' | null
+    search?: string | null
+    sort?: 'updated_desc' | 'created_desc' | 'title_asc'
+    limit?: number
+  },
+): Promise<import('../components/canvas/types').BoardsDashboardResponse> {
+  const params = new URLSearchParams()
+  if (opts?.projectUuid) params.set('project_uuid', opts.projectUuid)
+  if (opts?.sessionUuid) params.set('session_uuid', opts.sessionUuid)
+  if (opts?.diagramKind && opts.diagramKind !== 'all') params.set('diagram_kind', opts.diagramKind)
+  if (opts?.search?.trim()) params.set('search', opts.search.trim())
+  if (opts?.sort) params.set('sort', opts.sort)
+  if (opts?.limit) params.set('limit', String(opts.limit))
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  const tags = ['global:boards']
+  if (opts?.projectUuid) tags.push(`project:${opts.projectUuid}`)
+  return fetchDedupedQuery(
+    boardsDashboardQueryKey(opts),
+    async () => {
+      const res = await apiFetch(`${API_BASE_URL}/boards${qs}`, idToken)
+      return readApiResponse<import('../components/canvas/types').BoardsDashboardResponse>(
+        res,
+        'Failed to load boards dashboard',
+      )
+    },
+    { staleMs: 25_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags },
+  )
 }
 
 export async function saveCanvasBoardApi(
@@ -2631,6 +2929,8 @@ export async function saveCanvasBoardApi(
     title?: string
     scene_json?: Record<string, unknown>
     semantic_index_json?: Record<string, unknown>
+    memory_summary?: string
+    user_memory_notes?: string
     expected_revision?: number
     force?: boolean
   },
@@ -2708,10 +3008,13 @@ export async function performCanvasActionApi(
       | 'dismiss_questions'
     phase?: CanvasPhase
     board_uuid?: string
+    session_uuid?: string | null
+    convo_uuid?: string | null
     card_id?: string
     option_id?: string
     feature_id?: string
     feature_status?: FeatureStatus
+    question_ids?: string[]
   },
 ): Promise<{
   session: CanvasSessionPayload
@@ -2735,6 +3038,11 @@ export interface CanvasTurnDonePayload {
   answer: string
   phase: CanvasPhase
   active_board_uuid: string | null
+  board_memory?: {
+    board_uuid: string
+    memory_summary: string
+    memory_updated_at?: string | null
+  } | null
   boards?: CanvasBoardRecord[]
   state: CanvasSessionPayload['state']
   cards: CanvasCard[]
@@ -2763,10 +3071,31 @@ export interface CanvasTurnDonePayload {
     next_step?: string | null
   }>
   visited_resources?: VisitedResourceApiRecord[]
+  doc_count?: number
+  compaction?: {
+    compacted: boolean
+    convo_uuid?: string
+    summary?: string | null
+    newly_compacted_messages?: number
+    compacted_message_count?: number
+    remaining_recent_messages?: number
+    compacted_at?: string | null
+  } | null
+  window?: {
+    summary?: string | null
+    compacted_through_created_at?: string | null
+    compacted_message_count: number
+    compacted_at?: string | null
+    message_count: number
+    max_messages: number
+    window_full: boolean
+  }
   metrics?: {
     llm_calls: number
     input_tokens: number
     output_tokens: number
+    tool_calls_used?: number
+    document_chunks_retrieved?: number
   }
 }
 
@@ -2953,6 +3282,8 @@ async function pollCanvasTurnUntilFinished(
           synced_edges: [],
           total_nodes: snap.graph_node_count,
         },
+        doc_count: snap.doc_count,
+        window: snap.window,
         metrics: {
           llm_calls: 1,
           input_tokens: msg.input_tokens || 0,
@@ -2972,10 +3303,13 @@ export async function streamCanvasTurnApi(
   projectUuid: string,
   payload: {
     query: string
+    session_uuid?: string | null
+    convo_uuid?: string | null
     board_uuid?: string | null
     phase?: CanvasPhase
     digest?: CanvasDigest | null
     quoted_elements?: QuotedCanvasElement[]
+    answered_question_ids?: string[]
     freehand_snapshot_data_url?: string | null
     ephemeral_attachments?: Array<{
       name: string
@@ -3142,8 +3476,13 @@ export interface CanvasGraphSyncResponse {
 export async function syncCanvasGraphApi(
   idToken: string,
   projectUuid: string,
+  opts?: { sessionUuid?: string | null; convoUuid?: string | null },
 ): Promise<CanvasGraphSyncResponse> {
-  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/sync-graph`, idToken, {
+  const params = new URLSearchParams()
+  if (opts?.sessionUuid) params.set('session_uuid', opts.sessionUuid)
+  if (opts?.convoUuid) params.set('convo_uuid', opts.convoUuid)
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/sync-graph${qs}`, idToken, {
     method: 'POST',
     retryNetwork: false,
   })

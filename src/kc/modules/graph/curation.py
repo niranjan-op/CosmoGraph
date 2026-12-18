@@ -237,31 +237,63 @@ async def _apply_duplicate_merge(
         merge_into_uuid=keep_uuid,
     )
 
-    # Re-point non-self edges and evidence links from drop_uuid -> keep_uuid, then delete drop_uuid.
-    await session.execute(
-        text(
-            """
-            UPDATE edges
-            SET src_node = CAST(:keep AS uuid)
-            WHERE project_uuid = CAST(:p AS uuid)
-              AND src_node = CAST(:drop AS uuid)
-              AND dst_node <> CAST(:keep AS uuid)
-            """
-        ),
-        {"keep": keep_uuid, "drop": drop_uuid, "p": str(project_uuid)},
-    )
-    await session.execute(
-        text(
-            """
-            UPDATE edges
-            SET dst_node = CAST(:keep AS uuid)
-            WHERE project_uuid = CAST(:p AS uuid)
-              AND dst_node = CAST(:drop AS uuid)
-              AND src_node <> CAST(:keep AS uuid)
-            """
-        ),
-        {"keep": keep_uuid, "drop": drop_uuid, "p": str(project_uuid)},
-    )
+    # Re-point non-self edges and log upsert_edge changes so AuraDB preserves re-pointed edges before delete_node.
+    repointed_src = (
+        await session.execute(
+            text(
+                """
+                UPDATE edges
+                SET src_node = CAST(:keep AS uuid)
+                WHERE project_uuid = CAST(:p AS uuid)
+                  AND src_node = CAST(:drop AS uuid)
+                  AND dst_node <> CAST(:keep AS uuid)
+                RETURNING edge_uuid, src_node, dst_node, type, kind, scope, aspects, status
+                """
+            ),
+            {"keep": keep_uuid, "drop": drop_uuid, "p": str(project_uuid)},
+        )
+    ).mappings().all()
+    repointed_dst = (
+        await session.execute(
+            text(
+                """
+                UPDATE edges
+                SET dst_node = CAST(:keep AS uuid)
+                WHERE project_uuid = CAST(:p AS uuid)
+                  AND dst_node = CAST(:drop AS uuid)
+                  AND src_node <> CAST(:keep AS uuid)
+                RETURNING edge_uuid, src_node, dst_node, type, kind, scope, aspects, status
+                """
+            ),
+            {"keep": keep_uuid, "drop": drop_uuid, "p": str(project_uuid)},
+        )
+    ).mappings().all()
+    for er in [*repointed_src, *repointed_dst]:
+        await session.execute(
+            text(
+                """
+                INSERT INTO graph_changes (project_uuid, op, payload, actor_user)
+                VALUES (CAST(:p AS uuid), 'upsert_edge', CAST(:payload AS jsonb), CAST(:u AS uuid))
+                """
+            ),
+            {
+                "p": str(project_uuid),
+                "payload": json.dumps(
+                    {
+                        "edge_uuid": str(er["edge_uuid"]),
+                        "project_uuid": str(project_uuid),
+                        "src_node": str(er["src_node"]),
+                        "dst_node": str(er["dst_node"]),
+                        "type": str(er["type"]),
+                        "kind": er.get("kind"),
+                        "scope": er.get("scope"),
+                        "aspects": list(er.get("aspects") or []),
+                        "status": str(er.get("status") or "active"),
+                    }
+                ),
+                "u": str(user_uuid),
+            },
+        )
     await session.execute(
         text(
             """
@@ -275,12 +307,18 @@ async def _apply_duplicate_merge(
     await session.execute(
         text(
             """
-            UPDATE node_evidence
-            SET node_uuid = CAST(:keep AS uuid)
+            INSERT INTO node_evidence (node_uuid, evidence_id)
+            SELECT CAST(:keep AS uuid), evidence_id
+            FROM node_evidence
             WHERE node_uuid = CAST(:drop AS uuid)
+            ON CONFLICT DO NOTHING
             """
         ),
         {"keep": keep_uuid, "drop": drop_uuid},
+    )
+    await session.execute(
+        text("DELETE FROM node_evidence WHERE node_uuid = CAST(:drop AS uuid)"),
+        {"drop": drop_uuid},
     )
     await session.execute(
         text(
@@ -305,13 +343,7 @@ async def _apply_duplicate_merge(
         },
     )
     invalidate_allowed_nodes_cache(str(project_uuid))
-    synced = 0
-    try:
-        res = await sync_project_to_aura(str(project_uuid))
-        synced = int(res.get("applied", 0))
-    except AuraUnavailableError:
-        pass
-    return {"merged": True, "keep_uuid": keep_uuid, "drop_uuid": drop_uuid, "aura_synced": synced}
+    return {"merged": True, "keep_uuid": keep_uuid, "drop_uuid": drop_uuid, "needs_aura_sync": True}
 
 
 async def resolve_pending_proposal(
@@ -386,6 +418,16 @@ async def resolve_pending_proposal(
     ).mappings().first()
     if hasattr(session, "commit"):
         await session.commit()
+
+    # Sync Aura strictly AFTER session.commit() so the fresh sync session sees the committed merge changes.
+    if isinstance(commit_result, dict) and commit_result.pop("needs_aura_sync", False):
+        synced = 0
+        try:
+            sync_res = await sync_project_to_aura(str(project_uuid))
+            synced = int(sync_res.get("applied", 0))
+        except AuraUnavailableError as exc:
+            logger.warning("Aura sync deferred after duplicate merge for %s: %s", project_uuid, exc)
+        commit_result["aura_synced"] = synced
 
     return {
         "proposal": _serialize_proposal_row(updated) if updated is not None else {**proposal, "status": next_status},

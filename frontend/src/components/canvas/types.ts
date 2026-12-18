@@ -126,6 +126,10 @@ export interface DiscoveryQuestion {
   allow_other: boolean
   other_placeholder?: string
   options: QuestionOption[]
+  board_uuid?: string | null
+  board_title?: string | null
+  message_uuid?: string | null
+  asked_at?: string | null
 }
 
 export interface CanvasCard {
@@ -148,6 +152,8 @@ export interface CanvasCard {
   highlights?: string[]
 }
 
+export type BoardTemplateId = 'blank' | 'product_starter' | 'system_blueprint'
+
 export interface CanvasBoardRecord {
   board_uuid: string
   session_uuid: string
@@ -160,10 +166,82 @@ export interface CanvasBoardRecord {
     elements: ExcalidrawLikeElement[]
     appState?: Record<string, unknown>
   }
+  scene_loaded?: boolean
   semantic_index_json: SemanticIndex
+  thumbnail_svg?: string | null
+  memory_summary?: string
+  user_memory_notes?: string
+  memory_updated_at?: string | null
+  node_count?: number
+  edge_count?: number
+  frame_count?: number
   revision: number
   created_at?: string | null
   updated_at?: string | null
+}
+
+export interface CanvasBoardLimits {
+  session_count?: number
+  max_per_session: number
+  project_count?: number
+  max_per_project: number
+  max_batch: number
+}
+
+export interface CanvasSessionSummary {
+  session_uuid: string
+  project_uuid: string
+  convo_uuid: string
+  title: string
+  visibility: 'shared' | 'private'
+  phase: CanvasPhase
+  active_board_uuid: string | null
+  board_count: number
+  thread_count?: number
+  message_count: number
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface CanvasThreadSummary {
+  convo_uuid: string
+  session_uuid: string
+  board_uuid: string | null
+  board_title?: string | null
+  title: string
+  visibility: 'shared' | 'private'
+  message_count: number
+  is_primary: boolean
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface BoardDashboardItem {
+  board_uuid: string
+  session_uuid: string
+  project_uuid: string
+  project_name: string
+  convo_uuid: string
+  conversation_title: string
+  project_role: 'owner' | 'edit' | 'view'
+  phase: CanvasPhase
+  title: string
+  diagram_kind: DiagramKind
+  ordinal: number
+  revision: number
+  node_count: number
+  edge_count: number
+  frame_count: number
+  thread_count?: number
+  thumbnail_svg: string
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface BoardsDashboardResponse {
+  boards: BoardDashboardItem[]
+  total: number
+  limits: CanvasBoardLimits
 }
 
 export interface CanvasMessageRecord {
@@ -218,18 +296,34 @@ export interface QuotedCanvasElement {
   neighbors?: string[]
 }
 
+export interface CanvasWindowState {
+  summary?: string | null
+  compacted_through_created_at?: string | null
+  compacted_message_count: number
+  compacted_at?: string | null
+  message_count: number
+  max_messages: number
+  window_full: boolean
+}
+
 export interface CanvasSessionPayload {
   session_uuid: string
   project_uuid: string
   project_name: string
   convo_uuid: string
+  conversation_title?: string
+  thread_board_uuid?: string | null
+  threads?: CanvasThreadSummary[]
   phase: CanvasPhase
   active_board_uuid: string | null
   active_turn_id?: string | null
   state: CanvasSessionState
   boards: CanvasBoardRecord[]
+  board_limits?: CanvasBoardLimits
   messages: CanvasMessageRecord[]
+  window?: CanvasWindowState
   graph_node_count: number
+  doc_count?: number
   created_at?: string | null
   updated_at?: string | null
 }

@@ -19,7 +19,7 @@ from src.kc.core.llm import (
     scrub_secrets,
 )
 from src.kc.core.llm import client as _gemini_client
-from src.kc.modules.usage.budget import AppShutdownError, assert_not_shutdown_sync
+from src.kc.modules.usage.budget import assert_not_shutdown_sync
 from src.kc.modules.usage.service import (
     QuotaExceededError,
     check_and_consume_quota,
@@ -166,7 +166,7 @@ async def _execute_serpapi_http(
 
 async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, Any]], int]:
     """Run Gemini GenerateContent grounded Google Search (managed mode only)."""
-    search_model = settings.chat_model if (settings.chat_model or "").startswith("gemini-") else "gemini-2.5-flash"
+    search_model = settings.web_search_grounding_model
 
     async def _call() -> Any:
         return await asyncio.wait_for(
@@ -181,7 +181,7 @@ async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, An
             timeout=15.0,
         )
 
-    response = await call_with_retries(_call, max_attempts=1)
+    response = await call_with_retries(_call, max_attempts=2)
     results: list[dict[str, Any]] = []
     queries_executed = 0
 
@@ -211,10 +211,6 @@ async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, An
         snippet = " ".join(chunk_snippets.get(idx, [])).strip()[:500]
         if url or snippet:
             results.append({"title": title or url, "url": url, "snippet": snippet})
-
-    output_text = str(getattr(response, "text", "") or "").strip()
-    if not results and output_text:
-        results.append({"title": "Grounded Web Summary", "url": "", "snippet": output_text[:600]})
 
     return results, max(1, queries_executed)
 
@@ -336,7 +332,7 @@ async def route_and_execute_web_search(
             "queries_metered": 0,
         }
 
-    await check_and_consume_quota(
+    usage_ev_uuid = await check_and_consume_quota(
         session,
         user_uuid=str(user_uuid),
         project_uuid=project_uuid,
@@ -346,7 +342,14 @@ async def route_and_execute_web_search(
     )
     if hasattr(session, "commit"):
         await session.commit()
-    results, actual_queries = await _execute_vertex_grounded_search(norm_q)
+    try:
+        results, actual_queries = await _execute_vertex_grounded_search(norm_q)
+    except Exception:
+        if usage_ev_uuid is not None:
+            await refund_usage_event(session, usage_ev_uuid)
+            if hasattr(session, "commit"):
+                await session.commit()
+        raise
     extra_queries = max(0, actual_queries - 1)
     if extra_queries > 0:
         try:
@@ -358,18 +361,19 @@ async def route_and_execute_web_search(
                 amount=extra_queries,
                 user_limit=settings.user_daily_web_searches,
             )
-        except (QuotaExceededError, AppShutdownError):
+        except QuotaExceededError:
             pass
 
-    await store_cached_search(
-        session,
-        query_hash=q_hash,
-        source="vertex",
-        query=norm_q,
-        results=results,
-    )
-    if hasattr(session, "commit"):
-        await session.commit()
+    if results:
+        await store_cached_search(
+            session,
+            query_hash=q_hash,
+            source="vertex",
+            query=norm_q,
+            results=results,
+        )
+        if hasattr(session, "commit"):
+            await session.commit()
     return {
         "source": "vertex",
         "cached": False,

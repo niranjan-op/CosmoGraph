@@ -16,6 +16,7 @@ import {
 } from './firebase'
 import { generateDeviceId, getDeviceId, setDeviceIdStorage } from './device'
 import { checkBackendHealth, isJwtExpired, startDeviceSession } from './api'
+import { clearAllQueryCaches } from './queryCache'
 
 export interface WorkspaceUser {
   uid: string
@@ -593,6 +594,7 @@ export function AuthProvider({
     } catch {
       // ignore signOut error if emulator is offline
     }
+    clearAllQueryCaches()
     setUser(null)
     try {
       window.localStorage.removeItem(DEMO_SESSION_KEY)

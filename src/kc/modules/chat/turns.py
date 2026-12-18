@@ -152,10 +152,6 @@ class ChatTurnManager:
             return None
         if handle.project_uuid != str(project_uuid) or handle.convo_uuid != str(convo_uuid):
             return None
-        if user_uuid and handle.user_uuid and handle.user_uuid != str(user_uuid):
-            # Allow collaborators in shared conversations? Project membership is verified at route layer,
-            # so any authorized project member with access to the conversation can stop an active turn.
-            pass
         if handle.status == "running":
             self.finish_cancelled(handle.turn_id)
             if handle.task is not None and not handle.task.done():
@@ -251,6 +247,7 @@ class CanvasTurnHandle:
     turn_id: str
     project_uuid: str
     user_uuid: str
+    session_uuid: str | None = None
     status: Literal["running", "done", "error", "cancelled"] = "running"
     init_payload: dict[str, Any] | None = None
     trace_steps: list[dict[str, Any]] = field(default_factory=list)
@@ -288,12 +285,14 @@ class CanvasTurnManager:
         turn_id: str,
         project_uuid: str,
         user_uuid: str,
+        session_uuid: str | None = None,
     ) -> CanvasTurnHandle:
         self.cleanup_expired()
         handle = CanvasTurnHandle(
             turn_id=str(turn_id),
             project_uuid=str(project_uuid),
             user_uuid=str(user_uuid),
+            session_uuid=str(session_uuid) if session_uuid else None,
         )
         self._turns[handle.turn_id] = handle
         return handle
@@ -301,6 +300,14 @@ class CanvasTurnManager:
     def get(self, turn_id: str) -> CanvasTurnHandle | None:
         self.cleanup_expired()
         return self._turns.get(str(turn_id))
+
+    def get_active_for_session(self, session_uuid: str) -> CanvasTurnHandle | None:
+        self.cleanup_expired()
+        sid = str(session_uuid)
+        for handle in reversed(list(self._turns.values())):
+            if handle.session_uuid == sid and handle.status == "running":
+                return handle
+        return None
 
     def get_active_for_project(self, project_uuid: str) -> CanvasTurnHandle | None:
         self.cleanup_expired()
@@ -320,6 +327,8 @@ class CanvasTurnManager:
             return
         if kind == "init":
             handle.init_payload = dict(payload)
+            if payload.get("session_uuid") and not handle.session_uuid:
+                handle.session_uuid = str(payload["session_uuid"])
             self._broadcast(handle, "init", handle.init_payload)
             return
         if kind == "trace":
