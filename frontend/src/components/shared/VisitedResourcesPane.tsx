@@ -123,7 +123,7 @@ export function VisitedResourcesPane({
         <div
           role="group"
           aria-label="Filter referred resources"
-          className="flex flex-wrap items-center gap-1"
+          className="flex flex-wrap items-center gap-1.5"
         >
           {filterTabs.map((tab) => {
             if (tab.key !== 'all' && tab.count === 0) return null
@@ -136,14 +136,14 @@ export function VisitedResourcesPane({
                 aria-pressed={active}
                 data-testid={`kc-visited-filter-${tab.key}`}
                 className={cn(
-                  'inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors',
+                  'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium transition-colors',
                   active
                     ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/80'
                     : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 <span>{tab.label}</span>
-                <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                <span className="text-xs opacity-75 tabular-nums">
                   {tab.count}
                 </span>
               </button>
@@ -163,7 +163,7 @@ export function VisitedResourcesPane({
                 <EmptyTitle className="text-sm font-medium text-foreground">
                   No referred resources yet
                 </EmptyTitle>
-                <EmptyDescription className="text-xs text-muted-foreground">
+                <EmptyDescription className="text-[13px] leading-relaxed text-muted-foreground">
                   {emptyDescription}
                 </EmptyDescription>
               </EmptyHeader>
@@ -205,7 +205,7 @@ export function VisitedResourcesPane({
                       <KindIcon
                         aria-hidden="true"
                         className={cn(
-                          'mt-0.5 size-3.5 shrink-0',
+                          'mt-0.5 size-4 shrink-0',
                           item.status === 'blocked'
                             ? 'text-destructive'
                             : item.kind === 'web'
@@ -222,25 +222,25 @@ export function VisitedResourcesPane({
                             target="_blank"
                             rel="noopener noreferrer"
                             title={item.url}
-                            className="line-clamp-2 inline-flex items-start gap-1 text-[13px] font-medium leading-snug text-foreground underline-offset-2 hover:text-primary hover:underline [overflow-wrap:anywhere]"
+                            className="line-clamp-2 inline-flex items-start gap-1 text-sm font-medium leading-snug text-foreground underline-offset-2 hover:text-primary hover:underline [overflow-wrap:anywhere]"
                           >
                             <span>{item.title || item.url}</span>
-                            <ExternalLinkIcon className="mt-0.5 size-3 shrink-0 opacity-70" />
+                            <ExternalLinkIcon className="mt-1 size-3 shrink-0 opacity-70" />
                           </a>
                         ) : canInspectDoc ? (
                           <button
                             type="button"
                             onClick={() => onInspectDocument?.(item)}
-                            className="line-clamp-2 text-left text-[13px] font-medium leading-snug text-foreground underline-offset-2 hover:text-primary hover:underline [overflow-wrap:anywhere]"
+                            className="line-clamp-2 text-left text-sm font-medium leading-snug text-foreground underline-offset-2 hover:text-primary hover:underline [overflow-wrap:anywhere]"
                           >
                             {item.title}
                           </button>
                         ) : (
-                          <span className="line-clamp-2 text-[13px] font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
+                          <span className="line-clamp-2 text-sm font-medium leading-snug text-foreground [overflow-wrap:anywhere]">
                             {item.title}
                           </span>
                         )}
-                        <span className="truncate font-mono text-[11px] text-muted-foreground">
+                        <span className="truncate text-[12.5px] leading-snug text-muted-foreground">
                           {subtitle}
                         </span>
                       </div>
@@ -248,7 +248,7 @@ export function VisitedResourcesPane({
 
                     <Badge
                       variant="outline"
-                      className={cn('shrink-0 px-1.5 py-0.5 text-[10px] font-medium', badge.toneClass)}
+                      className={cn('h-auto shrink-0 px-2 py-0.5 text-xs font-medium', badge.toneClass)}
                     >
                       {badge.label}
                     </Badge>
@@ -257,7 +257,7 @@ export function VisitedResourcesPane({
                   {(item.error || item.excerpt) && (
                     <p
                       className={cn(
-                        'line-clamp-3 text-xs leading-relaxed [overflow-wrap:anywhere]',
+                        'line-clamp-3 text-[13px] leading-relaxed [overflow-wrap:anywhere]',
                         item.status === 'blocked'
                           ? 'text-destructive/90'
                           : 'text-foreground/75',
@@ -273,7 +273,7 @@ export function VisitedResourcesPane({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-border bg-card/70 px-3.5 py-2.5 text-xs text-foreground/80">
+      <div className="shrink-0 border-t border-border bg-card/70 px-3.5 py-2.5 text-[13px] text-foreground/80">
         <div className="flex items-center justify-between tabular-nums">
           <span>Referred in thread</span>
           <span className="font-medium text-foreground">

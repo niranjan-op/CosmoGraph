@@ -22,8 +22,11 @@ from src.kc.modules.usage.budget import reserve_managed_llm_call
 
 logger = logging.getLogger(__name__)
 
+MAX_TITLE_WORDS = 4
+
 TITLE_SYSTEM_PROMPT = (
-    "Generate a concise, clear title of 3 to 6 words summarizing the user's conversation topic. "
+    "Generate a concise, clear title summarizing the user's conversation or project topic. "
+    "Aim for 3 words most of the time (2 to 3 words preferred), and strictly NEVER exceed 4 words. "
     "Return ONLY the plain title text: no quotes, no markdown formatting, no bullet points, "
     "no emojis, no leading labels like 'Title:', and no trailing period."
 )
@@ -82,8 +85,8 @@ def _fallback_title_from_query(query: str) -> str:
     if not cleaned:
         return "New conversation"
     words = cleaned.split()
-    if len(words) > 6:
-        candidate = " ".join(words[:6])
+    if len(words) > MAX_TITLE_WORDS:
+        candidate = " ".join(words[:MAX_TITLE_WORDS])
     else:
         candidate = cleaned
     if len(candidate) > 56:
@@ -98,7 +101,7 @@ def _fallback_title_from_query(query: str) -> str:
 
 
 def sanitize_chat_title(raw: str | None, fallback_query: str) -> str:
-    """Clean raw LLM output into a concise 3-6 word plain title without quotes or markdown."""
+    """Clean raw LLM output into a concise title (3 words preferred, 4 words max) without quotes or markdown."""
     text_in = (raw or "").strip()
     if not text_in:
         return _fallback_title_from_query(fallback_query)
@@ -120,8 +123,8 @@ def sanitize_chat_title(raw: str | None, fallback_query: str) -> str:
         return _fallback_title_from_query(fallback_query)
 
     words = cleaned.split()
-    if len(words) > 7:
-        cleaned = " ".join(words[:6])
+    if len(words) > MAX_TITLE_WORDS:
+        cleaned = " ".join(words[:MAX_TITLE_WORDS])
     if len(cleaned) > 64:
         cleaned = cleaned[:64].rsplit(" ", 1)[0].strip() or cleaned[:64].strip()
     cleaned = _TRAILING_PUNCT_RE.sub("", cleaned).strip()
@@ -144,7 +147,7 @@ async def generate_conversation_title(
     base_url: str | None = None,
     timeout_seconds: float = 8.0,
 ) -> str:
-    """Generate a concise 3-6 word chat title via the light model tier, falling back gracefully.
+    """Generate a concise title (3 words preferred, 4 words max) via the light model tier, falling back gracefully.
 
     Never raises: any API, 402/429, timeout, or shutdown error degrades cleanly to a deterministic
     sanitized title derived from `user_query`.

@@ -191,6 +191,8 @@ async def test_chat_title_generation_openrouter_1b_fallback_and_sanitization(mon
     assert titles.is_default_conversation_title("How does the transactional outbox...", "How does the transactional outbox pattern prevent dual writes?") is True
     assert titles.is_default_conversation_title("Outbox Dual-Write Strategy", "How does the transactional outbox pattern prevent dual writes?") is False
     assert titles.sanitize_chat_title('Title: **"Distributed Outbox Reliability Guide."**', "fallback") == "Distributed Outbox Reliability Guide"
+    assert titles.sanitize_chat_title("One Two Three Four Five Six", "fallback") == "One Two Three Four"
+    assert "3 words" in titles.TITLE_SYSTEM_PROMPT and "4 words" in titles.TITLE_SYSTEM_PROMPT
 
     scripted = ScriptedChatModel(responses=[AIMessage(content='"Idempotent Outbox Architecture"')])
     gen = await titles.generate_conversation_title(
@@ -201,13 +203,13 @@ async def test_chat_title_generation_openrouter_1b_fallback_and_sanitization(mon
     assert gen == "Idempotent Outbox Architecture"
     assert len(scripted.calls) == 1
 
-    # Total upstream failure degrades cleanly to sanitized deterministic fallback without raising
+    # Total upstream failure degrades cleanly to sanitized deterministic fallback (<= 4 words) without raising
     failing_model = ScriptedChatModel(responses=[TimeoutError("all models timed out")])
     fallback = await titles.generate_conversation_title(
         user_query="How do circuit breakers protect downstream payment APIs from cascading failures?",
         model=failing_model,
     )
-    assert fallback == "How do circuit breakers protect downstream"
+    assert fallback == "How do circuit breakers"
 
 
 # ---------------------------------------------------------------------------

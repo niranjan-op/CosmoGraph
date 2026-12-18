@@ -428,7 +428,7 @@ async def run_canvas_turn(
             or sess["project_name"] in ("Untitled Discovery", "Untitled Project", "New Blueprint")
             or sess["project_name"] == derive_project_title_from_prompt(clean_query)
         ):
-            clean_proj_title = turn_out.project_title.strip()[:64]
+            clean_proj_title = " ".join(turn_out.project_title.strip().split()[:4])[:64].strip()
             if clean_proj_title and clean_proj_title != sess["project_name"]:
                 await session.execute(
                     text("UPDATE projects SET name = :n WHERE project_uuid = :p"),

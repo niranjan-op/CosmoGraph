@@ -569,7 +569,8 @@ class DiscoveryTurnOutput(BaseModel):
             return {}
         d = dict(data)
         d["reply"] = str(d.get("reply") or d.get("message") or d.get("answer") or "").strip()
-        d["project_title"] = str(d.get("project_title") or "").strip()[:64]
+        raw_project_title = " ".join(str(d.get("project_title") or "").strip().split()[:4])
+        d["project_title"] = raw_project_title[:64].strip()
         d["questions"] = (maybe_parse_json_list(d.get("questions") or []) or [])[:3]
         if not isinstance(d.get("diagram"), dict):
             d["diagram"] = None
@@ -627,7 +628,7 @@ Before writing the JSON output, execute this 4-step critical-thinking loop silen
 </research_grounding_and_anti_anchoring>
 
 <interaction_hygiene>
-- **PROJECT NAMING:** When `project_name` is generic/untitled or just a raw prompt sentence, set a crisp 2–4 word `"project_title"` in JSON.
+- **PROJECT NAMING:** When `project_name` is generic/untitled or just a raw prompt sentence, set a crisp `"project_title"` in JSON: aim for 3 words most of the time (2–3 words preferred), and strictly 4 words maximum.
 - **INCORPORATE THE USER'S OWN IDEAS FIRST:** Weave the user's suggestions, constraints, and live canvas edits directly into the board and dossier — refine around them instead of running a rigid questionnaire.
 - **HONOR QUOTED DIAGRAM ELEMENTS:** When `quoted_elements` is present, address those exact selected nodes/frames/edges first and keep edits focused on them and their connections unless asked to reorganize the whole board.
 - **NEVER echo phase/dimension headings** (no "Inception — Product Foundations", no "Dossier snapshot" tables).
@@ -669,7 +670,7 @@ KNOWLEDGE GRAPH HYGIENE (`graph_updates`):
 JSON SCHEMA (return ONLY this JSON object, with `"reply"` as the first key):
 {
   "reply": "Warm, natural conversational reaction (greeting if first turn, genuine praise if strong suggestion, candid pushback if risky)\\n- **Key concept or research insight:** plain-English explanation + [Source Title](url)\\n- **Recommended direction:** strongest choice for these constraints and why",
-  "project_title": "Short 2-4 word project title",
+  "project_title": "Crisp title (aim for 3 words, strictly 4 words max)",
   "questions": [
     {
       "id": "domain_decision_id",

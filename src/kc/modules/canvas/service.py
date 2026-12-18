@@ -100,8 +100,8 @@ def derive_project_title_from_prompt(prompt: str) -> str:
     clean = " ".join(re.sub(r"[\r\n\t]+", " ", prompt).split()).strip(" .,:;!?")
     if not clean:
         return "Untitled Discovery"
-    words = clean.split()[:6]
-    title = " ".join(words)
+    words = clean.split()[:4]
+    title = " ".join(words).strip(" .,:;!?")
     if len(title) > 64:
         title = title[:61].rstrip() + "..."
     return title[:1].upper() + title[1:] if title else "Untitled Discovery"

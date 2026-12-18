@@ -242,16 +242,16 @@ export function CanvasDiscoveryChat({
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <Badge variant="outline">
+            <Badge variant="outline" className="h-auto px-2 py-0.5 text-[13px] font-medium">
               {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
             </Badge>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <div
               role="tablist"
               aria-label="Discovery side pane view"
-              className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5"
+              className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5"
             >
               <button
                 type="button"
@@ -261,11 +261,11 @@ export function CanvasDiscoveryChat({
                 onClick={() => setRightView('chat')}
                 className={
                   rightView === 'chat'
-                    ? 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium bg-background text-foreground shadow-2xs ring-1 ring-border/70'
-                    : 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground'
+                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
+                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
                 }
               >
-                <MessageSquareIcon className="size-3" aria-hidden="true" />
+                <MessageSquareIcon className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>Chat</span>
               </button>
               <button
@@ -276,29 +276,34 @@ export function CanvasDiscoveryChat({
                 onClick={() => setRightView('referred')}
                 className={
                   rightView === 'referred'
-                    ? 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium bg-background text-foreground shadow-2xs ring-1 ring-border/70'
-                    : 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground'
+                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-background px-2.5 text-[13px] font-medium text-foreground shadow-2xs ring-1 ring-border/70'
+                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[13px] font-medium text-muted-foreground hover:text-foreground'
                 }
               >
-                <CompassIcon className="size-3" aria-hidden="true" />
+                <CompassIcon className="size-3.5 shrink-0" aria-hidden="true" />
                 <span>Referred</span>
-                <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                <span className="text-xs opacity-75 tabular-nums">
                   {visitedResources.length}
                 </span>
               </button>
             </div>
             {features.length > 0 && rightView === 'chat' && (
               <CollapsibleTrigger asChild>
-                <Button type="button" variant="ghost" size="xs">
-                  <ListChecksIcon data-icon="inline-start" />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-[13px] font-medium"
+                >
+                  <ListChecksIcon data-icon="inline-start" className="size-3.5" />
                   <span>
                     {agreedCount}/{features.length} agreed
                     {openCount > 0 ? ` · ${openCount} open` : ''}
                   </span>
                   {checklistOpen ? (
-                    <ChevronDownIcon data-icon="inline-end" />
+                    <ChevronDownIcon data-icon="inline-end" className="size-3.5" />
                   ) : (
-                    <ChevronRightIcon data-icon="inline-end" />
+                    <ChevronRightIcon data-icon="inline-end" className="size-3.5" />
                   )}
                 </Button>
               </CollapsibleTrigger>
@@ -312,8 +317,9 @@ export function CanvasDiscoveryChat({
                 aria-label="Collapse chat panel"
                 title="Collapse chat panel"
                 data-testid="kc-canvas-collapse-chat-btn"
+                className="size-7"
               >
-                <PanelRightCloseIcon />
+                <PanelRightCloseIcon className="size-3.5" />
               </Button>
             )}
           </div>
