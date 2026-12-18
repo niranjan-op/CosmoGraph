@@ -166,7 +166,7 @@ class ChatTurnManager:
         self,
         handle: ChatTurnHandle,
         *,
-        keepalive_seconds: float = 12.0,
+        keepalive_seconds: float = 8.0,
     ) -> AsyncIterator[tuple[str, Any]]:
         """Yield `(event_name, payload)` tuples for a client SSE connection.
         Disconnecting the client simply unsubscribes and NEVER cancels `handle.task`."""
@@ -398,7 +398,7 @@ class CanvasTurnManager:
         self,
         handle: CanvasTurnHandle,
         *,
-        keepalive_seconds: float = 12.0,
+        keepalive_seconds: float = 8.0,
     ) -> AsyncIterator[tuple[str, Any]]:
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         handle.subscribers.add(queue)

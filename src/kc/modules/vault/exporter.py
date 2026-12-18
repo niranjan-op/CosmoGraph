@@ -14,13 +14,14 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import ainvoke_metered, chat_model_for_request, message_text
+from src.kc.modules.canvas.patch_engine import semantic_index_to_mermaid
 from src.kc.modules.exports.service import build_research_report_markdown
 from src.kc.modules.graph import analytics as graph_analytics
 from src.kc.modules.graph.gateway import NODE_TYPE_META
@@ -37,15 +38,16 @@ from src.kc.modules.vault.schema import (
 
 logger = logging.getLogger(__name__)
 
-MAX_NODE_SUMMARY_CHARS = 400
-MAX_NODE_TEXT_CHARS = 2_000
-MAX_EVIDENCE_ITEMS = 3
-MAX_EVIDENCE_EXCERPT_CHARS = 240
-MAX_ARTIFACT_CHARS = 80_000
-MAX_RESEARCH_CHARS = 80_000
-MAX_CONVO_TURN_CHARS = 1_200
-MAX_MERMAID_NODES = 40
-MAX_MERMAID_EDGES = 60
+MAX_NODE_SUMMARY_CHARS = 1_200
+MAX_NODE_TEXT_CHARS = 8_000
+MAX_EVIDENCE_ITEMS = 8
+MAX_EVIDENCE_EXCERPT_CHARS = 600
+MAX_ARTIFACT_CHARS = 200_000
+MAX_RESEARCH_CHARS = 200_000
+MAX_CONVO_TURN_CHARS = 24_000
+MAX_CONVO_FILE_CHARS = 200_000
+MAX_MERMAID_NODES = 60
+MAX_MERMAID_EDGES = 100
 
 
 @dataclass
@@ -53,6 +55,7 @@ class VaultProjectState:
     project_uuid: str
     name: str
     description: str = ""
+    summary_md: str = ""
     nodes: list[dict[str, Any]] = field(default_factory=list)
     edges: list[dict[str, Any]] = field(default_factory=list)
     documents: list[dict[str, Any]] = field(default_factory=list)
@@ -61,13 +64,21 @@ class VaultProjectState:
     research_reports: list[dict[str, Any]] = field(default_factory=list)
     shared_conversations: list[dict[str, Any]] = field(default_factory=list)
     canvas_boards: list[dict[str, Any]] = field(default_factory=list)
+    canvas_session: dict[str, Any] | None = None
 
 
 def _truncate(value: str | None, limit: int) -> str:
     cleaned = scrub_secrets((value or "").strip())
     if len(cleaned) <= limit:
         return cleaned
-    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+    cutoff = max(1, limit - 1)
+    piece = cleaned[:cutoff]
+    # Prefer a clean word/line boundary in the trailing 25% so words are not chopped mid-token.
+    floor = max(1, int(cutoff * 0.75))
+    ws_idx = max(piece.rfind("\n"), piece.rfind(" "), piece.rfind("\t"))
+    if ws_idx >= floor:
+        piece = piece[:ws_idx]
+    return piece.rstrip(" ,;:-") + "…"
 
 
 def _truncate_doc(value: str | None, limit: int) -> str:
@@ -128,7 +139,7 @@ async def collect_project_vault_state(
         await session.execute(
             text(
                 """
-                SELECT project_uuid, name, description
+                SELECT project_uuid, name, description, summary_md
                 FROM projects
                 WHERE project_uuid = :p AND deleted_at IS NULL
                 """
@@ -398,7 +409,7 @@ async def collect_project_vault_state(
         for c in convo_rows:
             cid = str(c["convo_uuid"])
             summary = str(c.get("summary") or "").strip()
-            msg_limit = 8 if summary else 16
+            msg_limit = 20 if summary else 40
             msg_rows = (
                 await session.execute(
                     text(
@@ -408,7 +419,7 @@ async def collect_project_vault_state(
                         WHERE convo_uuid = :c
                           AND status = 'answered'
                           AND content IS NOT NULL
-                        ORDER BY created_at DESC
+                        ORDER BY created_at DESC, CASE WHEN type = 'ai' THEN 0 ELSE 1 END ASC
                         LIMIT :lim
                         """
                     ),
@@ -429,6 +440,37 @@ async def collect_project_vault_state(
                         "recent_turns": recent_turns,
                     }
                 )
+
+    canvas_session: dict[str, Any] | None = None
+    try:
+        cs_row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT session_uuid, phase, state_json
+                    FROM canvas_sessions
+                    WHERE project_uuid = :p
+                    LIMIT 1
+                    """
+                ),
+                {"p": p_str},
+            )
+        ).mappings().first()
+        if cs_row is not None:
+            raw_state = cs_row.get("state_json") or {}
+            if isinstance(raw_state, str):
+                try:
+                    raw_state = json.loads(raw_state)
+                except ValueError:
+                    raw_state = {}
+            if isinstance(raw_state, dict) and raw_state:
+                canvas_session = {
+                    "session_uuid": str(cs_row["session_uuid"]),
+                    "phase": str(cs_row.get("phase") or "inception"),
+                    "state": raw_state,
+                }
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Skipping canvas_sessions collection for project %s: %s", p_str, exc)
 
     canvas_boards: list[dict[str, Any]] = []
     try:
@@ -459,9 +501,13 @@ async def collect_project_vault_state(
                     scene = json.loads(scene)
                 except ValueError:
                     scene = {}
+            frames_list = list(sem.get("frames") or []) if isinstance(sem, dict) else []
             nodes_list = list(sem.get("nodes") or []) if isinstance(sem, dict) else []
             edges_list = list(sem.get("edges") or []) if isinstance(sem, dict) else []
+            direction = str(sem.get("direction") or "LR") if isinstance(sem, dict) else "LR"
             mermaid = str(sem.get("mermaid") or "").strip() if isinstance(sem, dict) else ""
+            if not mermaid and nodes_list and isinstance(sem, dict):
+                mermaid = semantic_index_to_mermaid(sem)
             elements_list = list(scene.get("elements") or []) if isinstance(scene, dict) else []
             if nodes_list or mermaid or elements_list:
                 canvas_boards.append(
@@ -470,6 +516,8 @@ async def collect_project_vault_state(
                         "phase": str(r.get("phase") or "inception"),
                         "title": str(r.get("title") or "Discovery Board"),
                         "diagram_kind": str(r.get("diagram_kind") or "flowchart"),
+                        "direction": direction,
+                        "frames": frames_list,
                         "nodes": nodes_list,
                         "edges": edges_list,
                         "mermaid": mermaid,
@@ -483,6 +531,7 @@ async def collect_project_vault_state(
         project_uuid=p_str,
         name=str(proj.get("name") or "Project"),
         description=str(proj.get("description") or ""),
+        summary_md=str(proj.get("summary_md") or ""),
         nodes=nodes,
         edges=edges,
         documents=documents,
@@ -491,6 +540,7 @@ async def collect_project_vault_state(
         research_reports=research_reports,
         shared_conversations=shared_conversations,
         canvas_boards=canvas_boards,
+        canvas_session=canvas_session,
     )
 
 
@@ -651,6 +701,10 @@ def _render_deterministic_agents_md(
     reading_order = []
     if has_brief:
         reading_order.append("1. `IMPLEMENTATION_BRIEF.md` — Executive architecture overview, invariants, blockers, and build checklist.")
+    if "PROJECT_SUMMARY.md" in file_paths:
+        reading_order.append(f"{len(reading_order) + 1}. `PROJECT_SUMMARY.md` — High-level project executive summary and current scope.")
+    if "canvas/discovery-dossier.md" in file_paths:
+        reading_order.append(f"{len(reading_order) + 1}. `canvas/discovery-dossier.md` — Discovery Canvas vision, personas, user stories, constraints, open gaps, and adopted tradeoff cards.")
     reading_order.extend(
         [
             f"{len(reading_order) + 1}. `INDEX.md` — File inventory, item counts, and quick status summary.",
@@ -780,6 +834,200 @@ def _unique_slug_path(folder: str, title: str, used: set[str]) -> str:
         idx += 1
     used.add(candidate)
     return candidate
+
+
+def _render_canvas_dossier_md(state: VaultProjectState, proj_name: str) -> str | None:
+    """Render `canvas/discovery-dossier.md` from `canvas_sessions.state_json` when present."""
+    cs = state.canvas_session
+    if not isinstance(cs, dict):
+        return None
+    raw_state = cs.get("state")
+    if not isinstance(raw_state, dict):
+        return None
+
+    phase = str(cs.get("phase") or "inception")
+    raw_dossier = raw_state.get("dossier")
+    dossier: dict[str, Any] = raw_dossier if isinstance(raw_dossier, dict) else {}
+    features = [f for f in (raw_state.get("features") or []) if isinstance(f, dict)]
+    cards = [c for c in (raw_state.get("cards") or []) if isinstance(c, dict)]
+
+    orig_prompt = scrub_secrets(str(dossier.get("original_user_prompt") or "").strip())
+    vision = scrub_secrets(str(dossier.get("vision") or "").strip())
+    skeleton = scrub_secrets(str(dossier.get("walking_skeleton_summary") or "").strip())
+    personas = [p for p in (dossier.get("personas") or []) if isinstance(p, dict)]
+    stories = [s for s in (dossier.get("stories") or []) if isinstance(s, dict)]
+    raw_dimensions = dossier.get("dimensions")
+    dimensions: dict[str, Any] = raw_dimensions if isinstance(raw_dimensions, dict) else {}
+    raw_constraints = [scrub_secrets(str(c).strip()) for c in (dossier.get("constraints_notes") or []) if str(c).strip()]
+    # Deduplicate constraints while preserving order
+    constraints: list[str] = list(dict.fromkeys(raw_constraints))
+    open_gaps = [g for g in (dossier.get("open_gaps") or []) if isinstance(g, dict)]
+    pivots = [p for p in (dossier.get("pivots") or []) if isinstance(p, dict)]
+
+    has_dim_progress = any(str(v).lower() not in ("", "unknown") for v in dimensions.values())
+    meaningful_cards = [
+        c for c in cards
+        if c.get("kind") in ("tradeoff", "analogy", "inspiration")
+        or (c.get("kind") == "phase_transition" and (c.get("summary") or c.get("highlights")))
+    ]
+    if not any([orig_prompt, vision, skeleton, personas, stories, features, constraints, open_gaps, pivots, has_dim_progress, meaningful_cards]):
+        return None
+
+    lines: list[str] = [
+        _frontmatter(
+            {
+                "schema": VAULT_SCHEMA_VERSION,
+                "kind": "canvas_dossier",
+                "project": proj_name,
+                "phase": phase,
+            }
+        ),
+        "",
+        f"# Discovery Dossier — {proj_name}",
+        "",
+    ]
+
+    if vision:
+        lines.extend(["## Product Vision", "", vision, ""])
+    if orig_prompt and orig_prompt != vision:
+        lines.extend(["## Original Problem Statement", "", orig_prompt, ""])
+    if skeleton:
+        lines.extend(["## Walking Skeleton Flow", "", skeleton, ""])
+
+    if has_dim_progress:
+        lines.extend(
+            [
+                "## Discovery Readiness",
+                "",
+                "| Dimension | Status |",
+                "| --- | --- |",
+            ]
+        )
+        for dim_k, dim_v in dimensions.items():
+            label = str(dim_k).replace("_", " ").title()
+            lines.append(f"| {label} | `{scrub_secrets(str(dim_v))}` |")
+        lines.append("")
+
+    if personas:
+        lines.extend(["## Target Personas", ""])
+        for p in personas:
+            pname = scrub_secrets(str(p.get("name") or p.get("id") or "User"))
+            goal = scrub_secrets(str(p.get("goal") or "").strip())
+            pain = scrub_secrets(str(p.get("pain_point") or "").strip())
+            lines.append(f"### {pname}")
+            if goal:
+                lines.append(f"- **Goal:** {goal}")
+            if pain:
+                lines.append(f"- **Pain point:** {pain}")
+            lines.append("")
+
+    # Combine stories + any extra features not already listed by story id/title
+    seen_story_keys: set[str] = set()
+    if stories or features:
+        lines.extend(["## User Stories & MVP Scope", ""])
+        for st in stories:
+            sid = str(st.get("id") or "").strip()
+            title = scrub_secrets(str(st.get("title") or sid or "Story"))
+            seen_story_keys.add(sid.lower())
+            seen_story_keys.add(title.lower())
+            epic = scrub_secrets(str(st.get("epic") or "Core"))
+            prio = scrub_secrets(str(st.get("priority") or "mvp_now"))
+            status = scrub_secrets(str(st.get("status") or "open"))
+            desc = scrub_secrets(str(st.get("description") or "").strip())
+            acs = [scrub_secrets(str(a).strip()) for a in (st.get("acceptance_criteria") or []) if str(a).strip()]
+            lines.append(f"### {title}")
+            lines.append(f"- **Epic:** {epic} | **Priority:** `{prio}` | **Status:** `{status}`")
+            if desc:
+                lines.append(f"- **Description:** {desc}")
+            if acs:
+                lines.append("- **Acceptance criteria:**")
+                for ac in acs:
+                    lines.append(f"  - {ac}")
+            lines.append("")
+
+        for feat in features:
+            fid = str(feat.get("id") or "").strip()
+            ftitle = scrub_secrets(str(feat.get("title") or fid or "Feature"))
+            if fid.lower() in seen_story_keys or ftitle.lower() in seen_story_keys:
+                continue
+            fstatus = scrub_secrets(str(feat.get("status") or "open"))
+            fdesc = scrub_secrets(str(feat.get("description") or "").strip())
+            lines.append(f"- **{ftitle}** (`{fstatus}`)" + (f" — {fdesc}" if fdesc else ""))
+        lines.append("")
+
+    if constraints:
+        lines.extend(["## Agreed Constraints & Architecture Notes", ""])
+        for c in constraints:
+            lines.append(f"- {c}")
+        lines.append("")
+
+    if open_gaps:
+        lines.extend(["## Open Discovery Gaps", ""])
+        for g in open_gaps:
+            q_intent = scrub_secrets(str(g.get("question_intent") or "").strip())
+            if not q_intent:
+                continue
+            dim = scrub_secrets(str(g.get("dimension") or "").replace("_", " "))
+            prio = scrub_secrets(str(g.get("priority") or "medium"))
+            rat = scrub_secrets(str(g.get("rationale") or "").strip())
+            meta = f"[{prio.upper()}]" + (f" ({dim})" if dim else "")
+            lines.append(f"- **{meta}** {q_intent}" + (f" — {rat}" if rat else ""))
+        lines.append("")
+
+    if meaningful_cards:
+        lines.extend(["## Tradeoffs, Decisions & Inspiration Cards", ""])
+        for card in meaningful_cards:
+            ctitle = scrub_secrets(str(card.get("title") or "Decision Card"))
+            ckind = scrub_secrets(str(card.get("kind") or "card"))
+            cstatus = scrub_secrets(str(card.get("status") or "proposed"))
+            csum = scrub_secrets(str(card.get("summary") or "").strip())
+            chosen = str(card.get("chosen_option_id") or "").strip()
+            lines.append(f"### {ctitle} (`{ckind}` · `{cstatus}`)")
+            if csum:
+                lines.append(csum)
+            highlights = [scrub_secrets(str(h).strip()) for h in (card.get("highlights") or []) if str(h).strip()]
+            for h in highlights:
+                lines.append(f"- {h}")
+            for opt in (card.get("tradeoff_options") or []):
+                if not isinstance(opt, dict):
+                    continue
+                oid = str(opt.get("id") or "")
+                oname = scrub_secrets(str(opt.get("name") or oid or "Option"))
+                tags: list[str] = []
+                if chosen and oid == chosen:
+                    tags.append("CHOSEN")
+                if opt.get("recommended"):
+                    tags.append("recommended")
+                if opt.get("cost_tier"):
+                    tags.append(scrub_secrets(str(opt["cost_tier"])))
+                tag_str = f" ({', '.join(tags)})" if tags else ""
+                pros = "; ".join(scrub_secrets(str(x)) for x in (opt.get("pros") or []) if str(x).strip())
+                cons = "; ".join(scrub_secrets(str(x)) for x in (opt.get("cons") or []) if str(x).strip())
+                detail_parts = []
+                if pros:
+                    detail_parts.append(f"Pros: {pros}")
+                if cons:
+                    detail_parts.append(f"Cons: {cons}")
+                lines.append(f"- **{oname}**{tag_str}" + (f" — {' | '.join(detail_parts)}" if detail_parts else ""))
+            for opt in (card.get("analogy_options") or []):
+                if not isinstance(opt, dict):
+                    continue
+                oid = str(opt.get("id") or "")
+                oname = scrub_secrets(str(opt.get("name") or opt.get("title") or oid or "Option"))
+                odesc = scrub_secrets(str(opt.get("description") or opt.get("summary") or "").strip())
+                chosen_tag = " (CHOSEN)" if (chosen and oid == chosen) else ""
+                lines.append(f"- **{oname}**{chosen_tag}" + (f" — {odesc}" if odesc else ""))
+            lines.append("")
+
+    if pivots:
+        lines.extend(["## Direction Pivots", ""])
+        for pv in pivots:
+            psum = scrub_secrets(str(pv.get("summary") or "").strip())
+            if psum:
+                lines.append(f"- {psum}")
+        lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
 
 
 def render_deterministic_vault(
@@ -940,9 +1188,22 @@ def render_deterministic_vault(
             fname = scrub_secrets(str(d.get("filename") or "document")).replace("|", "\\|")
             dkind = scrub_secrets(str(d.get("doc_kind") or "other")).replace("|", "\\|")
             pages = str(d["page_count"]) if d.get("page_count") else "—"
-            desc = _truncate(d.get("description"), 240).replace("|", "\\|").replace("\n", " ")
+            desc = _truncate(d.get("description"), 600).replace("|", "\\|").replace("\n", " ")
             manifest_lines.append(f"| `{fname}` | {dkind} | {pages} | {desc or '—'} |")
     files["sources/manifest.md"] = "\n".join(manifest_lines).strip() + "\n"
+
+    if state.summary_md and state.summary_md.strip():
+        summary_body = scrub_secrets(state.summary_md.strip())
+        files["PROJECT_SUMMARY.md"] = (
+            _frontmatter(
+                {
+                    "schema": VAULT_SCHEMA_VERSION,
+                    "kind": "project_summary",
+                    "project": proj_name,
+                }
+            )
+            + f"\n\n# Project Summary — {proj_name}\n\n{summary_body}\n"
+        )
 
     if state.diagrams:
         diag_lines = [
@@ -963,7 +1224,7 @@ def render_deterministic_vault(
             page_str = f" (p. {diag['page_start']})" if diag.get("page_start") else ""
             diag_lines.append(f"## Figure {idx}: `{fname}`{page_str}")
             diag_lines.append("")
-            desc = _truncate(diag.get("description"), 600)
+            desc = _truncate(diag.get("description"), 2_000)
             if desc:
                 diag_lines.extend([desc, ""])
             mermaid = scrub_secrets(str(diag.get("mermaid") or "").strip())
@@ -1024,24 +1285,48 @@ def render_deterministic_vault(
         turns = list(convo.get("recent_turns") or [])
         if turns:
             c_lines.extend(["## Recent Turns", ""])
-            for t in turns:
+            header_chars = sum(len(ln) + 1 for ln in c_lines)
+            remaining_convo_chars = max(4_000, MAX_CONVO_FILE_CHARS - header_chars)
+            rendered_turns: list[str] = []
+            # Keep the most recent turns intact if a very long conversation exceeds the per-file budget.
+            for t in reversed(turns):
                 speaker = "User" if t.get("type") == "human" else "Assistant"
-                c_lines.append(f"### {speaker}")
-                c_lines.append("")
-                c_lines.append(_truncate(t.get("content"), MAX_CONVO_TURN_CHARS))
-                c_lines.append("")
+                turn_body = _truncate(t.get("content"), MAX_CONVO_TURN_CHARS)
+                turn_block = f"### {speaker}\n\n{turn_body}\n"
+                if rendered_turns and len(turn_block) > remaining_convo_chars:
+                    break
+                rendered_turns.append(turn_block)
+                remaining_convo_chars -= len(turn_block)
+            c_lines.extend(reversed(rendered_turns))
         files[rel_path] = "\n".join(c_lines).strip() + "\n"
 
-    # 7b. Optional canvas/*.md (Discovery Canvas boards)
+    # 7b. Optional canvas/*.md (Discovery Canvas dossier & boards)
+    dossier_md = _render_canvas_dossier_md(state, proj_name)
+    if dossier_md:
+        used_paths.add("canvas/discovery-dossier.md")
+        files["canvas/discovery-dossier.md"] = dossier_md
+
     rendered_canvas_count = 0
     for board in state.canvas_boards:
         b_title = scrub_secrets(str(board.get("title") or "Discovery Board"))
         b_phase = str(board.get("phase") or "inception")
         b_kind = str(board.get("diagram_kind") or "flowchart")
         rel_path = _unique_slug_path("canvas", f"{b_phase}-{b_title}", used_paths)
-        b_nodes = list(board.get("nodes") or [])
-        b_edges = list(board.get("edges") or [])
+        b_frames = [f for f in (board.get("frames") or []) if isinstance(f, dict)]
+        b_nodes = [bn for bn in (board.get("nodes") or []) if isinstance(bn, dict)]
+        b_edges = [be for be in (board.get("edges") or []) if isinstance(be, dict)]
         b_mermaid = scrub_secrets(str(board.get("mermaid") or "").strip())
+        if not b_mermaid and b_nodes:
+            b_mermaid = scrub_secrets(
+                semantic_index_to_mermaid(
+                    {
+                        "direction": str(board.get("direction") or "LR"),
+                        "frames": b_frames,
+                        "nodes": b_nodes,
+                        "edges": b_edges,
+                    }
+                ).strip()
+            )
         if not b_nodes and not b_mermaid and not int(board.get("element_count") or 0):
             continue
         rendered_canvas_count += 1
@@ -1064,16 +1349,51 @@ def render_deterministic_vault(
             b_lines.extend(["## Diagram", "", "```mermaid", b_mermaid, "```", ""])
         if b_nodes:
             b_lines.extend(["## Elements", ""])
-            for bn in b_nodes[:60]:
-                lbl = scrub_secrets(str(bn.get("label") or bn.get("id") or "Item"))
-                nkind = scrub_secrets(str(bn.get("kind") or "process"))
-                desc = _truncate(bn.get("description"), 240)
-                b_lines.append(f"- **{lbl}** (`{nkind}`)" + (f" — {desc}" if desc else ""))
-            b_lines.append("")
+            frame_labels = {
+                str(f.get("id")): scrub_secrets(str(f.get("label") or f.get("id") or "Group"))
+                for f in b_frames
+                if f.get("id")
+            }
+            if frame_labels:
+                grouped_nodes: dict[str, list[dict[str, Any]]] = {}
+                ungrouped_nodes: list[dict[str, Any]] = []
+                for bn in b_nodes[:200]:
+                    gid = str(bn.get("group_id") or "").strip()
+                    if gid and gid in frame_labels:
+                        grouped_nodes.setdefault(gid, []).append(bn)
+                    else:
+                        ungrouped_nodes.append(bn)
+                for f in b_frames:
+                    fid = str(f.get("id") or "")
+                    group_items = grouped_nodes.get(fid, [])
+                    if not group_items:
+                        continue
+                    b_lines.extend([f"### {frame_labels[fid]}", ""])
+                    for bn in group_items:
+                        lbl = scrub_secrets(str(bn.get("label") or bn.get("id") or "Item"))
+                        nkind = scrub_secrets(str(bn.get("kind") or "process"))
+                        desc = _truncate(bn.get("description"), 1_000)
+                        b_lines.append(f"- **{lbl}** (`{nkind}`)" + (f" — {desc}" if desc else ""))
+                    b_lines.append("")
+                if ungrouped_nodes:
+                    b_lines.extend(["### Other Elements", ""])
+                    for bn in ungrouped_nodes:
+                        lbl = scrub_secrets(str(bn.get("label") or bn.get("id") or "Item"))
+                        nkind = scrub_secrets(str(bn.get("kind") or "process"))
+                        desc = _truncate(bn.get("description"), 1_000)
+                        b_lines.append(f"- **{lbl}** (`{nkind}`)" + (f" — {desc}" if desc else ""))
+                    b_lines.append("")
+            else:
+                for bn in b_nodes[:200]:
+                    lbl = scrub_secrets(str(bn.get("label") or bn.get("id") or "Item"))
+                    nkind = scrub_secrets(str(bn.get("kind") or "process"))
+                    desc = _truncate(bn.get("description"), 1_000)
+                    b_lines.append(f"- **{lbl}** (`{nkind}`)" + (f" — {desc}" if desc else ""))
+                b_lines.append("")
         if b_edges:
-            node_labels = {str(bn.get("id")): scrub_secrets(str(bn.get("label") or bn.get("id"))) for bn in b_nodes if isinstance(bn, dict)}
+            node_labels = {str(bn.get("id")): scrub_secrets(str(bn.get("label") or bn.get("id"))) for bn in b_nodes}
             b_lines.extend(["## Flows & Relationships", ""])
-            for be in b_edges[:80]:
+            for be in b_edges[:300]:
                 s_lbl = node_labels.get(str(be.get("source") or ""), str(be.get("source") or ""))
                 t_lbl = node_labels.get(str(be.get("target") or ""), str(be.get("target") or ""))
                 e_lbl = scrub_secrets(str(be.get("label") or "").strip())
@@ -1163,7 +1483,7 @@ def render_deterministic_vault(
         "artifacts": manifest_artifacts,
     }
     files["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
-    # Refresh INDEX.md with exact vault.json byte count
+    # Refresh INDEX.md with exact vault.json byte count, then sync vault.json's INDEX.md entry
     files["INDEX.md"] = build_index_markdown(
         state,
         files={k: v for k, v in files.items() if k != "INDEX.md"},
@@ -1171,6 +1491,12 @@ def render_deterministic_vault(
         node_counts_by_type=node_counts_by_type,
         exported_at=exported_at,
     )
+    manifest_obj["files"] = [
+        {"path": p, "kind": _file_kind(p), "bytes": len(c.encode("utf-8"))}
+        for p, c in sorted(files.items())
+        if p != "vault.json"
+    ]
+    files["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
     stats["file_count"] = len(files)
     return files, {
         **stats,
@@ -1186,6 +1512,8 @@ def _file_kind(rel_path: str) -> str:
         return "index"
     if rel_path == "IMPLEMENTATION_BRIEF.md":
         return "implementation_brief"
+    if rel_path == "PROJECT_SUMMARY.md":
+        return "project_summary"
     if rel_path == "vault.json":
         return "manifest"
     if rel_path.startswith("graph/why/"):
@@ -1223,56 +1551,69 @@ def package_vault_zip(root_folder: str, files: dict[str, str]) -> bytes:
     return buf.getvalue()
 
 
-MAX_BRIEF_CONTEXT_CHARS = 20_000
-MAX_AGENTS_CONTEXT_CHARS = 16_000
-VAULT_LLM_CALL_TIMEOUT_SECONDS = 75.0
+MAX_BRIEF_CONTEXT_CHARS = 48_000
+MAX_AGENTS_CONTEXT_CHARS = 28_000
+VAULT_LLM_CALL_TIMEOUT_SECONDS = 120.0
+VAULT_LLM_MAX_OUTPUT_TOKENS = 16_384
+VAULT_LLM_MAX_CONTINUATIONS = 2
+
+_TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens", "model_length"})
+_FRONTMATTER_STRIP_RE = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n*", re.DOTALL)
+_OUTER_FENCE_RE = re.compile(r"\A```(?:markdown|md)?\r?\n(.*?)\r?\n```\Z", re.DOTALL | re.IGNORECASE)
 
 _BRIEF_SYSTEM_PROMPT = """\
-You are a senior principal software architect preparing an implementation-ready handoff document (`IMPLEMENTATION_BRIEF.md`) inside a Markdown Project State Vault (`kc.vault.v1`).
-A fresh coding agent or LLM will read this document FIRST to understand the entire project and start implementing immediately.
+You are a senior principal software architect writing `IMPLEMENTATION_BRIEF.md` for a Markdown Project State Vault (`kc.vault.v1`).
+A coding agent will read this file FIRST to understand the project and implement it.
 
-Rules:
-- Ground every claim strictly in the provided vault snapshot. Never invent components, libraries, or decisions that are not present.
-- Cite graph nodes using their exact short IDs (e.g., `DEC-01`, `REQ-02`, `MOD-01`, `Q-01`) and relative Markdown links to the exact vault file paths shown in the index.
-- Clearly distinguish **agreed invariants** from **open questions / lint findings / blockers**, and explicitly warn against implementing `superseded` or `rejected` items.
-- Never include API keys, secrets, tokens, or raw internal UUIDs.
-- Structure the Markdown cleanly with these sections:
-  1. `# Implementation Brief — <Project Name>`
-  2. `## Executive Overview` (concise 1-2 paragraphs)
-  3. `## System Architecture & Key Components` (mapping `What`-layer modules, data stores, runtimes, external entities, and primary flows)
-  4. `## Agreed Invariants & Constraints` (non-negotiable decisions & requirements with short IDs)
-  5. `## Open Questions, Risks & Lint Findings` (what needs clarification or repair before/during implementation)
-  6. `## Phased Implementation Checklist` (concrete, ordered `- [ ]` tasks pointing to exact vault files)
+Ground every statement strictly in the provided vault snapshot (never invent components, libraries, or decisions). Cite graph nodes using exact short IDs (e.g., `DEC-01`, `REQ-02`, `MOD-01`, `Q-01`) and relative Markdown links to existing vault files. Distinguish agreed invariants from open questions/risks/lint findings, and warn against implementing `superseded` or `rejected` items. Omit secrets, tokens, raw UUIDs, YAML frontmatter, and outer code fences. Output ONLY the six sections below — never echo these instructions — and write concisely so all six sections finish cleanly through the final checklist item:
+
+1. `# Implementation Brief — <Project Name>`
+2. `## Executive Overview` (1-2 concise paragraphs)
+3. `## System Architecture & Key Components` (`What`-layer modules, data stores, runtimes, external entities, and primary flows)
+4. `## Agreed Invariants & Constraints` (non-negotiable decisions, discovery dossier constraints, and requirements with short IDs)
+5. `## Open Questions, Risks & Lint Findings` (open gaps, blockers, or architectural lint issues)
+6. `## Phased Implementation Checklist` (concrete, ordered `- [ ]` tasks pointing to exact vault files)
 """
 
 _AGENTS_SYSTEM_PROMPT = """\
-You are writing a custom, project-tailored `AGENTS.md` navigation and operating manual for the root of a Markdown Project State Vault (`kc.vault.v1`).
-Any coding agent (Claude Code, Cursor, Antigravity, Codex) or fresh LLM opening this unzipped folder will read `AGENTS.md` first to learn how to navigate the vault efficiently without blowing its context window.
+You are writing a custom, project-tailored `AGENTS.md` operating manual for the root of a Markdown Project State Vault (`kc.vault.v1`).
+Coding agents (Claude Code, Cursor, Antigravity, Codex) will read `AGENTS.md` first to navigate the vault efficiently.
 
-Rules:
-- Tailor every section specifically to THIS project's domain, tech stack, architecture, and actual file tree (never write generic boilerplate).
-- Only reference file paths that actually exist in the provided Vault File Inventory.
-- Include:
-  1. `# AGENTS.md — <Project Name>`
-  2. `## What This Project Is` (tight 3-5 sentence domain & architecture summary)
-  3. `## Progressive-Disclosure Reading Order` (exact step-by-step paths tailored to this vault, starting with `IMPLEMENTATION_BRIEF.md` if present, then `INDEX.md`, active `graph/why/`, `graph/what/`, and key `artifacts/`)
-  4. `## Non-Negotiable Rules & Pitfalls` (top agreed decisions, constraints, and superseded items NOT to resurrect)
-  5. `## Status Semantics` (`agreed`, `open`, `deferred`, `superseded`, `rejected`, `resolved`)
-  6. `## Directory Map` (concise guide to the directories present in this vault)
-- Never include secrets, tokens, or raw internal UUIDs.
+Tailor every section specifically to this project's domain, stack, architecture, and actual file tree. Reference ONLY file paths present in the Vault File Inventory. Omit secrets, tokens, raw UUIDs, YAML frontmatter, and outer code fences. Output ONLY the six sections below — never echo these instructions — and keep every section tight and complete:
+
+1. `# AGENTS.md — <Project Name>`
+2. `## What This Project Is` (3-5 sentence domain & architecture summary)
+3. `## Progressive-Disclosure Reading Order` (exact ordered paths tailored to this vault, starting with `IMPLEMENTATION_BRIEF.md` if present, then `PROJECT_SUMMARY.md` / `canvas/discovery-dossier.md` if present, `INDEX.md`, active `graph/why/`, `graph/what/`, and key `artifacts/`)
+4. `## Non-Negotiable Rules & Pitfalls` (top agreed decisions, constraints, and superseded items NOT to resurrect)
+5. `## Status Semantics` (`agreed`, `open`, `deferred`, `superseded`, `rejected`, `resolved`)
+6. `## Directory Map` (concise guide to the directories present in this vault)
 """
 
 
-def _append_section_within_budget(chunks: list[str], remaining: int, title: str, body: str) -> int:
+def _append_section_within_budget(
+    chunks: list[str],
+    remaining: int,
+    title: str,
+    body: str,
+    *,
+    max_section_chars: int | None = None,
+) -> int:
     if remaining <= 200 or not body.strip():
         return remaining
     header = f"\n\n=== {title} ===\n"
     allowed = remaining - len(header)
+    if max_section_chars is not None:
+        allowed = min(allowed, max_section_chars)
     if allowed <= 80:
         return remaining
     snippet = body.strip()
     if len(snippet) > allowed:
-        snippet = snippet[: allowed - 32].rstrip() + "\n[...truncated for budget...]"
+        cutoff = max(1, allowed - 32)
+        piece = snippet[:cutoff]
+        nl = piece.rfind("\n")
+        if nl >= int(cutoff * 0.65):
+            piece = piece[:nl]
+        snippet = piece.rstrip() + "\n[...truncated for budget...]"
     chunks.append(header + snippet)
     return remaining - len(header) - len(snippet)
 
@@ -1280,34 +1621,45 @@ def _append_section_within_budget(chunks: list[str], remaining: int, title: str,
 def _build_brief_synthesis_context(files: dict[str, str], state: VaultProjectState) -> str:
     chunks: list[str] = [
         f"Project: {scrub_secrets(state.name)}",
-        f"Description: {_truncate(state.description, 800) or '(none)'}",
+        f"\nDescription: {_truncate(state.description, 1_000) or '(none)'}",
     ]
     remaining = MAX_BRIEF_CONTEXT_CHARS - sum(len(c) for c in chunks)
-    priority_paths = [
-        "INDEX.md",
-        "graph/summary.md",
-        "graph/lint.md",
-        "graph/why/decisions.md",
-        "graph/why/requirements.md",
-        "graph/why/constraints.md",
-        "graph/why/questions.md",
-        "graph/why/assumptions.md",
-        "graph/why/alternatives.md",
-        "graph/what/modules.md",
-        "graph/what/data-stores.md",
-        "graph/what/data-objects.md",
-        "graph/what/runtimes.md",
-        "graph/what/external-entities.md",
-        "sources/manifest.md",
-        "sources/diagrams.md",
+    priority_specs: list[tuple[str, int]] = [
+        ("INDEX.md", 4_000),
+        ("PROJECT_SUMMARY.md", 4_000),
+        ("canvas/discovery-dossier.md", 8_000),
+        ("graph/summary.md", 4_500),
+        ("graph/lint.md", 3_000),
+        ("graph/why/decisions.md", 4_500),
+        ("graph/why/requirements.md", 4_500),
+        ("graph/why/constraints.md", 4_000),
+        ("graph/why/questions.md", 3_500),
+        ("graph/why/assumptions.md", 3_000),
+        ("graph/why/alternatives.md", 3_000),
+        ("graph/what/modules.md", 6_500),
+        ("graph/what/data-stores.md", 4_000),
+        ("graph/what/data-objects.md", 4_000),
+        ("graph/what/runtimes.md", 3_500),
+        ("graph/what/external-entities.md", 3_500),
+        ("sources/manifest.md", 3_000),
+        ("sources/diagrams.md", 3_000),
     ]
-    for path in priority_paths:
+    included: set[str] = set()
+    for path, section_cap in priority_specs:
         if path in files:
-            remaining = _append_section_within_budget(chunks, remaining, path, files[path])
+            remaining = _append_section_within_budget(
+                chunks, remaining, path, files[path], max_section_chars=section_cap
+            )
+            included.add(path)
 
     for path in sorted(files.keys()):
+        if path in included:
+            continue
         if path.startswith(("canvas/", "artifacts/", "research/", "conversations/")):
-            remaining = _append_section_within_budget(chunks, remaining, path, files[path][:3_500])
+            cap = 4_500 if path.startswith(("artifacts/", "research/")) else 4_000
+            remaining = _append_section_within_budget(
+                chunks, remaining, path, files[path], max_section_chars=cap
+            )
             if remaining <= 400:
                 break
     return "".join(chunks)
@@ -1321,16 +1673,139 @@ def _build_agents_synthesis_context(
     inventory = "\n".join(f"- {p} ({len(c.encode('utf-8'))} bytes)" for p, c in sorted(files.items()))
     chunks: list[str] = [
         f"Project: {scrub_secrets(state.name)}",
-        f"Description: {_truncate(state.description, 800) or '(none)'}",
+        f"\nDescription: {_truncate(state.description, 1_000) or '(none)'}",
         f"\n\n=== ACTUAL VAULT FILE INVENTORY ===\n{inventory}",
     ]
     remaining = MAX_AGENTS_CONTEXT_CHARS - sum(len(c) for c in chunks)
     if brief_md:
-        remaining = _append_section_within_budget(chunks, remaining, "IMPLEMENTATION_BRIEF.md", brief_md)
-    for path in ("INDEX.md", "graph/summary.md", "graph/lint.md", "graph/why/decisions.md", "graph/what/modules.md"):
+        remaining = _append_section_within_budget(
+            chunks, remaining, "IMPLEMENTATION_BRIEF.md", brief_md, max_section_chars=12_000
+        )
+    agents_specs: list[tuple[str, int]] = [
+        ("PROJECT_SUMMARY.md", 2_500),
+        ("canvas/discovery-dossier.md", 4_000),
+        ("INDEX.md", 3_000),
+        ("graph/summary.md", 3_000),
+        ("graph/lint.md", 2_000),
+        ("graph/why/decisions.md", 3_000),
+        ("graph/what/modules.md", 3_500),
+    ]
+    for path, section_cap in agents_specs:
         if path in files:
-            remaining = _append_section_within_budget(chunks, remaining, path, files[path])
+            remaining = _append_section_within_budget(
+                chunks, remaining, path, files[path], max_section_chars=section_cap
+            )
     return "".join(chunks)
+
+
+def _response_finish_reason(msg: Any) -> str:
+    for attr in ("response_metadata", "additional_kwargs"):
+        meta = getattr(msg, attr, None)
+        if not isinstance(meta, dict):
+            continue
+        for key in ("finish_reason", "stop_reason"):
+            val = meta.get(key)
+            if val:
+                return str(val).strip().lower()
+    return ""
+
+
+def _is_truncated_response(msg: Any) -> bool:
+    return _response_finish_reason(msg) in _TRUNCATED_FINISH_REASONS
+
+
+def _clean_synthesized_markdown(raw: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.DOTALL)
+    cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL)
+    cleaned = scrub_secrets(cleaned.strip())
+    fence_match = _OUTER_FENCE_RE.match(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    cleaned = _FRONTMATTER_STRIP_RE.sub("", cleaned, count=1).strip()
+    return cleaned
+
+
+def _stitch_continuation(existing: str, addition: str) -> str:
+    """Seamlessly join a continuation chunk while stripping any short repeated overlap."""
+    if not existing:
+        return addition
+    if not addition:
+        return existing
+    max_overlap = min(len(existing), len(addition), 160)
+    for k in range(max_overlap, 11, -1):
+        if existing.endswith(addition[:k]):
+            return existing + addition[k:]
+    return existing + addition
+
+
+async def _invoke_complete_markdown(
+    chat_model: BaseChatModel,
+    *,
+    system_prompt: str,
+    user_context: str,
+    meter_standalone: bool,
+    check_cancel: Callable[[], Awaitable[None]] | None = None,
+    on_initial_done: Callable[[], None] | None = None,
+) -> tuple[str, bool]:
+    """Invoke the chat model and automatically continue if output is cut off at token limit."""
+    messages: list[BaseMessage] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_context),
+    ]
+    msg = await asyncio.wait_for(
+        ainvoke_metered(
+            chat_model,
+            messages,
+            session=None,
+            meter_standalone=meter_standalone,
+        ),
+        timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
+    )
+    if on_initial_done is not None:
+        on_initial_done()
+
+    accumulated = scrub_secrets(message_text(msg))
+    truncated = _is_truncated_response(msg)
+
+    for _round in range(VAULT_LLM_MAX_CONTINUATIONS):
+        if not truncated or not accumulated.strip():
+            break
+        if check_cancel:
+            await check_cancel()
+        cont_messages: list[BaseMessage] = [
+            *messages,
+            AIMessage(content=accumulated),
+            HumanMessage(
+                content=(
+                    "Your previous response was cut off by the output token limit. "
+                    "Continue directly from the exact point where you stopped without repeating any "
+                    "prior text or headings, and finish all remaining sections completely."
+                )
+            ),
+        ]
+        try:
+            cont_msg = await asyncio.wait_for(
+                ainvoke_metered(
+                    chat_model,
+                    cont_messages,
+                    session=None,
+                    meter_standalone=meter_standalone,
+                ),
+                timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
+            )
+        except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Vault synthesis continuation failed: %s", scrub_secrets(str(exc)))
+            break
+
+        addition = scrub_secrets(message_text(cont_msg))
+        if not addition.strip():
+            break
+        accumulated = _stitch_continuation(accumulated, addition)
+        truncated = _is_truncated_response(cont_msg)
+
+    return _clean_synthesized_markdown(accumulated), truncated
 
 
 async def synthesize_ai_vault_files(
@@ -1347,10 +1822,11 @@ async def synthesize_ai_vault_files(
     on_stage: Callable[[str], Awaitable[None]] | None = None,
     check_cancel: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any], list[str]]:
-    """Run 2 grounded LLM calls to produce `IMPLEMENTATION_BRIEF.md` and a project-tailored `AGENTS.md`.
+    """Run 2 grounded LLM passes to produce `IMPLEMENTATION_BRIEF.md` and a project-tailored `AGENTS.md`.
 
-    Gracefully falls back to the deterministic vault on transient LLM errors (with explicit warnings),
-    while preserving quota refunds on cancellation or shutdown.
+    Automatically continues if a model hits its output token limit (`finish_reason='length'`),
+    gracefully falls back to the deterministic vault on transient LLM errors (with explicit warnings),
+    and preserves quota refunds on cancellation or shutdown.
     """
     assert_not_shutdown_sync()
     updated = dict(vault_files)
@@ -1366,7 +1842,7 @@ async def synthesize_ai_vault_files(
             byok_api_key=byok_api_key,
             base_url=base_url,
             tier="light",
-            max_output_tokens=4096,
+            max_output_tokens=VAULT_LLM_MAX_OUTPUT_TOKENS,
             reasoning=False,
         )
 
@@ -1401,6 +1877,10 @@ async def synthesize_ai_vault_files(
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Vault synthesis quota refund commit skipped: %s", scrub_secrets(str(exc)))
 
+    def _consume_reserved_slot() -> None:
+        if quota_event_uuids:
+            quota_event_uuids.pop(0)
+
     brief_ok = False
     agents_ok = False
     brief_md: str | None = None
@@ -1414,21 +1894,14 @@ async def synthesize_ai_vault_files(
             await on_stage("synthesizing_brief")
         brief_ctx = _build_brief_synthesis_context(updated, state)
         try:
-            msg1 = await asyncio.wait_for(
-                ainvoke_metered(
-                    chat_model,
-                    [
-                        SystemMessage(content=_BRIEF_SYSTEM_PROMPT),
-                        HumanMessage(content=brief_ctx),
-                    ],
-                    session=None,
-                    meter_standalone=(mode == "managed" and session is None),
-                ),
-                timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
+            raw_brief, brief_truncated = await _invoke_complete_markdown(
+                chat_model,
+                system_prompt=_BRIEF_SYSTEM_PROMPT,
+                user_context=brief_ctx,
+                meter_standalone=(mode == "managed" and session is None),
+                check_cancel=check_cancel,
+                on_initial_done=_consume_reserved_slot,
             )
-            if quota_event_uuids:
-                quota_event_uuids.pop(0)
-            raw_brief = scrub_secrets(message_text(msg1).strip())
             if raw_brief:
                 fm = _frontmatter(
                     {
@@ -1442,6 +1915,10 @@ async def synthesize_ai_vault_files(
                 brief_md = f"{fm}\n\n{raw_brief}\n"
                 updated["IMPLEMENTATION_BRIEF.md"] = brief_md
                 brief_ok = True
+                if brief_truncated:
+                    warnings.append(
+                        "IMPLEMENTATION_BRIEF.md reached the model output token limit even after continuation; verify the final checklist section."
+                    )
             else:
                 warnings.append("AI model returned an empty implementation brief; omitted IMPLEMENTATION_BRIEF.md.")
         except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
@@ -1465,21 +1942,14 @@ async def synthesize_ai_vault_files(
             await on_stage("synthesizing_agents_md")
         agents_ctx = _build_agents_synthesis_context(updated, state, brief_md)
         try:
-            msg2 = await asyncio.wait_for(
-                ainvoke_metered(
-                    chat_model,
-                    [
-                        SystemMessage(content=_AGENTS_SYSTEM_PROMPT),
-                        HumanMessage(content=agents_ctx),
-                    ],
-                    session=None,
-                    meter_standalone=(mode == "managed" and session is None),
-                ),
-                timeout=VAULT_LLM_CALL_TIMEOUT_SECONDS,
+            raw_agents, agents_truncated = await _invoke_complete_markdown(
+                chat_model,
+                system_prompt=_AGENTS_SYSTEM_PROMPT,
+                user_context=agents_ctx,
+                meter_standalone=(mode == "managed" and session is None),
+                check_cancel=check_cancel,
+                on_initial_done=_consume_reserved_slot,
             )
-            if quota_event_uuids:
-                quota_event_uuids.pop(0)
-            raw_agents = scrub_secrets(message_text(msg2).strip())
             if raw_agents:
                 fm = _frontmatter(
                     {
@@ -1492,6 +1962,10 @@ async def synthesize_ai_vault_files(
                 )
                 updated["AGENTS.md"] = f"{fm}\n\n{raw_agents}\n"
                 agents_ok = True
+                if agents_truncated:
+                    warnings.append(
+                        "AGENTS.md reached the model output token limit even after continuation; deterministic graph and vault files remain complete."
+                    )
             else:
                 warnings.append("AI model returned an empty AGENTS.md; kept deterministic AGENTS.md template.")
         except (asyncio.CancelledError, JobCancelledError, AppShutdownError):
@@ -1519,7 +1993,7 @@ async def synthesize_ai_vault_files(
         "model": resolved_model if (brief_ok or agents_ok) else None,
     }
 
-    # Refresh vault.json and INDEX.md to reflect updated files & AI metadata.
+    # Refresh INDEX.md and vault.json together so byte counts and file lists stay synchronized.
     try:
         manifest_obj = json.loads(updated["vault.json"])
     except Exception:  # noqa: BLE001
@@ -1529,26 +2003,43 @@ async def synthesize_ai_vault_files(
         stats_obj = dict(manifest_obj.get("stats") or {})
         stats_obj["file_count"] = len(updated)
         manifest_obj["stats"] = stats_obj
+        node_counts = {
+            ntype: sum(1 for n in (manifest_obj.get("nodes") or []) if n.get("type") == ntype)
+            for ntype in NODE_TYPE_SPECS
+        }
+        exported_at = str(manifest_obj.get("exported_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        index_stats = {
+            "node_count": stats_obj.get("node_count", len(state.nodes)),
+            "edge_count": stats_obj.get("edge_count", len(state.edges)),
+            "artifact_count": stats_obj.get("artifact_count", len(state.artifacts)),
+        }
+        # Two-pass sync stabilizes exact byte counts between INDEX.md and vault.json.
+        for _ in range(2):
+            updated["INDEX.md"] = build_index_markdown(
+                state,
+                files={k: v for k, v in updated.items() if k != "INDEX.md"},
+                stats=index_stats,
+                node_counts_by_type=node_counts,
+                exported_at=exported_at,
+            )
+            manifest_obj["files"] = [
+                {"path": p, "kind": _file_kind(p), "bytes": len(c.encode("utf-8"))}
+                for p, c in sorted(updated.items())
+                if p != "vault.json"
+            ]
+            updated["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
+        updated["INDEX.md"] = build_index_markdown(
+            state,
+            files={k: v for k, v in updated.items() if k != "INDEX.md"},
+            stats=index_stats,
+            node_counts_by_type=node_counts,
+            exported_at=exported_at,
+        )
         manifest_obj["files"] = [
             {"path": p, "kind": _file_kind(p), "bytes": len(c.encode("utf-8"))}
             for p, c in sorted(updated.items())
             if p != "vault.json"
         ]
         updated["vault.json"] = json.dumps(manifest_obj, indent=2, ensure_ascii=False) + "\n"
-        node_counts = {
-            ntype: sum(1 for n in (manifest_obj.get("nodes") or []) if n.get("type") == ntype)
-            for ntype in NODE_TYPE_SPECS
-        }
-        updated["INDEX.md"] = build_index_markdown(
-            state,
-            files={k: v for k, v in updated.items() if k != "INDEX.md"},
-            stats={
-                "node_count": stats_obj.get("node_count", len(state.nodes)),
-                "edge_count": stats_obj.get("edge_count", len(state.edges)),
-                "artifact_count": stats_obj.get("artifact_count", len(state.artifacts)),
-            },
-            node_counts_by_type=node_counts,
-            exported_at=str(manifest_obj.get("exported_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")),
-        )
 
     return updated, ai_meta, warnings

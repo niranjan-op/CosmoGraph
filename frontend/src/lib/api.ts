@@ -462,7 +462,7 @@ export async function resolveFreshIdToken(
   return candidate
 }
 
-function isTransientNetworkError(err: unknown): boolean {
+export function isTransientNetworkError(err: unknown): boolean {
   if (!(err instanceof Error)) return false
   if (err.name === 'AbortError') return false
   const msg = err.message.toLowerCase()
@@ -470,9 +470,55 @@ function isTransientNetworkError(err: unknown): boolean {
     err instanceof TypeError ||
     msg.includes('failed to fetch') ||
     msg.includes('networkerror') ||
+    msg.includes('network error') ||
     msg.includes('load failed') ||
-    msg.includes('network request failed')
+    msg.includes('network request failed') ||
+    msg.includes('incomplete chunked') ||
+    msg.includes('http2')
   )
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  )
+}
+
+function isResumableStreamDropError(err: unknown): boolean {
+  if (isAbortError(err)) return false
+  if (isTransientNetworkError(err)) return true
+  if (err instanceof ApiError) {
+    const code =
+      err.detail && typeof err.detail === 'object' && 'code' in err.detail
+        ? String((err.detail as { code?: unknown }).code || '')
+        : ''
+    if (code === 'APP_DAILY_LIMIT_REACHED' || code === 'TURN_INTERRUPTED' || code === 'INTERNAL_ERROR') {
+      return false
+    }
+    if (code === 'STREAM_TRUNCATED') {
+      return true
+    }
+    return err.status === 502 || err.status === 503 || err.status === 504
+  }
+  return false
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError')
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      globalThis.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export async function apiFetch(
@@ -1589,7 +1635,7 @@ async function consumeChatSseResponse(
   }
 
   if (!finalPayload) {
-    throw new ApiError('Stream ended before response completed', 502)
+    throw new ApiError('Stream ended before response completed', 502, { code: 'STREAM_TRUNCATED' })
   }
   return finalPayload
 }
@@ -1623,40 +1669,73 @@ export async function sendConversationMessageStreamApi(
     onInit?: (init: StreamMessageInitEvent) => void
   },
 ): Promise<ConversationMessageTurnResponse> {
-  const res = await fetch(
-    `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/stream`,
-    {
-      method: 'POST',
-      signal: options?.signal,
-      headers: {
-        ...buildRuntimeHeaders(idToken, {
-          json: true,
-          byokKey: payload.byokKey,
-          serpKey: payload.serpKey,
-        }),
-        Accept: 'text/event-stream',
-      },
-      body: JSON.stringify({
-        query: payload.query,
-        excluded_doc_uuids: payload.excluded_doc_uuids,
-        k_chunks: payload.k_chunks ?? 8,
-        k_nodes: payload.k_nodes ?? 5,
-        search_mode: payload.search_mode ?? 'hybrid',
-        use_graph: payload.use_graph ?? true,
-        use_tools: payload.use_tools ?? true,
-        mode: payload.mode,
-        model: payload.model,
-        effort: payload.effort ?? 'medium',
-        research_mode: payload.research_mode ?? 'quick',
-        history: payload.history,
-        search_limits: payload.search_limits,
-        ephemeral_attachments: payload.ephemeral_attachments,
-        attached_doc_names: payload.attached_doc_names,
-      }),
-    },
-  )
+  const captured = { messageUuid: null as string | null }
+  const handleInit = (init: StreamMessageInitEvent) => {
+    if (init.message_uuid) {
+      captured.messageUuid = init.message_uuid
+    }
+    options?.onInit?.(init)
+  }
 
-  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
+  try {
+    const res = await apiFetch(
+      `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/stream`,
+      idToken,
+      {
+        method: 'POST',
+        signal: options?.signal,
+        json: true,
+        byokKey: payload.byokKey,
+        serpKey: payload.serpKey,
+        extraHeaders: { Accept: 'text/event-stream' },
+        retryNetwork: false,
+        body: JSON.stringify({
+          query: payload.query,
+          excluded_doc_uuids: payload.excluded_doc_uuids,
+          k_chunks: payload.k_chunks ?? 8,
+          k_nodes: payload.k_nodes ?? 5,
+          search_mode: payload.search_mode ?? 'hybrid',
+          use_graph: payload.use_graph ?? true,
+          use_tools: payload.use_tools ?? true,
+          mode: payload.mode,
+          model: payload.model,
+          effort: payload.effort ?? 'medium',
+          research_mode: payload.research_mode ?? 'quick',
+          history: payload.history,
+          search_limits: payload.search_limits,
+          ephemeral_attachments: payload.ephemeral_attachments,
+          attached_doc_names: payload.attached_doc_names,
+        }),
+      },
+    )
+
+    return await consumeChatSseResponse(res, onTraceStep, handleInit)
+  } catch (err) {
+    const resumeMsgId = captured.messageUuid
+    if (!resumeMsgId || !isResumableStreamDropError(err)) {
+      throw err
+    }
+    let lastErr: unknown = err
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await sleepWithAbort(Math.min(2000, 500 * attempt), options?.signal)
+      try {
+        return await resumeConversationMessageStreamApi(
+          idToken,
+          projectUuid,
+          convoUuid,
+          resumeMsgId,
+          onTraceStep,
+          { signal: options?.signal, onInit: handleInit },
+        )
+      } catch (resumeErr) {
+        if (!isResumableStreamDropError(resumeErr)) {
+          throw resumeErr
+        }
+        lastErr = resumeErr
+      }
+    }
+    throw lastErr
+  }
 }
 
 export async function resumeConversationMessageStreamApi(
@@ -1670,15 +1749,14 @@ export async function resumeConversationMessageStreamApi(
     onInit?: (init: StreamMessageInitEvent) => void
   },
 ): Promise<ConversationMessageTurnResponse> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${API_BASE_URL}/projects/${projectUuid}/conversations/${convoUuid}/messages/${messageUuid}/stream`,
+    idToken,
     {
       method: 'GET',
       signal: options?.signal,
-      headers: {
-        ...buildRuntimeHeaders(idToken),
-        Accept: 'text/event-stream',
-      },
+      extraHeaders: { Accept: 'text/event-stream' },
+      retryNetwork: true,
     },
   )
   return consumeChatSseResponse(res, onTraceStep, options?.onInit)
@@ -2626,6 +2704,7 @@ export interface CanvasTurnDonePayload {
   answer: string
   phase: CanvasPhase
   active_board_uuid: string | null
+  boards?: CanvasBoardRecord[]
   state: CanvasSessionPayload['state']
   cards: CanvasCard[]
   patches: SemanticBoardPatch[]
@@ -2634,7 +2713,16 @@ export interface CanvasTurnDonePayload {
     synced_nodes: Array<{ node_uuid: string; name: string; type: string; layer: string; status: string }>
     synced_edges: Array<{ edge_uuid: string; type: string }>
     total_nodes: number
+    pending_nodes?: number
+    pending_edges?: number
   }
+  web_sources?: Array<{
+    id: string
+    type: string
+    title: string
+    url?: string
+    excerpt?: string
+  }>
   metrics?: {
     llm_calls: number
     input_tokens: number
@@ -2644,6 +2732,7 @@ export interface CanvasTurnDonePayload {
 
 export interface CanvasStreamHandlers {
   signal?: AbortSignal
+  onReconnect?: (attempt: number) => void
   onInit?: (payload: {
     turn_id?: string
     session_uuid?: string
@@ -2661,6 +2750,7 @@ export interface CanvasStreamHandlers {
   onChecklistUpdated?: (features: FeatureItem[]) => void
   onQuestions?: (questions: DiscoveryQuestion[]) => void
   onGraphSynced?: (info: { total_nodes: number; synced_nodes: unknown[] }) => void
+  onGraphPending?: (info: { pending_nodes: number; pending_edges: number; total_nodes: number }) => void
   onToken?: (delta: string) => void
   onCancelled?: (message: string) => void
 }
@@ -2719,6 +2809,10 @@ async function readCanvasSseStream(
       handlers.onQuestions?.(parsed.questions as DiscoveryQuestion[])
     } else if (eventName === 'graph_synced') {
       handlers.onGraphSynced?.(parsed as { total_nodes: number; synced_nodes: unknown[] })
+    } else if (eventName === 'graph_pending') {
+      handlers.onGraphPending?.(
+        parsed as { pending_nodes: number; pending_edges: number; total_nodes: number },
+      )
     } else if (eventName === 'token' && typeof parsed.delta === 'string') {
       handlers.onToken?.(parsed.delta)
     } else if (eventName === 'done') {
@@ -2762,9 +2856,75 @@ async function readCanvasSseStream(
     return null
   }
   if (!donePayload) {
-    throw new ApiError('Discovery stream ended before completion', 502)
+    throw new ApiError('Discovery stream ended before completion', 502, {
+      code: 'STREAM_TRUNCATED',
+    })
   }
   return donePayload
+}
+
+async function pollCanvasTurnUntilFinished(
+  idToken: string,
+  projectUuid: string,
+  turnId: string,
+  handlers: CanvasStreamHandlers,
+): Promise<CanvasTurnDonePayload | null> {
+  const maxPolls = 48 // ~2 minutes at 2.5s interval
+  for (let poll = 0; poll < maxPolls; poll += 1) {
+    await sleepWithAbort(2500, handlers.signal)
+    let snap: CanvasSessionPayload
+    try {
+      snap = await getProjectCanvasApi(idToken, projectUuid)
+    } catch (pollErr) {
+      if (isAbortError(pollErr)) throw pollErr
+      if (isResumableStreamDropError(pollErr)) continue
+      throw pollErr
+    }
+    const msg = snap.messages.find((m) => m.message_uuid === turnId)
+    if (!msg) {
+      if (!snap.active_turn_id) {
+        throw new ApiError('Discovery turn could not be found after reconnect. Please retry.', 503)
+      }
+      continue
+    }
+    if (msg.status === 'cancelled') {
+      handlers.onCancelled?.(msg.error || 'Response stopped by user.')
+      return null
+    }
+    if (msg.status === 'failed') {
+      throw new ApiError(msg.error || 'Discovery canvas turn failed.', 500)
+    }
+    if (msg.status === 'answered') {
+      return {
+        session_uuid: snap.session_uuid,
+        project_uuid: snap.project_uuid,
+        project_name: snap.project_name,
+        ai_message_uuid: turnId,
+        answer: msg.content || '',
+        phase: snap.phase,
+        active_board_uuid: snap.active_board_uuid,
+        boards: snap.boards,
+        state: snap.state,
+        cards: [],
+        patches: [],
+        questions: snap.state.pending_questions || [],
+        graph_sync: {
+          synced_nodes: [],
+          synced_edges: [],
+          total_nodes: snap.graph_node_count,
+        },
+        metrics: {
+          llm_calls: 1,
+          input_tokens: msg.input_tokens || 0,
+          output_tokens: msg.output_tokens || 0,
+        },
+      }
+    }
+  }
+  throw new ApiError(
+    'Connection dropped while waiting for the canvas turn to finish. Refresh to check the latest result.',
+    503,
+  )
 }
 
 export async function streamCanvasTurnApi(
@@ -2795,21 +2955,61 @@ export async function streamCanvasTurnApi(
   handlers: CanvasStreamHandlers,
 ): Promise<CanvasTurnDonePayload | null> {
   const { byokKey, serpKey, ...bodyPayload } = payload
-  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/turns/stream`, idToken, {
-    method: 'POST',
-    signal: handlers.signal,
-    json: true,
-    byokKey,
-    serpKey,
-    extraHeaders: { Accept: 'text/event-stream' },
-    body: JSON.stringify(bodyPayload),
-    retryNetwork: false,
-  })
-
-  if (!res.ok) {
-    await readApiResponse<never>(res, 'Failed to stream discovery canvas turn')
+  const captured = { turnId: null as string | null }
+  const wrappedHandlers: CanvasStreamHandlers = {
+    ...handlers,
+    onInit(init) {
+      if (init.turn_id || init.ai_message_uuid) {
+        captured.turnId = init.turn_id || init.ai_message_uuid || null
+      }
+      handlers.onInit?.(init)
+    },
   }
-  return readCanvasSseStream(res, handlers)
+
+  try {
+    const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/turns/stream`, idToken, {
+      method: 'POST',
+      signal: handlers.signal,
+      json: true,
+      byokKey,
+      serpKey,
+      extraHeaders: { Accept: 'text/event-stream' },
+      body: JSON.stringify(bodyPayload),
+      retryNetwork: false,
+    })
+
+    if (!res.ok) {
+      await readApiResponse<never>(res, 'Failed to stream discovery canvas turn')
+    }
+    return await readCanvasSseStream(res, wrappedHandlers)
+  } catch (err) {
+    if (!isResumableStreamDropError(err)) {
+      throw err
+    }
+
+    let resumeTurnId: string | null = captured.turnId
+    if (!resumeTurnId) {
+      // Stream dropped before `init` arrived: check whether the backend already accepted the turn
+      await sleepWithAbort(1200, handlers.signal)
+      try {
+        const snap = await getProjectCanvasApi(idToken, projectUuid)
+        if (snap.active_turn_id) {
+          resumeTurnId = snap.active_turn_id
+        }
+      } catch (probeErr) {
+        if (isAbortError(probeErr)) throw probeErr
+      }
+    }
+
+    if (resumeTurnId) {
+      handlers.onReconnect?.(1)
+      return await resumeCanvasTurnStreamApi(idToken, projectUuid, resumeTurnId, wrappedHandlers)
+    }
+    throw new ApiError(
+      'Connection dropped before the canvas turn could start. Please try again.',
+      503,
+    )
+  }
 }
 
 export async function resumeCanvasTurnStreamApi(
@@ -2818,20 +3018,34 @@ export async function resumeCanvasTurnStreamApi(
   turnId: string,
   handlers: CanvasStreamHandlers,
 ): Promise<CanvasTurnDonePayload | null> {
-  const res = await apiFetch(
-    `${API_BASE_URL}/projects/${projectUuid}/canvas/turns/${turnId}/stream`,
-    idToken,
-    {
-      method: 'GET',
-      signal: handlers.signal,
-      extraHeaders: { Accept: 'text/event-stream' },
-      retryNetwork: true,
-    },
-  )
-  if (!res.ok) {
-    await readApiResponse<never>(res, 'Failed to reconnect to discovery canvas turn')
+  const maxReconnectAttempts = 6
+  for (let attempt = 0; attempt < maxReconnectAttempts; attempt += 1) {
+    if (attempt > 0) {
+      await sleepWithAbort(Math.min(2500, 600 * attempt), handlers.signal)
+      handlers.onReconnect?.(attempt + 1)
+    }
+    try {
+      const res = await apiFetch(
+        `${API_BASE_URL}/projects/${projectUuid}/canvas/turns/${turnId}/stream`,
+        idToken,
+        {
+          method: 'GET',
+          signal: handlers.signal,
+          extraHeaders: { Accept: 'text/event-stream' },
+          retryNetwork: true,
+        },
+      )
+      if (!res.ok) {
+        await readApiResponse<never>(res, 'Failed to reconnect to discovery canvas turn')
+      }
+      return await readCanvasSseStream(res, handlers)
+    } catch (err) {
+      if (!isResumableStreamDropError(err)) {
+        throw err
+      }
+    }
   }
-  return readCanvasSseStream(res, handlers)
+  return await pollCanvasTurnUntilFinished(idToken, projectUuid, turnId, handlers)
 }
 
 export async function cancelCanvasTurnApi(
@@ -2874,6 +3088,89 @@ export async function deleteGraphNodeApi(
     headers: buildRuntimeHeaders(idToken),
   })
   return readApiResponse(res, 'Failed to delete graph node')
+}
+
+export interface CanvasGraphSyncResponse {
+  synced_nodes: Array<{ node_uuid: string; name: string; type: string; layer: string; status: string }>
+  synced_edges: Array<{ edge_uuid: string; type: string }>
+  total_nodes: number
+  pending_nodes: number
+  pending_edges: number
+  warnings?: string[]
+}
+
+export async function syncCanvasGraphApi(
+  idToken: string,
+  projectUuid: string,
+): Promise<CanvasGraphSyncResponse> {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/canvas/sync-graph`, idToken, {
+    method: 'POST',
+    retryNetwork: false,
+  })
+  return readApiResponse<CanvasGraphSyncResponse>(res, 'Failed to update Knowledge Graph from canvas')
+}
+
+export interface GraphProposalRecord {
+  proposal_uuid: string
+  project_uuid: string
+  source_kind: string
+  source_ref: string
+  title: string
+  summary: string
+  payload: Record<string, unknown>
+  status: 'pending' | 'approved' | 'dismissed'
+  created_at?: string | null
+  reviewed_at?: string | null
+}
+
+export async function fetchGraphProposalsApi(
+  idToken: string,
+  projectUuid: string,
+  status: 'pending' | 'approved' | 'dismissed' | 'all' = 'pending',
+): Promise<{ project_uuid: string; proposals: GraphProposalRecord[]; count: number }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/graph/proposals?status=${encodeURIComponent(status)}`,
+    idToken,
+    { method: 'GET' },
+  )
+  return readApiResponse(res, 'Failed to load graph proposals')
+}
+
+export async function resolveGraphProposalApi(
+  idToken: string,
+  projectUuid: string,
+  proposalUuid: string,
+  decision: 'approve' | 'dismiss',
+): Promise<{ proposal: GraphProposalRecord; commit_result?: Record<string, unknown> | null; already_resolved: boolean }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/graph/proposals/${proposalUuid}/resolve`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      body: JSON.stringify({ decision }),
+      retryNetwork: false,
+    },
+  )
+  return readApiResponse(res, 'Failed to resolve graph proposal')
+}
+
+export async function triggerGraphGardenApi(
+  idToken: string,
+  projectUuid: string,
+  options?: { dry_run?: boolean; force?: boolean; inline?: boolean },
+): Promise<Record<string, unknown>> {
+  const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/graph/garden`, idToken, {
+    method: 'POST',
+    json: true,
+    body: JSON.stringify({
+      dry_run: options?.dry_run ?? null,
+      force: options?.force ?? false,
+      inline: options?.inline ?? false,
+    }),
+    retryNetwork: false,
+  })
+  return readApiResponse(res, 'Failed to trigger graph gardening sweep')
 }
 
 

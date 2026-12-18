@@ -208,6 +208,8 @@ async def sync_canvas_graph_updates(
     p_str = str(project_uuid)
     ref = f"canvas:{session_uuid}:msg:{message_uuid or 'turn'}"
     existing_exact, existing_canon = await _load_existing_node_map(session, project_uuid=p_str)
+    if isinstance(session, AsyncSession):
+        await session.commit()
     name_to_uuid: dict[str, str] = dict(existing_exact)
     canon_to_uuid: dict[str, str] = dict(existing_canon)
     synced_nodes: list[dict[str, Any]] = []

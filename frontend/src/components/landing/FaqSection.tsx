@@ -51,7 +51,7 @@ export function FaqSection(): React.ReactElement {
                 Frequently asked questions
               </h2>
               <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground sm:text-base">
-                How ingestion, source-scoped citations, human-approved decision graphs, and team quotas work.
+                How Discovery Canvas, source-scoped citations, 2D/3D decision graphs, Deep Research, Agent Vaults, and BYOK quotas work.
               </p>
               <LastUpdatedBadge date={FAQ_LAST_UPDATED} label="Docs updated" />
             </div>

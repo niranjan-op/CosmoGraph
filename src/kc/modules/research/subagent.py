@@ -43,8 +43,8 @@ from src.kc.modules.research.schema import (
 
 SUBMIT_FINDINGS_TOOL = "submit_findings"
 
-_NON_GRAPH_TOOL_NAMES = frozenset({"search", "web_search", "web_fetch", "create_document", "tree_of_thoughts"})
-_FORBIDDEN_SUBAGENT_TOOLS = frozenset({"create_document", "tree_of_thoughts"})
+_NON_GRAPH_TOOL_NAMES = frozenset({"search", "web_search", "web_fetch", "create_document", "tree_of_thoughts", "propose_graph_update"})
+_FORBIDDEN_SUBAGENT_TOOLS = frozenset({"create_document", "tree_of_thoughts", "propose_graph_update"})
 
 
 def _make_submit_findings_tool() -> StructuredTool:

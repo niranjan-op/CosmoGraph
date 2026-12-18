@@ -666,6 +666,23 @@ async def add_artifact_to_knowledge_base(
             )
 
     invalidate_allowed_nodes_cache(str(project_uuid))
+    if isinstance(session, AsyncSession):
+        try:
+            from src.kc.modules.graph.curation import curate_from_artifact
+
+            async with session.begin_nested():
+                await curate_from_artifact(
+                    session,
+                    project_uuid=str(project_uuid),
+                    artifact_uuid=str(artifact_uuid),
+                    version=ver_num,
+                    title=title,
+                    artifact_type=art_type,
+                    content=content,
+                    user_uuid=str(user_uuid),
+                )
+        except Exception as cur_exc:  # noqa: BLE001
+            logger.debug("Artifact graph curation skipped (%s): %s", artifact_uuid, scrub_secrets(str(cur_exc)))
     created_at_val = doc_row.get("created_at")
     return {
         "doc_uuid": doc_uuid_str,

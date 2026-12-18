@@ -23,6 +23,7 @@ import { useAuth } from '../../lib/auth'
 const NAV_LINKS = [
   { href: '#pipeline', label: 'How it works' },
   { href: '#intelligence', label: 'Meet Rustin' },
+  { href: '#vault', label: 'Agent Vault' },
   { href: '#walkthrough', label: 'Tutorial' },
   { href: '#deep-research', label: 'Deep Research' },
   { href: '#faq', label: 'FAQ' },
@@ -174,7 +175,7 @@ export function Navbar({
                   <span>CosmoGraph</span>
                 </SheetTitle>
                 <SheetDescription className="text-xs text-muted-foreground">
-                  Cited project knowledge base and human-approved decision graph.
+                  Discovery Canvas, cited knowledge base, 2D/3D decision graph, and agent-ready vaults.
                 </SheetDescription>
               </SheetHeader>
               <Separator className="bg-border/70" />

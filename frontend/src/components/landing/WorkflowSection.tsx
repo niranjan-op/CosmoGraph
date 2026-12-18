@@ -4,6 +4,8 @@ import {
   Database,
   FolderPlus,
   MessageSquare,
+  PackageOpen,
+  PenTool,
   ReceiptText,
   Share2,
 } from 'lucide-react'
@@ -60,16 +62,23 @@ function ExcelLogo(): React.ReactElement {
   )
 }
 
-function GithubOfficialLogo(): React.ReactElement {
+function VaultZipLogo(): React.ReactElement {
   return (
-    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="GitHub">
-      <rect width="32" height="32" rx="7" fill="#24292F" />
+    <svg className="size-7 shrink-0 drop-shadow-sm" viewBox="0 0 32 32" fill="none" aria-label="Markdown & Project Vaults">
+      <rect width="32" height="32" rx="7" fill="url(#wfVaultGrad)" />
       <path
-        fillRule="evenodd"
-        clipRule="evenodd"
-        d="M16 7C11.03 7 7 11.03 7 16c0 3.98 2.58 7.35 6.16 8.54.45.08.62-.2.62-.43v-1.68c-2.5.54-3.03-1.07-3.03-1.07-.41-1.04-1-1.32-1-1.32-.82-.56.06-.55.06-.55.9.06 1.38.93 1.38.93.8 1.38 2.1.98 2.62.75.08-.58.31-.98.57-1.2-2-.23-4.1-1-4.1-4.45 0-.98.35-1.79.93-2.42-.09-.23-.4-1.15.09-2.39 0 0 .76-.24 2.48.92a8.6 8.6 0 0 1 4.52 0c1.72-1.16 2.48-.92 2.48-.92.49 1.24.18 2.16.09 2.39.58.63.93 1.44.93 2.42 0 3.46-2.1 4.22-4.11 4.44.32.28.61.83.61 1.67v2.48c0 .24.16.52.62.43A9.01 9.01 0 0 0 25 16c0-4.97-4.03-9-9-9z"
-        fill="#FFFFFF"
+        d="M9 11.5L16 8l7 3.5v9L16 24l-7-3.5v-9z"
+        stroke="#FFFFFF"
+        strokeWidth="1.9"
+        strokeLinejoin="round"
       />
+      <path d="M9 11.5L16 15l7-3.5M16 15v9" stroke="#FFFFFF" strokeWidth="1.8" strokeLinejoin="round" />
+      <defs>
+        <linearGradient id="wfVaultGrad" x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#6366f1" />
+          <stop offset="1" stopColor="#8b3dff" />
+        </linearGradient>
+      </defs>
     </svg>
   )
 }
@@ -102,24 +111,24 @@ interface PromptChipItem {
 
 const ASK_CHIPS: PromptChipItem[] = [
   {
-    id: 'tried',
-    label: 'What’s been tried?',
-    citations: ['paper.pdf · p.4', 'notes.md · L18'],
+    id: 'canvas',
+    label: 'Design my architecture',
+    citations: ['canvas/arch.md', 'DEC-01 · agreed'],
   },
   {
     id: 'contradicts',
     label: 'What contradicts me?',
-    citations: ['slides.pptx · #7', 'data.xlsx · R14'],
+    citations: ['spec.pdf · p.4', 'CON-02 · flagged'],
   },
   {
-    id: 'missing',
-    label: 'What am I missing?',
-    citations: ['draft.txt · p.2', 'repo · README'],
+    id: 'research',
+    label: 'Run Deep Research',
+    citations: ['plan DAG · 4 tasks', 'report.pdf'],
   },
   {
-    id: 'plan',
-    label: 'Turn this into a plan',
-    citations: ['spec.docx · p.6', 'metrics.csv · T2'],
+    id: 'vault',
+    label: 'Export Agent Vault',
+    citations: ['kc.vault.v1 · .zip', 'AGENTS.md'],
   },
 ]
 
@@ -149,7 +158,7 @@ export function WorkflowSection(): React.ReactElement {
             How It Works
           </Badge>
           <h2 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            From scattered files to cited answers.
+            From blank canvas and scattered files to cited answers &amp; agent vaults.
           </h2>
         </div>
 
@@ -164,14 +173,19 @@ export function WorkflowSection(): React.ReactElement {
                 ref={step1Ref}
                 className="flex flex-col items-center rounded-2xl border border-border bg-card/95 p-5 text-center backdrop-blur-xl shadow-xl"
               >
-                <div className="flex size-16 items-center justify-center rounded-2xl border border-border bg-muted/60 text-foreground">
-                  <FolderPlus size={36} strokeWidth={1.6} />
+                <div className="flex items-center gap-2">
+                  <div className="flex size-12 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <FolderPlus size={24} strokeWidth={1.6} />
+                  </div>
+                  <div className="flex size-12 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
+                    <PenTool size={24} strokeWidth={1.6} />
+                  </div>
                 </div>
                 <h3 className="mt-4 text-lg font-semibold text-foreground">
-                  Start a project
+                  Start or sketch
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Name what you&apos;re trying to figure out
+                  Open a workspace or co-draw on Discovery Canvas
                 </p>
               </div>
               <div
@@ -217,13 +231,13 @@ export function WorkflowSection(): React.ReactElement {
                     <ExcelLogo />
                   </span>
                   <span
-                    title="GitHub Repositories"
+                    title="Import CosmoGraph, Claude, or Obsidian Vault (.zip)"
                     className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
                   >
-                    <GithubOfficialLogo />
+                    <VaultZipLogo />
                   </span>
                   <span
-                    title="Web Links & Notes (.md, .txt, URLs)"
+                    title="Diagrams, Notes & Web (.md, .png, .html)"
                     className="flex size-12 items-center justify-center rounded-xl border border-border/80 bg-muted/40 transition-transform hover:scale-105 shadow-xs"
                   >
                     <WebLinkLogo />
@@ -231,13 +245,13 @@ export function WorkflowSection(): React.ReactElement {
                 </div>
 
                 <h3 className="mt-4 text-lg font-semibold text-foreground">
-                  Bring your sources
+                  Bring sources &amp; vaults
                 </h3>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  Papers, repos, docs, anything
+                  Docs, diagrams, or Markdown vaults
                 </p>
                 <p className="mt-2 rounded-lg border border-border bg-muted/50 px-3 py-1.5 text-xs font-medium text-foreground/80">
-                  .pdf · .docx · .pptx · .xlsx · .csv · .md · .txt
+                  .pdf · .docx · .pptx · .xlsx · .md · .png · .zip
                 </p>
               </div>
               <div
@@ -269,25 +283,25 @@ export function WorkflowSection(): React.ReactElement {
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
-                      Knowledge Graph
+                      2D/3D Knowledge Graph
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Maps concepts into a graph
+                      Maps Why &amp; What entities, Timelapse &amp; Lint
                     </p>
                   </div>
                 </div>
 
-                {/* Section B: Semantic Search (Enlarged Memory Logo) */}
+                {/* Section B: Hybrid Search (Enlarged Memory Logo) */}
                 <div className="flex items-center gap-4 rounded-xl border border-border bg-muted/40 p-3.5">
                   <div className="flex size-16 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
                     <Database size={40} strokeWidth={1.5} />
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
-                      Semantic Search
+                      Hybrid Search
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Indexes every passage for retrieval
+                      Local vectors + BM25 on every passage
                     </p>
                   </div>
                 </div>
@@ -357,21 +371,25 @@ export function WorkflowSection(): React.ReactElement {
                 <ArrowDown className="size-4" />
               </div>
 
-              {/* Box 5: Get answers with citations */}
+              {/* Box 5: Cited Answers, Reports & Agent Vaults */}
               <div
                 ref={citationsBoxRef}
                 className="rounded-2xl border border-border bg-card/95 p-5 backdrop-blur-xl shadow-xl"
               >
                 <div className="flex items-center gap-3.5">
                   <div className="flex size-14 shrink-0 items-center justify-center rounded-xl border border-border bg-muted/60 text-foreground">
-                    <ReceiptText size={32} strokeWidth={1.6} />
+                    {activeChip.id === 'vault' ? (
+                      <PackageOpen size={30} strokeWidth={1.6} />
+                    ) : (
+                      <ReceiptText size={30} strokeWidth={1.6} />
+                    )}
                   </div>
                   <div>
                     <h3 className="text-lg font-semibold text-foreground">
-                      Get answers with citations
+                      Cited answers &amp; exports
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Every claim links back to its source
+                      Verify on the page · Export PDF, DOCX, or Vault
                     </p>
                   </div>
                 </div>

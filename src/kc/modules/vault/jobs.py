@@ -151,6 +151,7 @@ async def _execute_vault_export(
             "artifact_count": stats.get("artifact_count", 0),
             "research_count": stats.get("research_count", 0),
             "conversation_count": stats.get("conversation_count", 0),
+            "canvas_board_count": stats.get("canvas_board_count", 0),
         },
         "warnings": warnings,
     }

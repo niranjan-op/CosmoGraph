@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
-import { GitBranchIcon, RefreshCwIcon, Trash2Icon } from 'lucide-react'
+import { CheckIcon, GitBranchIcon, RefreshCwIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { GraphLoader } from '../shared/GraphLoader'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -36,9 +36,12 @@ import {
 } from '../ui/sheet'
 import {
   deleteGraphNodeApi,
+  fetchGraphProposalsApi,
   fetchProjectGraphApi,
   getEffectiveIdToken,
+  resolveGraphProposalApi,
   updateGraphNodeApi,
+  type GraphProposalRecord,
   type ProjectGraphNodeRecord,
 } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
@@ -49,6 +52,9 @@ export interface CapturedKnowledgeDrawerProps {
   projectUuid: string
   canEdit: boolean
   theme: 'light' | 'dark'
+  pendingGraphCount?: number
+  syncingGraph?: boolean
+  onSyncGraph?: () => Promise<void> | void
   onGraphCountChange?: (count: number) => void
 }
 
@@ -60,13 +66,18 @@ export function CapturedKnowledgeDrawer({
   projectUuid,
   canEdit,
   theme,
+  pendingGraphCount = 0,
+  syncingGraph = false,
+  onSyncGraph,
   onGraphCountChange,
 }: CapturedKnowledgeDrawerProps): React.ReactElement {
   const { user } = useAuth()
   const [nodes, setNodes] = useState<ProjectGraphNodeRecord[]>([])
+  const [proposals, setProposals] = useState<GraphProposalRecord[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null)
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null)
 
   const loadGraph = useCallback(async () => {
     if (!projectUuid) return
@@ -74,8 +85,16 @@ export function CapturedKnowledgeDrawer({
     setError(null)
     try {
       const token = getEffectiveIdToken(user?.idToken)
-      const data = await fetchProjectGraphApi(token, projectUuid)
+      const [data, propRes] = await Promise.all([
+        fetchProjectGraphApi(token, projectUuid),
+        fetchGraphProposalsApi(token, projectUuid, 'pending').catch(() => ({
+          project_uuid: projectUuid,
+          proposals: [],
+          count: 0,
+        })),
+      ])
       setNodes(data.nodes || [])
+      setProposals(propRes.proposals || [])
       onGraphCountChange?.(data.total_nodes ?? (data.nodes || []).length)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load captured knowledge')
@@ -83,6 +102,26 @@ export function CapturedKnowledgeDrawer({
       setLoading(false)
     }
   }, [onGraphCountChange, projectUuid, user])
+
+  const handleResolveProposal = async (
+    proposalUuid: string,
+    decision: 'approve' | 'dismiss',
+  ): Promise<void> => {
+    setBusyProposalId(proposalUuid)
+    setError(null)
+    try {
+      const token = getEffectiveIdToken(user?.idToken)
+      await resolveGraphProposalApi(token, projectUuid, proposalUuid, decision)
+      setProposals((prev) => prev.filter((p) => p.proposal_uuid !== proposalUuid))
+      if (decision === 'approve') {
+        await loadGraph()
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to resolve proposal')
+    } finally {
+      setBusyProposalId(null)
+    }
+  }
 
   useEffect(() => {
     if (open) {
@@ -143,7 +182,7 @@ export function CapturedKnowledgeDrawer({
             </EmptyMedia>
             <EmptyTitle className="text-sm">None captured yet</EmptyTitle>
             <EmptyDescription className="text-xs">
-              Agreed requirements, decisions, and architecture nodes appear here automatically.
+              Click Update Graph whenever you want to commit canvas decisions and architecture nodes.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -230,19 +269,46 @@ export function CapturedKnowledgeDrawer({
               <GitBranchIcon className="size-4 text-primary" aria-hidden="true" />
               <span>Captured Knowledge</span>
             </SheetTitle>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => void loadGraph()}
-              disabled={loading}
-              aria-label="Refresh captured knowledge"
-            >
-              <RefreshCwIcon />
-            </Button>
+            <div className="flex items-center gap-1">
+              {canEdit && onSyncGraph && (
+                <Button
+                  type="button"
+                  variant={pendingGraphCount > 0 ? 'default' : 'outline'}
+                  size="xs"
+                  disabled={syncingGraph}
+                  onClick={async () => {
+                    await onSyncGraph()
+                    await loadGraph()
+                  }}
+                  data-testid="kc-drawer-sync-graph-btn"
+                >
+                  <RefreshCwIcon
+                    data-icon="inline-start"
+                    className={syncingGraph ? 'animate-spin' : undefined}
+                  />
+                  <span>
+                    {syncingGraph
+                      ? 'Updating…'
+                      : pendingGraphCount > 0
+                        ? `Update Graph (+${pendingGraphCount})`
+                        : 'Update Graph'}
+                  </span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => void loadGraph()}
+                disabled={loading}
+                aria-label="Refresh captured knowledge"
+              >
+                <RefreshCwIcon />
+              </Button>
+            </div>
           </div>
           <SheetDescription>
-            Automatically recorded into your project&apos;s Knowledge Graph and Vault.
+            Updated on demand when you click Update Graph or approve queued proposals.
           </SheetDescription>
         </SheetHeader>
 
@@ -273,6 +339,62 @@ export function CapturedKnowledgeDrawer({
             </div>
           ) : (
             <>
+              {proposals.length > 0 && (
+                <>
+                  <section className="flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
+                        Pending Proposals
+                      </h3>
+                      <Badge variant="secondary" className="font-mono tabular-nums">
+                        {proposals.length}
+                      </Badge>
+                    </div>
+                    <div className="flex flex-col gap-2">
+                      {proposals.map((prop) => (
+                        <Card key={prop.proposal_uuid} size="sm">
+                          <CardHeader>
+                            <CardTitle className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <Badge variant="outline">{prop.source_kind}</Badge>
+                              <span>{prop.title}</span>
+                            </CardTitle>
+                            {prop.summary && (
+                              <CardDescription className="text-xs leading-relaxed">
+                                {prop.summary}
+                              </CardDescription>
+                            )}
+                          </CardHeader>
+                          {canEdit && (
+                            <CardFooter className="justify-end gap-1.5">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                disabled={busyProposalId === prop.proposal_uuid}
+                                onClick={() => void handleResolveProposal(prop.proposal_uuid, 'dismiss')}
+                              >
+                                <XIcon data-icon="inline-start" />
+                                Dismiss
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="default"
+                                size="xs"
+                                disabled={busyProposalId === prop.proposal_uuid}
+                                onClick={() => void handleResolveProposal(prop.proposal_uuid, 'approve')}
+                              >
+                                <CheckIcon data-icon="inline-start" />
+                                Approve
+                              </Button>
+                            </CardFooter>
+                          )}
+                        </Card>
+                      ))}
+                    </div>
+                  </section>
+                  <Separator />
+                </>
+              )}
               {renderGroup('Why Layer — Decisions & Requirements', whyNodes)}
               <Separator />
               {renderGroup('What Layer — Modules & Infrastructure', whatNodes)}

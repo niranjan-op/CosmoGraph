@@ -12,30 +12,30 @@ interface WalkthroughStep {
 const WALKTHROUGH_STEPS: WalkthroughStep[] = [
   {
     id: 'create-projects',
-    title: 'Create new projects',
+    title: 'Create a project or open Discovery Canvas',
     description:
-      'Spin up a dedicated workspace for each paper, course, or team initiative with isolated files and conversations.',
+      'Spin up a dedicated workspace with isolated files, 2D/3D decision graphs, and Discovery Canvas boards—or start directly from a blank idea.',
     imageSrc: '/screenshots/step-create-project.png',
     imageAlt:
-      'CosmoGraph Project Workspaces dashboard showing active projects and the New Project Workspace button',
+      'CosmoGraph Project Workspaces dashboard showing active projects and workspace controls',
   },
   {
     id: 'upload-files',
-    title: 'Upload your files',
+    title: 'Upload sources or import a Markdown vault',
     description:
-      'Drop in PDFs, Word docs, spreadsheets, or notes and tick the exact sources you want Rustin to ground answers in.',
+      'Drop in PDFs, Word docs, slides, spreadsheets, diagrams, or a vault .zip—and tick the exact sources Rustin may read per thread.',
     imageSrc: '/screenshots/step-upload-files.png',
     imageAlt:
       'CosmoGraph workspace with Rustin ready and the Sources panel for uploading and ticking project documents',
   },
   {
     id: 'ask-insights',
-    title: 'Ask questions and get insights',
+    title: 'Get cited answers, graphs & exports',
     description:
-      'Ask across your ticked files and get structured answers with clickable page and paragraph citations you can verify.',
+      'Ask across your ticked sources for answers linked to exact pages and paragraphs, then export to PDF, DOCX, or an agent-ready kc.vault.v1 ZIP.',
     imageSrc: '/screenshots/step-ask-insights.png',
     imageAlt:
-      'CosmoGraph workspace displaying a cited answer with clickable page and paragraph references',
+      'CosmoGraph workspace displaying a cited answer with clickable page and paragraph references and export controls',
   },
 ]
 
@@ -248,12 +248,13 @@ export function ProductWalkthroughSection(): React.ReactElement {
           <div className="mx-auto max-w-4xl">
             <div className="mb-8 max-w-2xl text-left">
               <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
-                Deep research that reads your files and writes cited reports.
+                Resumable Deep Research swarms that write verified reports.
               </h2>
               <p className="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-base">
-                When a quick answer isn&apos;t enough, switch to Deep Research to
-                cross-check your selected documents, surface flaws or gaps, and
-                export structured Markdown reports with page-level proof.
+                When a quick answer isn&apos;t enough, launch Deep Research to
+                clarify scope, approve a validated task plan, dispatch parallel
+                specialist agents across your files and the web, and export
+                evidence-verified reports to Markdown, PDF, or Word.
               </p>
             </div>
 

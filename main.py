@@ -71,6 +71,7 @@ from src.kc.modules.canvas.service import (
     delete_board as delete_canvas_board,
     get_or_create_canvas_session,
     save_board_scene,
+    sync_canvas_session_to_graph,
 )
 from src.kc.modules.canvas.visual_review import review_and_repair_canvas_board
 from src.kc.modules.chat.agent import (
@@ -118,6 +119,16 @@ from src.kc.modules.exports import (
 from src.kc.modules.graph import analytics as graph_analytics
 from src.kc.modules.graph.aura import AuraUnavailableError
 from src.kc.modules.graph.conflicts import check_document_conflicts
+from src.kc.modules.graph.curation import (
+    curate_from_upload_conflicts,
+    list_pending_proposals,
+    resolve_pending_proposal,
+)
+from src.kc.modules.graph.garden import (
+    enqueue_due_garden_jobs,
+    get_graph_garden_status,
+    run_graph_garden_sweep,
+)
 from src.kc.modules.graph.gateway import delete_document_cascade
 from src.kc.modules.graph.proposals import (
     approve_graph_proposal,
@@ -1228,6 +1239,20 @@ async def document_conflicts(project_uuid: uuid.UUID, doc_uuid: uuid.UUID, user:
             project_uuid=str(project_uuid),
             doc_uuid=str(doc_uuid),
         )
+        if isinstance(session, AsyncSession) and res.get("conflicts"):
+            try:
+                async with session.begin_nested():
+                    proposal = await curate_from_upload_conflicts(
+                        session,
+                        project_uuid=str(project_uuid),
+                        doc_uuid=str(doc_uuid),
+                        conflicts=res["conflicts"],
+                        user_uuid=str(user["user_uuid"]),
+                    )
+                    if proposal:
+                        res["proposal_uuid"] = proposal["proposal_uuid"]
+            except Exception as cur_exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Conflict proposal persistence skipped: %s", cur_exc)
         await session.commit()
         return res
     except Exception as exc:  # noqa: BLE001
@@ -1919,8 +1944,7 @@ async def stream_conversation_message(
         _event_stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         },
     )
@@ -1962,8 +1986,7 @@ async def resume_conversation_message_stream(
             _live_stream(),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
+                "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
             },
         )
@@ -2031,8 +2054,7 @@ async def resume_conversation_message_stream(
         _db_fallback_stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         },
     )
@@ -2921,6 +2943,126 @@ async def approve_proposals(
     )
 
 
+@app.get("/projects/{project_uuid}/graph/proposals")
+async def list_graph_proposals_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+    status: Literal["pending", "approved", "dismissed", "all"] = "pending",
+    limit: int = 50,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    proposals = await list_pending_proposals(
+        session,
+        project_uuid=str(project_uuid),
+        status=status,
+        limit=limit,
+    )
+    return {"project_uuid": str(project_uuid), "proposals": proposals, "count": len(proposals)}
+
+
+class ResolveGraphProposalRequest(BaseModel):
+    decision: Literal["approve", "dismiss"]
+
+
+@app.post("/projects/{project_uuid}/graph/proposals/{proposal_uuid}/resolve")
+async def resolve_graph_proposal_route(
+    project_uuid: uuid.UUID,
+    proposal_uuid: uuid.UUID,
+    body: ResolveGraphProposalRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    try:
+        return await resolve_pending_proposal(
+            session,
+            project_uuid=str(project_uuid),
+            proposal_uuid=str(proposal_uuid),
+            user_uuid=str(user["user_uuid"]),
+            decision=body.decision,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+class TriggerGraphGardenRequest(BaseModel):
+    dry_run: bool | None = None
+    force: bool = False
+    inline: bool = False
+
+
+@app.get("/projects/{project_uuid}/graph/garden/status")
+async def get_graph_garden_status_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]))
+    return await get_graph_garden_status(session, project_uuid=str(project_uuid))
+
+
+@app.post("/projects/{project_uuid}/graph/garden")
+async def trigger_graph_garden_route(
+    project_uuid: uuid.UUID,
+    body: TriggerGraphGardenRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True)
+    try:
+        if body.inline or not _has_background_worker():
+            return await run_graph_garden_sweep(
+                session,
+                project_uuid=str(project_uuid),
+                dry_run=body.dry_run,
+                force=body.force,
+            )
+        job = await enqueue_job(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+            job_type="graph_garden",
+            payload={
+                "project_uuid": str(project_uuid),
+                "dry_run": body.dry_run,
+                "force": body.force,
+            },
+            idempotency_key=f"garden:manual:{project_uuid}:{uuid.uuid4().hex[:8]}",
+            priority=50,
+            max_attempts=2,
+        )
+        await session.commit()
+        trigger_worker()
+        return {"queued": True, "job_id": str(job.get("job_id") or "")}
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.post("/internal/cron/graph-garden")
+async def cron_enqueue_graph_garden_route(
+    session: DBSession,
+    x_garden_secret: str | None = Header(default=None, alias="X-Garden-Secret"),
+    x_cloudscheduler: str | None = Header(default=None, alias="X-CloudScheduler"),
+):
+    expected = (settings.garden_cron_secret or "").strip()
+    if expected:
+        if (x_garden_secret or "").strip() != expected:
+            raise HTTPException(status_code=403, detail="Invalid garden cron secret")
+    elif not x_cloudscheduler:
+        raise HTTPException(status_code=403, detail="Cloud Scheduler header or GARDEN_CRON_SECRET required")
+
+    enqueued = await enqueue_due_garden_jobs(session, dry_run=settings.garden_dry_run)
+    await session.commit()
+    if enqueued:
+        trigger_worker()
+    return {"enqueued": enqueued, "count": len(enqueued)}
+
+
 # ---------------------------------------------------------------------------
 # Versioned Artifacts (T099)
 # ---------------------------------------------------------------------------
@@ -3779,8 +3921,7 @@ async def stream_canvas_turn_route(
         _event_stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         },
     )
@@ -3810,16 +3951,19 @@ async def resume_canvas_turn_stream_route(
             _live_stream(),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
+                "Cache-Control": "no-cache, no-transform",
                 "X-Accel-Buffering": "no",
             },
         )
 
-    # DB fallback if turn already finished or container restarted
+    # DB fallback if turn already finished, is running on another replica, or container restarted
+    use_detached_poll = get_session not in app.dependency_overrides and hasattr(session, "execute")
     sess_payload = await get_or_create_canvas_session(
         session, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"])
     )
+    if use_detached_poll and hasattr(session, "close"):
+        await session.close()
+
     msg = next(
         (m for m in sess_payload.get("messages", []) if str(m.get("message_uuid")) == str(turn_id)),
         None,
@@ -3827,44 +3971,78 @@ async def resume_canvas_turn_stream_route(
     if msg is None:
         raise HTTPException(404, "Canvas turn not found")
 
+    def _build_done_payload(cur_sess: dict[str, Any], cur_msg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "session_uuid": cur_sess["session_uuid"],
+            "project_uuid": cur_sess["project_uuid"],
+            "project_name": cur_sess["project_name"],
+            "ai_message_uuid": str(turn_id),
+            "answer": str(cur_msg.get("content") or ""),
+            "phase": cur_sess["phase"],
+            "active_board_uuid": cur_sess["active_board_uuid"],
+            "boards": cur_sess.get("boards") or [],
+            "state": cur_sess["state"],
+            "cards": [],
+            "patches": [],
+            "questions": cur_sess["state"].get("pending_questions") or [],
+            "graph_sync": {"synced_nodes": [], "synced_edges": [], "total_nodes": cur_sess["graph_node_count"]},
+        }
+
     async def _db_fallback():
-        status = str(msg.get("status") or "")
-        if status == "cancelled":
-            yield _format_sse_frame(
-                "cancelled",
-                {"turn_id": str(turn_id), "message": msg.get("error") or "Response stopped by user."},
+        cur_sess = sess_payload
+        cur_msg = msg
+        # If the row is still streaming in DB (e.g. running on another replica or finishing commit),
+        # poll briefly with keepalives instead of emitting an empty premature `done`.
+        poll_attempts = 15 if use_detached_poll else 1
+        for attempt in range(poll_attempts):
+            status = str(cur_msg.get("status") or "")
+            if status == "cancelled":
+                yield _format_sse_frame(
+                    "cancelled",
+                    {"turn_id": str(turn_id), "message": cur_msg.get("error") or "Response stopped by user."},
+                )
+                return
+            if status == "failed":
+                yield _format_sse_frame(
+                    "error",
+                    {"status": 500, "detail": {"message": cur_msg.get("error") or "Canvas turn failed."}},
+                )
+                return
+            if status == "answered":
+                yield _format_sse_frame("done", _build_done_payload(cur_sess, cur_msg))
+                return
+            if attempt + 1 >= poll_attempts:
+                yield _format_sse_frame(
+                    "error",
+                    {
+                        "status": 503,
+                        "detail": {
+                            "code": "TURN_INTERRUPTED",
+                            "message": "The server restarted while generating this turn. Please retry.",
+                        },
+                    },
+                )
+                return
+            yield ": keepalive\n\n"
+            await asyncio.sleep(2.0)
+            async with SessionLocal() as poll_sess:
+                cur_sess = await get_or_create_canvas_session(
+                    poll_sess, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"])
+                )
+            matched = next(
+                (m for m in cur_sess.get("messages", []) if str(m.get("message_uuid")) == str(turn_id)),
+                None,
             )
-            return
-        if status == "failed":
-            yield _format_sse_frame(
-                "error",
-                {"status": 500, "detail": {"message": msg.get("error") or "Canvas turn failed."}},
-            )
-            return
-        yield _format_sse_frame(
-            "done",
-            {
-                "session_uuid": sess_payload["session_uuid"],
-                "project_uuid": sess_payload["project_uuid"],
-                "project_name": sess_payload["project_name"],
-                "ai_message_uuid": str(turn_id),
-                "answer": str(msg.get("content") or ""),
-                "phase": sess_payload["phase"],
-                "active_board_uuid": sess_payload["active_board_uuid"],
-                "state": sess_payload["state"],
-                "cards": [],
-                "patches": [],
-                "questions": sess_payload["state"].get("pending_questions") or [],
-                "graph_sync": {"synced_nodes": [], "synced_edges": [], "total_nodes": sess_payload["graph_node_count"]},
-            },
-        )
+            if matched is None:
+                yield _format_sse_frame("error", {"status": 404, "detail": "Canvas turn not found"})
+                return
+            cur_msg = matched
 
     return StreamingResponse(
         _db_fallback(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
         },
     )
@@ -3897,6 +4075,27 @@ async def cancel_canvas_turn_route(
         "turn_id": str(turn_id),
         "status": handle.status if handle is not None else "cancelled",
     }
+
+
+@app.post("/projects/{project_uuid}/canvas/sync-graph")
+async def sync_canvas_graph_route(
+    project_uuid: uuid.UUID,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await sync_canvas_session_to_graph(
+            session,
+            project_uuid=str(project_uuid),
+            user_uuid=str(user["user_uuid"]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
 
 
 @app.patch("/projects/{project_uuid}/graph/nodes/{node_uuid}")

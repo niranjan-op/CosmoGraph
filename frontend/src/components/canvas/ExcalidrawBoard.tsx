@@ -154,6 +154,40 @@ function getSavedLiveElements(board: CanvasBoardRecord): ExcalidrawLikeElement[]
   return savedLive.length > 0 ? normalizeForExcalidraw(normalizeAgentElementStyles(savedLive)) : []
 }
 
+function isSceneBehindSemanticIndex(
+  elements: readonly ExcalidrawLikeElement[],
+  semanticIndex: CanvasBoardRecord['semantic_index_json'] | null | undefined,
+): boolean {
+  const semNodes = semanticIndex?.nodes || []
+  if (semNodes.length === 0) return false
+  if (elements.length === 0) return true
+  const presentSemanticIds = new Set<string>()
+  for (const el of elements) {
+    if (el.isDeleted) continue
+    const cd = (el.customData || {}) as Record<string, unknown>
+    if (
+      cd.source === 'agent' &&
+      typeof cd.semanticId === 'string' &&
+      cd.semanticId &&
+      cd.kind !== 'label' &&
+      cd.kind !== 'edge' &&
+      cd.kind !== 'frame' &&
+      cd.kind !== 'decor'
+    ) {
+      presentSemanticIds.add(cd.semanticId)
+    } else if (
+      cd.source !== 'agent' &&
+      el.type !== 'freedraw' &&
+      el.type !== 'arrow' &&
+      el.type !== 'line' &&
+      !(el.type === 'text' && el.containerId)
+    ) {
+      presentSemanticIds.add(`user-${el.id.slice(0, 10)}`)
+    }
+  }
+  return semNodes.some((n) => !presentSemanticIds.has(n.id))
+}
+
 function extractSelectedQuotedElements(
   elements: readonly ExcalidrawLikeElement[],
   selectedIdsMap: Record<string, boolean> | undefined,
@@ -295,6 +329,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
 
     const scheduleAutosave = useCallback(
       (elements: ExcalidrawLikeElement[], appState: Record<string, unknown>) => {
+        if (agentUpdating) return
         if (saveTimerRef.current) {
           window.clearTimeout(saveTimerRef.current)
         }
@@ -322,7 +357,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
           )
         }, 1200)
       },
-      [board.board_uuid, board.semantic_index_json?.direction, theme],
+      [agentUpdating, board.board_uuid, board.semantic_index_json?.direction, theme],
     )
 
     // Keep live Excalidraw theme + canonical default background synchronized with workspace mode
@@ -398,18 +433,17 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
       [board.board_uuid, theme],
     )
 
-    // Hydrate board asynchronously via ELK if scene_json is empty but semantic_index has nodes
+    // Hydrate board asynchronously via ELK if scene_json is empty OR behind semantic_index_json
     useEffect(() => {
-      if (initialElements.length > 0) return
       const sem = board.semantic_index_json
-      if (!sem || !Array.isArray(sem.nodes) || sem.nodes.length === 0) return
+      if (!isSceneBehindSemanticIndex(initialElements, sem)) return
       let cancelled = false
       hydratingRef.current = true
       const seq = ++patchSeqRef.current
       void (async () => {
         try {
           const rawSynthesized = await applySemanticPatchToElements(
-            [],
+            initialElements,
             {
               board_uuid: board.board_uuid,
               direction: sem.direction || 'LR',

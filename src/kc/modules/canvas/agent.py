@@ -13,7 +13,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
-from src.kc.core.db import SessionLocal
 from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
 from src.kc.core.models import chat_model_for_request
 from src.kc.modules.canvas.dossier import (
@@ -23,7 +22,7 @@ from src.kc.modules.canvas.dossier import (
 )
 from src.kc.modules.canvas.graph_sync import (
     load_project_graph_summary,
-    sync_canvas_graph_updates,
+    normalize_graph_node_key,
 )
 from src.kc.modules.canvas.mini_research import run_canvas_mini_research
 from src.kc.modules.canvas.schemas import CanvasCard, CanvasDigest, CanvasPhase
@@ -48,7 +47,6 @@ from src.kc.modules.usage.budget import (
 from src.kc.modules.usage.service import check_and_consume_quota, refund_usage_event
 
 logger = logging.getLogger(__name__)
-_BG_GRAPH_SYNC_TASKS: set[asyncio.Task[None]] = set()
 
 _EFFORT_MAX_TOKENS: dict[str, int] = {
     "low": 4096,
@@ -145,11 +143,15 @@ async def run_canvas_turn(
 
     if digest is not None and active_board is not None:
         existing_sem = dict(active_board.get("semantic_index_json") or {})
-        existing_sem["direction"] = digest.direction
-        existing_sem["frames"] = [f.model_dump() for f in digest.frames]
-        existing_sem["nodes"] = [n.model_dump() for n in digest.nodes]
-        existing_sem["edges"] = [e.model_dump() for e in digest.edges]
-        active_board["semantic_index_json"] = existing_sem
+        existing_nodes = list(existing_sem.get("nodes") or [])
+        user_deleted = list(getattr(digest.user_delta, "deleted", None) or [])
+        # Guard against a stale/empty client digest accidentally wiping a populated server board.
+        if digest.nodes or not existing_nodes or user_deleted:
+            existing_sem["direction"] = digest.direction
+            existing_sem["frames"] = [f.model_dump() for f in digest.frames]
+            existing_sem["nodes"] = [n.model_dump() for n in digest.nodes]
+            existing_sem["edges"] = [e.model_dump() for e in digest.edges]
+            active_board["semantic_index_json"] = existing_sem
 
     raw_attachments = list(ephemeral_attachments or [])
     if freehand_snapshot_data_url and freehand_snapshot_data_url.startswith("data:image/"):
@@ -319,6 +321,10 @@ async def run_canvas_turn(
             existing_graph_nodes = await load_project_graph_summary(
                 session, project_uuid=str(project_uuid)
             )
+            # End read-only transaction so the pooled DB connection is returned before
+            # long-running mini-research and LLM streaming HTTP calls begin.
+            if isinstance(session, AsyncSession):
+                await session.commit()
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not preload existing graph nodes: %s", exc)
             if hasattr(session, "rollback"):
@@ -328,7 +334,7 @@ async def run_canvas_turn(
                     pass
 
         research_brief: dict[str, Any] | None = None
-        if web_search and effort != "low":
+        if web_search:
             async def _on_research_trace(step: dict[str, Any]) -> None:
                 await _emit("trace", step)
 
@@ -512,43 +518,75 @@ async def run_canvas_turn(
         else:
             state.pop("pending_questions_message_uuid", None)
 
-        # 5. Knowledge Graph persistence:
-        # On live Postgres sessions, run in a detached background task (own SessionLocal) so Neo4j Aura
-        # + batch DB writes never add 10-15s of latency before DONE reaches the user.
-        # In unit tests with a fake session, run inline to keep tests deterministic.
+        # 5. Stage Knowledge Graph deltas instead of auto-writing after every turn (user clicks Update Graph manually):
+        pending_bucket = state.get("pending_graph_updates")
+        if not isinstance(pending_bucket, dict):
+            pending_bucket = {"nodes": [], "edges": []}
+        staged_nodes: list[dict[str, Any]] = [
+            dict(n) for n in (pending_bucket.get("nodes") or []) if isinstance(n, dict)
+        ]
+        staged_edges: list[dict[str, Any]] = [
+            dict(e) for e in (pending_bucket.get("edges") or []) if isinstance(e, dict)
+        ]
+        staged_node_idx: dict[str, int] = {}
+        for i_n, existing_n in enumerate(staged_nodes):
+            ck = normalize_graph_node_key(str(existing_n.get("name") or ""))
+            if ck:
+                staged_node_idx[ck] = i_n
+        for raw_n in turn_out.graph_updates.nodes:
+            if not isinstance(raw_n, dict):
+                continue
+            ck = normalize_graph_node_key(str(raw_n.get("name") or ""))
+            if not ck:
+                continue
+            if ck in staged_node_idx:
+                staged_nodes[staged_node_idx[ck]] = {**staged_nodes[staged_node_idx[ck]], **raw_n}
+            else:
+                staged_node_idx[ck] = len(staged_nodes)
+                staged_nodes.append(dict(raw_n))
+
+        staged_edge_keys: set[tuple[str, str, str]] = {
+            (
+                normalize_graph_node_key(str(e.get("src_name") or "")),
+                str(e.get("type") or "").strip().upper(),
+                normalize_graph_node_key(str(e.get("dst_name") or "")),
+            )
+            for e in staged_edges
+        }
+        for raw_e in turn_out.graph_updates.edges:
+            if not isinstance(raw_e, dict):
+                continue
+            ek = (
+                normalize_graph_node_key(str(raw_e.get("src_name") or "")),
+                str(raw_e.get("type") or "").strip().upper(),
+                normalize_graph_node_key(str(raw_e.get("dst_name") or "")),
+            )
+            if ek[0] and ek[1] and ek[2] and ek not in staged_edge_keys:
+                staged_edge_keys.add(ek)
+                staged_edges.append(dict(raw_e))
+
+        state["pending_graph_updates"] = {
+            "nodes": staged_nodes[-60:],
+            "edges": staged_edges[-90:],
+            "last_message_uuid": ai_uuid,
+        }
+        pending_graph_count = len(state["pending_graph_updates"]["nodes"])
         graph_updates_summary: dict[str, Any] = {
             "synced_nodes": [],
             "synced_edges": [],
             "total_nodes": sess["graph_node_count"],
+            "pending_nodes": pending_graph_count,
+            "pending_edges": len(state["pending_graph_updates"]["edges"]),
         }
-        has_graph_delta = bool(turn_out.graph_updates.nodes or turn_out.graph_updates.edges)
-        bg_graph_payload: tuple[list[dict[str, Any]], list[dict[str, Any]]] | None = None
-        if has_graph_delta:
-            if isinstance(session, AsyncSession):
-                bg_graph_payload = (
-                    list(turn_out.graph_updates.nodes),
-                    list(turn_out.graph_updates.edges),
-                )
-            else:
-                try:
-                    kg_res = await sync_canvas_graph_updates(
-                        session,
-                        project_uuid=str(project_uuid),
-                        session_uuid=session_uuid,
-                        message_uuid=ai_uuid,
-                        user_uuid=str(user_uuid),
-                        convo_uuid=convo_uuid,
-                        nodes=turn_out.graph_updates.nodes,
-                        edges=turn_out.graph_updates.edges,
-                    )
-                    graph_updates_summary = {
-                        "synced_nodes": kg_res.get("synced_nodes") or [],
-                        "synced_edges": kg_res.get("synced_edges") or [],
-                        "total_nodes": kg_res.get("total_nodes", sess["graph_node_count"]),
-                    }
-                    await _emit("graph_synced", kg_res)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Canvas graph sync failed (non-fatal): %s", exc)
+        if turn_out.graph_updates.nodes or turn_out.graph_updates.edges:
+            await _emit(
+                "graph_pending",
+                {
+                    "pending_nodes": pending_graph_count,
+                    "pending_edges": len(state["pending_graph_updates"]["edges"]),
+                    "total_nodes": sess["graph_node_count"],
+                },
+            )
 
         await _emit(
             "trace",
@@ -602,30 +640,6 @@ async def run_canvas_turn(
         if hasattr(session, "commit"):
             await session.commit()
 
-        if bg_graph_payload is not None:
-            bg_nodes, bg_edges = bg_graph_payload
-
-            async def _run_bg_graph_sync() -> None:
-                try:
-                    async with SessionLocal() as bg_sess:
-                        await sync_canvas_graph_updates(
-                            bg_sess,
-                            project_uuid=str(project_uuid),
-                            session_uuid=session_uuid,
-                            message_uuid=ai_uuid,
-                            user_uuid=str(user_uuid),
-                            convo_uuid=convo_uuid,
-                            nodes=bg_nodes,
-                            edges=bg_edges,
-                        )
-                        await bg_sess.commit()
-                except Exception as bg_exc:  # noqa: BLE001
-                    logger.warning("Background canvas graph sync failed (non-fatal): %s", bg_exc)
-
-            bg_task = asyncio.create_task(_run_bg_graph_sync())
-            _BG_GRAPH_SYNC_TASKS.add(bg_task)
-            bg_task.add_done_callback(_BG_GRAPH_SYNC_TASKS.discard)
-
         done_payload = {
             "session_uuid": session_uuid,
             "project_uuid": str(project_uuid),
@@ -639,6 +653,7 @@ async def run_canvas_turn(
             "patches": emitted_patches,
             "questions": emitted_questions,
             "graph_sync": graph_updates_summary,
+            "web_sources": list((research_brief or {}).get("sources") or []),
             "metrics": {
                 "llm_calls": 1,
                 "input_tokens": total_input_tokens,

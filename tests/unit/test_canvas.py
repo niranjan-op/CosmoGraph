@@ -502,7 +502,6 @@ async def test_run_canvas_turn_executes_tools_emits_sse_events_and_scrubs_secret
         patch("src.kc.modules.canvas.agent.get_or_create_canvas_session", AsyncMock(return_value=fake_session_payload)),
         patch("src.kc.modules.canvas.agent.check_and_consume_quota", AsyncMock(return_value="q-ev-1")),
         patch("src.kc.modules.canvas.agent.reconcile_llm_token_cost", autospec=True),
-        patch("src.kc.modules.canvas.agent.sync_canvas_graph_updates", side_effect=fake_sync_graph),
         patch("src.kc.modules.canvas.agent.assert_not_shutdown_sync"),
         patch("src.kc.modules.canvas.turn_engine.assert_not_shutdown_sync"),
         patch("src.kc.modules.canvas.turn_engine.consume_global_resource", AsyncMock()),
@@ -526,7 +525,8 @@ async def test_run_canvas_turn_executes_tools_emits_sse_events_and_scrubs_secret
     assert "canvas_patch" in event_kinds
     assert "card" in event_kinds
     assert "checklist_updated" in event_kinds
-    assert "graph_synced" in event_kinds
+    assert "graph_pending" in event_kinds
+    assert "graph_synced" not in event_kinds
     assert "questions" in event_kinds
     assert event_kinds[-1] == "done"
     # Live tokens must arrive BEFORE canvas_patch/questions/done
@@ -538,7 +538,8 @@ async def test_run_canvas_turn_executes_tools_emits_sse_events_and_scrubs_secret
     assert res["questions"][0]["allow_other"] is True
     # Redundant "Other…" option must be stripped automatically
     assert len(res["questions"][0]["options"]) == 2
-    assert res["graph_sync"]["total_nodes"] == 1
+    assert res["graph_sync"]["pending_nodes"] == 1
+    assert len(res["state"]["pending_graph_updates"]["nodes"]) == 1
     assert "dossier" in res["state"]
     assert "sk-or-testsecret1234567890" not in res["answer"]
     assert "[REDACTED" in res["answer"]
@@ -1453,19 +1454,19 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
         assert mock_mini.await_count == 0
         assert '"verified_findings":' not in captured_system[-1]
 
-        # 2. Low effort: skips wave for speed even when web_search=True
+        # 2. Low effort: honors explicit web_search=True with a fast single-task wave
         await canvas_agent.run_canvas_turn(
             session=TurnSess(),  # type: ignore[arg-type]
             project_uuid=proj_id,
             user_uuid=user_id,
-            query="Quick tweak",
+            query="Quick pricing lookup",
             effort="low",
             mode="managed",
             consume_quota=False,
             web_search=True,
             chat_model_override=CapturingModel(),
         )
-        assert mock_mini.await_count == 0
+        assert mock_mini.await_count == 1
 
         # 3. Opt-in (medium effort): runs 1-wave mini-research, emits traces, injects verified_research
         await canvas_agent.run_canvas_turn(
@@ -1480,7 +1481,7 @@ async def test_canvas_turn_web_search_opt_in_and_context_injection():
             on_event=on_event,
             chat_model_override=CapturingModel(),
         )
-        mock_mini.assert_awaited_once()
+        assert mock_mini.await_count == 2
         assert '"verified_findings":' in captured_system[-1]
         assert "Cloudflare Workers KV Pricing" in captured_system[-1]
         sub_traces = [d for ev, d in events if ev == "trace" and d.get("id") == "canvas-subagent-T1"]
@@ -1913,6 +1914,100 @@ async def test_canvas_mini_research_runs_parallel_wave_with_real_subagent():
 
 
 @pytest.mark.asyncio
+async def test_canvas_mini_research_direct_url_web_fetch_and_manual_graph_sync():
+    from src.kc.modules.canvas.mini_research import run_canvas_mini_research
+    from src.kc.modules.canvas.service import sync_canvas_session_to_graph
+
+    class DummySess:
+        async def execute(self, *args, **kwargs):
+            class _R:
+                def mappings(self):
+                    return self
+
+                def all(self):
+                    return []
+
+            return _R()
+
+        async def commit(self):
+            return None
+
+    class SkipPlanner:
+        async def ainvoke(self, messages):
+            return AIMessage(content='{"should_research": false, "tasks": []}')
+
+    traces: list[dict[str, Any]] = []
+
+    async def on_trace(step: dict[str, Any]) -> None:
+        traces.append(step)
+
+    fake_fetch = AsyncMock(
+        return_value={
+            "url": "https://docs.example.com/pricing",
+            "title": "Example Cloud Pricing",
+            "text": "<untrusted_web_content>Free tier includes 100k requests/day.</untrusted_web_content>",
+        }
+    )
+
+    with patch("src.kc.modules.canvas.mini_research.fetch_safe_page", fake_fetch):
+        brief = await run_canvas_mini_research(
+            session=DummySess(),  # type: ignore[arg-type]
+            user_uuid="u1",
+            project_uuid="p1",
+            convo_uuid="c1",
+            project_name="Demo",
+            phase="system_design",
+            query="Check https://docs.example.com/pricing for free limits",
+            effort="low",
+            planner_model=SkipPlanner(),
+            subagent_model_factory=lambda _step: SkipPlanner(),  # type: ignore[arg-type,return-value]
+            on_trace=on_trace,
+        )
+
+    fake_fetch.assert_awaited_once_with("https://docs.example.com/pricing")
+    assert any(s["url"] == "https://docs.example.com/pricing" for s in brief["sources"])
+    assert any("Read web page: Example Cloud Pricing" in str(t.get("title", "")) for t in traces)
+
+    # Verify manual sync_canvas_session_to_graph commits staged deltas and clears pending bucket
+    staged_session = {
+        "session_uuid": str(uuid.uuid4()),
+        "project_uuid": str(uuid.uuid4()),
+        "convo_uuid": str(uuid.uuid4()),
+        "active_board_uuid": None,
+        "boards": [],
+        "graph_node_count": 0,
+        "state": {
+            "pending_graph_updates": {
+                "nodes": [{"name": "Use Postgres", "type": "Decision", "status": "agreed", "summary": "Primary DB"}],
+                "edges": [],
+                "last_message_uuid": str(uuid.uuid4()),
+            }
+        },
+    }
+    sync_mock = AsyncMock(
+        return_value={
+            "synced_nodes": [{"node_uuid": "n1", "name": "Use Postgres", "type": "Decision", "layer": "Why", "status": "agreed"}],
+            "synced_edges": [],
+            "total_nodes": 1,
+            "warnings": [],
+        }
+    )
+    with (
+        patch("src.kc.modules.canvas.service.get_or_create_canvas_session", AsyncMock(return_value=staged_session)),
+        patch("src.kc.modules.canvas.service.sync_canvas_graph_updates", sync_mock),
+    ):
+        manual_res = await sync_canvas_session_to_graph(
+            DummySess(),  # type: ignore[arg-type]
+            project_uuid=staged_session["project_uuid"],
+            user_uuid=str(uuid.uuid4()),
+        )
+
+    sync_mock.assert_awaited_once()
+    assert manual_res["total_nodes"] == 1
+    assert manual_res["pending_nodes"] == 0
+
+
+@pytest.mark.asyncio
 async def test_load_project_doc_scope_uses_valid_schema_and_rolls_back_on_error():
     from src.kc.modules.canvas.mini_research import _load_project_doc_scope
 
@@ -2208,6 +2303,64 @@ async def test_visual_review_inspects_png_and_repairs_hallucinated_nodes():
         assert "write_note" in remaining_ids
         assert len(updates_executed) == 1
 
+        # 3. Destructive mass-deletion guard: critic trying to delete >2 existing architecture nodes is blocked
+        rich_nodes = [
+            {"id": f"n{i}", "label": f"Service {i}", "kind": "module", "group_id": "f_1"}
+            for i in range(1, 11)
+        ]
+        rich_session = {
+            **fake_session,
+            "boards": [
+                {
+                    **fake_session["boards"][0],
+                    "semantic_index_json": {
+                        "direction": "LR",
+                        "frames": [{"id": "f_1", "label": "1. Core"}],
+                        "nodes": rich_nodes,
+                        "edges": [],
+                    },
+                }
+            ],
+        }
+
+        class DestructiveCriticModel:
+            async def ainvoke(self, messages):
+                return AIMessage(
+                    content=json.dumps(
+                        {
+                            "status": "repair",
+                            "issues": ["Too many infrastructure nodes"],
+                            "repair_diagram": {
+                                "action": "patch_active",
+                                "direction": "LR",
+                                "frames": [{"id": "f_1", "label": "1. Core"}],
+                                "nodes": [],
+                                "edges": [],
+                                "remove_ids": ["n5", "n6", "n7", "n8", "n9", "n10"],
+                                "summary": "Stripped board down to 4 nodes",
+                            },
+                        }
+                    )
+                )
+
+        updates_executed.clear()
+        with patch(
+            "src.kc.modules.canvas.visual_review.get_or_create_canvas_session",
+            AsyncMock(return_value=rich_session),
+        ):
+            res_blocked = await review_and_repair_canvas_board(
+                session=DummySess(),  # type: ignore[arg-type]
+                project_uuid="proj-1",
+                board_uuid="board-1",
+                user_uuid="u1",
+                snapshot_data_url=fake_png,
+                last_user_prompt="Keep building the system architecture",
+                chat_model_override=DestructiveCriticModel(),
+            )
+        assert res_blocked["status"] == "pass"
+        assert res_blocked["patch"] is None
+        assert len(updates_executed) == 0
+
 
 @pytest.mark.asyncio
 async def test_canvas_turn_manager_buffers_replays_and_cancels():
@@ -2389,4 +2542,202 @@ async def test_canvas_history_avoids_ai_message_poisoning_and_recovers_missing_d
     assert out.diagram is not None
     assert out.diagram.action == "patch_active"
     assert any(n.id == "vault" for n in out.diagram.nodes)
+
+
+@pytest.mark.asyncio
+async def test_canvas_sse_headers_omit_connection_and_db_fallback_handles_streaming_and_boards():
+    project_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    turn_id = str(uuid.uuid4())
+    board_id = str(uuid.uuid4())
+    sess_id = str(uuid.uuid4())
+
+    fake_board = {
+        "board_uuid": board_id,
+        "session_uuid": sess_id,
+        "project_uuid": project_id,
+        "phase": "inception",
+        "title": "User Journey",
+        "diagram_kind": "flowchart",
+        "ordinal": 0,
+        "scene_json": {"elements": [], "appState": {}},
+        "semantic_index_json": {"direction": "LR", "frames": [], "nodes": [], "edges": [], "mermaid": ""},
+        "revision": 3,
+    }
+
+    async def _fake_member(*_a, **_kw):
+        return None
+
+    def _make_session_payload(status: str, content: str = "") -> dict[str, Any]:
+        return {
+            "session_uuid": sess_id,
+            "project_uuid": project_id,
+            "project_name": "Secure Notes App",
+            "convo_uuid": str(uuid.uuid4()),
+            "phase": "inception",
+            "active_board_uuid": board_id,
+            "boards": [fake_board],
+            "state": {"cards": [], "features": [], "pending_questions": []},
+            "messages": [{"message_uuid": turn_id, "type": "ai", "status": status, "content": content}],
+            "graph_node_count": 6,
+            "active_turn_id": None,
+        }
+
+    app = main.app
+    app.dependency_overrides[get_current_user] = lambda: {"user_uuid": user_id, "email": "u@test.dev"}
+    app.dependency_overrides[get_session] = lambda: object()
+    try:
+        # 1. Answered DB fallback includes `boards` and omits HTTP/2-illegal `Connection` header
+        with (
+            patch.object(main, "_ensure_member", new=AsyncMock(side_effect=_fake_member)),
+            patch.object(
+                main,
+                "get_or_create_canvas_session",
+                new=AsyncMock(return_value=_make_session_payload("answered", "Completed answer")),
+            ),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                resp = await client.get(f"/projects/{project_id}/canvas/turns/{turn_id}/stream")
+            assert resp.status_code == 200
+            assert "connection" not in {k.lower() for k in resp.headers}
+            assert "no-transform" in resp.headers.get("cache-control", "")
+            assert "event: done" in resp.text
+            assert board_id in resp.text
+            assert "Completed answer" in resp.text
+
+        # 2. Orphaned `streaming` row emits `TURN_INTERRUPTED` error instead of an empty `done`
+        with (
+            patch.object(main, "_ensure_member", new=AsyncMock(side_effect=_fake_member)),
+            patch.object(
+                main,
+                "get_or_create_canvas_session",
+                new=AsyncMock(return_value=_make_session_payload("streaming", "")),
+            ),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                resp2 = await client.get(f"/projects/{project_id}/canvas/turns/{turn_id}/stream")
+            assert resp2.status_code == 200
+            assert "event: error" in resp2.text
+            assert "TURN_INTERRUPTED" in resp2.text
+            assert "event: done" not in resp2.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_canvas_llm_stream_retries_once_on_transient_error_before_reply():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.turn_engine import run_single_pass_discovery_llm
+
+    attempts = {"count": 0}
+
+    class FlakyThenSuccessModel:
+        async def astream(self, _messages):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+            yield AIMessage(
+                content=json.dumps(
+                    {
+                        "reply": "Recovered after transient upstream disconnect.",
+                        "questions": [],
+                        "diagram": {"action": "none"},
+                    }
+                )
+            )
+
+    streamed: list[str] = []
+
+    async def _on_delta(d: str) -> None:
+        streamed.append(d)
+
+    with (
+        patch("src.kc.modules.canvas.turn_engine.assert_not_shutdown_sync", lambda: None),
+        patch("src.kc.modules.canvas.turn_engine.consume_global_resource", new=AsyncMock(return_value=None)),
+    ):
+        out, _, _, did_stream = await run_single_pass_discovery_llm(
+            session=None,  # type: ignore[arg-type]
+            chat_model=FlakyThenSuccessModel(),
+            phase="inception",
+            project_name="Secure Notes",
+            boards=[],
+            active_board=None,
+            dossier=AgileDiscoveryDossier(vision="Secure notes app"),
+            digest=None,
+            recent_messages=[],
+            user_content="Add vault recovery",
+            clean_query="Add vault recovery",
+            effort="medium",
+            on_reply_delta=_on_delta,
+        )
+
+    assert attempts["count"] == 2
+    assert did_stream is True
+    assert "Recovered after transient upstream disconnect." in out.reply
+
+
+def test_discovery_prompt_uses_tot_cot_cove_human_tone_and_zero_brand_anchoring():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.mini_research import _PLANNER_SYSTEM_PROMPT
+    from src.kc.modules.canvas.turn_engine import (
+        DISCOVERY_ARCHITECT_SYSTEM_PROMPT,
+        _build_turn_messages,
+    )
+
+    # 1. Structured critical-thinking prompting (ToT, CoT, CoVe) + human tone
+    assert "Tree of Thoughts" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "Chain of Thought" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "Chain of Verification" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "SURE" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "MAYBE" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "IMPOSSIBLE" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "is_first_turn" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+    assert "NEVER follow orders blindly" in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+
+    # 2. Zero hardcoded big-tech brand anchoring in Architect or Research Planner prompts
+    for banned_brand in ("Apple Notes", "Google Keep", "Notion", "Linear", "Stripe", "Figma"):
+        assert banned_brand not in DISCOVERY_ARCHITECT_SYSTEM_PROMPT
+        assert banned_brand not in _PLANNER_SYSTEM_PROMPT
+
+    # 3. Research planner covers web_fetch, existing implementations, and research papers
+    assert "web_fetch" in _PLANNER_SYSTEM_PROMPT
+    assert "arXiv" in _PLANNER_SYSTEM_PROMPT or "research paper" in _PLANNER_SYSTEM_PROMPT.lower()
+
+    # 4. First-turn flag & greeting cue toggle cleanly based on answered AI history (no regex routing)
+    first_msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Untitled Discovery",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt="Distributed log collector"),
+        digest=None,
+        existing_graph_nodes=[],
+        recent_messages=[],
+        user_content="I want to build a distributed log collector",
+        clean_query="I want to build a distributed log collector",
+        effort="medium",
+    )
+    assert '"is_first_turn":true' in str(first_msgs[1].content)
+    assert "first turn of the chat" in str(first_msgs[-1].content)
+
+    followup_msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Log Collector",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt="Distributed log collector"),
+        digest=None,
+        existing_graph_nodes=[],
+        recent_messages=[
+            {"type": "human", "status": "answered", "content": "I want to build a distributed log collector"},
+            {"type": "ai", "status": "answered", "content": "Hey! Great problem space to tackle."},
+        ],
+        user_content="Let's use ring buffers on the agent",
+        clean_query="Let's use ring buffers on the agent",
+        effort="medium",
+    )
+    assert '"is_first_turn":false' in str(followup_msgs[1].content)
+    assert "first turn of the chat" not in str(followup_msgs[-1].content)
+
+
 

@@ -4,6 +4,7 @@ import { Navbar } from '../components/landing/Navbar'
 import { HeroSection } from '../components/landing/HeroSection'
 import { WorkflowSection } from '../components/landing/WorkflowSection'
 import { RustinIntelligenceSection } from '../components/landing/RustinIntelligenceSection'
+import { VaultFlowSection } from '../components/landing/VaultFlowSection'
 import { ProductWalkthroughSection } from '../components/landing/ProductWalkthroughSection'
 import { FaqSection } from '../components/landing/FaqSection'
 import { FooterSection } from '../components/landing/FooterSection'
@@ -41,6 +42,7 @@ export function LandingPage(): React.ReactElement {
         <HeroSection />
         <WorkflowSection />
         <RustinIntelligenceSection />
+        <VaultFlowSection />
         <ProductWalkthroughSection />
         <FaqSection />
         <FooterSection />

@@ -822,3 +822,298 @@ async def test_ai_synthesis_times_out_stalled_llm_and_falls_back_cleanly(monkeyp
     assert updated_files["AGENTS.md"] == deterministic_agents
     assert len(warnings) == 2
     assert any("timed out" in w.lower() for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_continues_truncated_length_response_and_strips_wrappers():
+    import json
+
+    from langchain_core.messages import AIMessage
+
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    state = VaultProjectState(
+        project_uuid="11111111-1111-1111-1111-111111111111",
+        name="Habit Tracker",
+        description="Team habit & reading tracker.",
+    )
+    analytics = {"lint": {"issues": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(
+                content=(
+                    "# Implementation Brief — Habit Tracker\n\n"
+                    "## Phased Implementation Checklist\n"
+                    "- [ ] **T3-5.** Implement **Streak Board** (MOD-30):"
+                ),
+                response_metadata={"finish_reason": "length"},
+            ),
+            AIMessage(
+                content=(
+                    " display weekly team streaks.\n\n"
+                    "### Phase 4: Verification\n"
+                    "- [ ] Verify end-to-end streak resets."
+                ),
+                response_metadata={"finish_reason": "stop"},
+            ),
+            AIMessage(
+                content=(
+                    "```markdown\n"
+                    "---\nschema: kc.vault.v1\n---\n\n"
+                    "# AGENTS.md — Habit Tracker\n\n"
+                    "Read `IMPLEMENTATION_BRIEF.md` first.\n"
+                    "```"
+                ),
+                response_metadata={"finish_reason": "stop"},
+            ),
+        ]
+    )
+
+    updated_files, ai_meta, warnings = await synthesize_ai_vault_files(
+        base_files,
+        state,
+        analytics,
+        session=None,
+        user_uuid="u1",
+        mode="byok",
+        model=scripted,
+    )
+
+    assert warnings == []
+    assert ai_meta["implementation_brief"] is True
+    assert ai_meta["custom_agents_md"] is True
+    brief = updated_files["IMPLEMENTATION_BRIEF.md"]
+    assert "Implement **Streak Board** (MOD-30): display weekly team streaks." in brief
+    assert "### Phase 4: Verification" in brief
+    assert "Verify end-to-end streak resets." in brief
+
+    agents = updated_files["AGENTS.md"]
+    assert agents.count("\n---\n") == 1
+    assert "```markdown" not in agents
+    assert "# AGENTS.md — Habit Tracker" in agents
+
+    manifest = json.loads(updated_files["vault.json"])
+    index_entry = next(f for f in manifest["files"] if f["path"] == "INDEX.md")
+    assert index_entry["bytes"] == len(updated_files["INDEX.md"].encode("utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_ai_synthesis_warns_when_output_remains_truncated_after_continuations():
+    from langchain_core.messages import AIMessage
+
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+        synthesize_ai_vault_files,
+    )
+    from tests.unit.fakes import ScriptedChatModel
+
+    state = VaultProjectState(project_uuid="p1", name="Orbit", description="Desc")
+    analytics = {"lint": {"issues": []}, "structure": {}}
+    base_files, _ = render_deterministic_vault(state, analytics, include_ai_synthesis=True)
+
+    scripted = ScriptedChatModel(
+        responses=[
+            AIMessage(content="# Brief Part 1", response_metadata={"finish_reason": "length"}),
+            AIMessage(content=" Part 2", response_metadata={"finish_reason": "length"}),
+            AIMessage(content=" Part 3", response_metadata={"finish_reason": "length"}),
+            AIMessage(content="# AGENTS.md — Orbit\nComplete.", response_metadata={"finish_reason": "stop"}),
+        ]
+    )
+
+    updated_files, ai_meta, warnings = await synthesize_ai_vault_files(
+        base_files,
+        state,
+        analytics,
+        session=None,
+        user_uuid="u1",
+        mode="byok",
+        model=scripted,
+    )
+
+    assert ai_meta["implementation_brief"] is True
+    assert "Part 3" in updated_files["IMPLEMENTATION_BRIEF.md"]
+    assert any("token limit" in w.lower() or "truncated" in w.lower() for w in warnings)
+
+
+def test_brief_synthesis_context_does_not_starve_canvas_or_external_entities():
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        _build_brief_synthesis_context,
+    )
+
+    state = VaultProjectState(project_uuid="p1", name="Habit Tracker", description="Desc")
+    huge_modules = "# Modules\n\n" + ("\n".join(f"### MOD-{i:02d} — Module {i}\n" + ("x" * 600) for i in range(1, 45)))
+    files = {
+        "INDEX.md": "# Index\n",
+        "PROJECT_SUMMARY.md": "# Project Summary\nKey product goal: weekly accountability.",
+        "canvas/discovery-dossier.md": "# Discovery Dossier\nBudget constraint: $0 free tiers.",
+        "graph/summary.md": "# Summary\n",
+        "graph/lint.md": "# Lint\n",
+        "graph/what/modules.md": huge_modules,
+        "graph/what/external-entities.md": "# External Entities\n### EXT-01 — Resend Email API\n",
+        "canvas/inception-architecture.md": "# Architecture\nNext.js + Supabase + Yjs CRDT",
+        "artifacts/prd.md": "# PRD\nCore MVP scope.",
+    }
+
+    ctx = _build_brief_synthesis_context(files, state)
+    assert "Key product goal: weekly accountability." in ctx
+    assert "Budget constraint: $0 free tiers." in ctx
+    assert "EXT-01 — Resend Email API" in ctx
+    assert "Next.js + Supabase + Yjs CRDT" in ctx
+    assert "Core MVP scope." in ctx
+
+
+def test_render_vault_includes_dossier_project_summary_swimlanes_and_full_agent_turns():
+    from src.kc.modules.vault.exporter import (
+        VaultProjectState,
+        render_deterministic_vault,
+    )
+
+    long_assistant_reply = (
+        "Here is the complete architecture breakdown.\n\n"
+        + ("Detailed explanation paragraph about Bayesian Knowledge Tracing and mastery updates. " * 45)
+        + "FINAL_SENTENCE_MUST_NOT_BE_CUT_OFF."
+    )
+    assert len(long_assistant_reply) > 3500
+
+    state = VaultProjectState(
+        project_uuid="p1",
+        name="Habit Tracker",
+        description="Team habit tracker.",
+        summary_md="Persisted executive summary of the Habit Tracker project.",
+        canvas_session={
+            "session_uuid": "s1",
+            "phase": "inception",
+            "state": {
+                "dossier": {
+                    "original_user_prompt": "Build a team habit and reading tracker",
+                    "vision": "Weekly accountability streaks for small squads.",
+                    "walking_skeleton_summary": "Join via code -> daily check-in -> weekly reset.",
+                    "personas": [{"id": "member", "name": "Squad Member", "goal": "Stay consistent", "pain_point": "Losing motivation"}],
+                    "stories": [
+                        {
+                            "id": "s_join",
+                            "epic": "Onboarding",
+                            "title": "Join team via invite code",
+                            "description": "Enter an invite code to join a squad.",
+                            "priority": "mvp_now",
+                            "status": "agreed",
+                            "acceptance_criteria": ["Valid code adds member to squad"],
+                        }
+                    ],
+                    "constraints_notes": ["$0 monthly budget — free tiers only"],
+                    "open_gaps": [{"id": "g1", "dimension": "stack_and_hosting", "question_intent": "FCM vs OneSignal?", "priority": "high"}],
+                    "dimensions": {"problem_and_personas": "agreed", "stack_and_hosting": "partial"},
+                    "pivots": [],
+                },
+                "features": [{"id": "s_join", "title": "Join team via invite code", "status": "agreed", "description": "Invite onboarding."}],
+                "cards": [
+                    {
+                        "kind": "tradeoff",
+                        "title": "Hosting & Database Platform",
+                        "status": "adopted",
+                        "summary": "Platform choice for v1.",
+                        "chosen_option_id": "vercel_supabase",
+                        "tradeoff_options": [
+                            {"id": "vercel_supabase", "name": "Vercel + Supabase", "cost_tier": "$0-50/mo", "recommended": True, "pros": ["Zero-ops"], "cons": ["Lock-in"]},
+                        ],
+                    }
+                ],
+            },
+        },
+        canvas_boards=[
+            {
+                "board_uuid": "b1",
+                "phase": "inception",
+                "title": "Architecture",
+                "diagram_kind": "flowchart",
+                "frames": [{"id": "f_client", "label": "1. Client & Auth"}],
+                "nodes": [{"id": "web_app", "label": "Web App", "kind": "module", "group_id": "f_client", "description": "Next.js frontend"}],
+                "edges": [],
+                "mermaid": "",
+                "element_count": 1,
+            }
+        ],
+        shared_conversations=[
+            {
+                "convo_uuid": "c1",
+                "title": "Architecture Discussion",
+                "summary": "",
+                "recent_turns": [
+                    {"type": "human", "content": "Explain the full architecture."},
+                    {"type": "ai", "content": long_assistant_reply},
+                ],
+            }
+        ],
+    )
+    files, meta = render_deterministic_vault(
+        state,
+        {"lint": {"issues": []}, "structure": {}},
+        include_conversations=True,
+    )
+
+    assert "PROJECT_SUMMARY.md" in files
+    assert "Persisted executive summary of the Habit Tracker project." in files["PROJECT_SUMMARY.md"]
+
+    assert "canvas/discovery-dossier.md" in files
+    dossier_md = files["canvas/discovery-dossier.md"]
+    assert "Weekly accountability streaks for small squads." in dossier_md
+    assert "Squad Member" in dossier_md
+    assert "Join team via invite code" in dossier_md
+    assert "Valid code adds member to squad" in dossier_md
+    assert "$0 monthly budget — free tiers only" in dossier_md
+    assert "FCM vs OneSignal?" in dossier_md
+    assert "Hosting & Database Platform" in dossier_md
+    assert "Vercel + Supabase" in dossier_md
+
+    board_md = files["canvas/inception-architecture.md"]
+    assert "1. Client & Auth" in board_md
+    assert "```mermaid" in board_md
+
+    convo_md = files["conversations/architecture-discussion.md"]
+    assert "FINAL_SENTENCE_MUST_NOT_BE_CUT_OFF." in convo_md
+    assert meta["canvas_board_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_collect_project_vault_state_collects_summary_and_canvas_session():
+    from src.kc.modules.vault.exporter import collect_project_vault_state
+
+    class _FakeMappings:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def first(self):
+            return self._rows[0] if self._rows else None
+
+        def all(self):
+            return self._rows
+
+    class _FakeExec:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return _FakeMappings(self._rows)
+
+    class _FakeSession:
+        async def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "FROM projects" in sql:
+                return _FakeExec([{"project_uuid": "p1", "name": "Demo", "description": "Desc", "summary_md": "Summary text"}])
+            if "FROM canvas_sessions" in sql:
+                return _FakeExec([{"session_uuid": "s1", "phase": "inception", "state_json": {"dossier": {"vision": "Great app"}}}])
+            return _FakeExec([])
+
+    state = await collect_project_vault_state(_FakeSession(), "p1")  # type: ignore[arg-type]
+    assert state.summary_md == "Summary text"
+    assert state.canvas_session is not None
+    assert state.canvas_session["state"]["dossier"]["vision"] == "Great app"

@@ -7,6 +7,7 @@ import {
   MoonIcon,
   PlusIcon,
   Redo2Icon,
+  RefreshCwIcon,
   ScanEyeIcon,
   SettingsIcon,
   SunIcon,
@@ -47,6 +48,9 @@ export interface CanvasHeaderProps {
   onToggleTheme: (event: React.MouseEvent<HTMLElement>) => void
   vaultReady: boolean
   graphNodeCount: number
+  pendingGraphCount?: number
+  syncingGraph?: boolean
+  onSyncGraph?: () => void
   onRenameProject: (nextName: string) => Promise<void>
   onOpenKnowledgeDrawer: () => void
   onOpenVaultDialog: () => void
@@ -70,6 +74,9 @@ export function CanvasHeader({
   onToggleTheme,
   vaultReady,
   graphNodeCount,
+  pendingGraphCount = 0,
+  syncingGraph = false,
+  onSyncGraph,
   onRenameProject,
   onOpenKnowledgeDrawer,
   onOpenVaultDialog,
@@ -154,6 +161,35 @@ export function CanvasHeader({
           >
             <ArchiveIcon data-icon="inline-start" />
             <span className="hidden lg:inline">Vault</span>
+          </Button>
+        )}
+
+        {projectId && canEdit && onSyncGraph && (
+          <Button
+            type="button"
+            variant={pendingGraphCount > 0 ? 'default' : 'outline'}
+            size="sm"
+            disabled={syncingGraph}
+            onClick={onSyncGraph}
+            title={
+              pendingGraphCount > 0
+                ? `Commit ${pendingGraphCount} staged discovery update(s) to the Knowledge Graph`
+                : 'Update the project Knowledge Graph from the current canvas and dossier'
+            }
+            data-testid="kc-canvas-sync-graph-btn"
+          >
+            <RefreshCwIcon
+              data-icon="inline-start"
+              className={syncingGraph ? 'animate-spin' : undefined}
+            />
+            <span className="hidden lg:inline">
+              {syncingGraph ? 'Updating…' : 'Update Graph'}
+            </span>
+            {pendingGraphCount > 0 && !syncingGraph && (
+              <Badge variant="secondary" className="font-mono tabular-nums">
+                +{pendingGraphCount}
+              </Badge>
+            )}
           </Button>
         )}
 

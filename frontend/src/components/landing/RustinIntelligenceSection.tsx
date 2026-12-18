@@ -7,7 +7,14 @@ import {
   CardDescription,
 } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { Telescope, Network, TextQuote } from 'lucide-react'
+import {
+  GitCompareArrows,
+  Network,
+  PackageOpen,
+  PenTool,
+  Telescope,
+  TextQuote,
+} from 'lucide-react'
 
 export function RustinIntelligenceSection(): React.ReactElement {
   const sectionRef = useRef<HTMLElement | null>(null)
@@ -121,19 +128,65 @@ export function RustinIntelligenceSection(): React.ReactElement {
               Meet Rustin!
             </h2>
             <p className="mx-auto mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
-              The cognitive agent at the heart of CosmoGraph. Grounded in your project documents, Rustin navigates interconnected decision graphs, detects contradictions before they cascade, and delivers verifiable answers with pinpoint citations.
+              The cognitive agent at the heart of CosmoGraph. Co-draws on Discovery Canvas, maps decisions in 2D/3D, runs parallel Deep Research, and packages agent-ready vaults—all with page-level citations.
             </p>
           </div>
 
-          {/* Three Agentic Capability Cards */}
+          {/* Six Agentic Capability Cards */}
           <div
-            className={`mt-12 grid w-full grid-cols-1 gap-5 text-left sm:mt-16 md:grid-cols-3 md:gap-6 ${
+            className={`mt-12 grid w-full grid-cols-1 gap-5 text-left sm:mt-16 md:grid-cols-2 lg:grid-cols-3 md:gap-6 ${
               isInView
                 ? 'translate-y-0 opacity-100'
                 : 'translate-y-6 opacity-75'
             } transition-all duration-1000 ease-out`}
           >
-            {/* Card 1: Deep Research (Telescope Logo) */}
+            {/* Card 1: Discovery Canvas */}
+            <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
+              <CardHeader className="p-0">
+                <div className="flex items-center justify-between">
+                  <div className="flex size-10 items-center justify-center rounded-xl border border-border/80 bg-muted/60 text-foreground transition-colors group-hover/card:border-foreground/30 group-hover/card:bg-muted/90">
+                    <PenTool className="size-5" />
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className="border-border/80 bg-muted/50 text-xs font-medium tracking-wide text-foreground"
+                  >
+                    Discovery Canvas
+                  </Badge>
+                </div>
+                <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
+                  Co-Draw Ideas &amp; Architecture
+                </CardTitle>
+                <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                  Sketch on Excalidraw while Rustin builds clean ELK diagrams, reads freehand drawings, and turns trade-offs into agreed decisions.
+                </CardDescription>
+              </CardHeader>
+            </Card>
+
+            {/* Card 2: 2D/3D Knowledge Graph */}
+            <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
+              <CardHeader className="p-0">
+                <div className="flex items-center justify-between">
+                  <div className="flex size-10 items-center justify-center rounded-xl border border-border/80 bg-muted/60 text-foreground transition-colors group-hover/card:border-foreground/30 group-hover/card:bg-muted/90">
+                    <Network className="size-5" />
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className="border-border/80 bg-muted/50 text-xs font-medium tracking-wide text-foreground"
+                  >
+                    2D/3D Graph
+                  </Badge>
+                </div>
+                <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
+                  Navigate Decisions in 2D &amp; 3D
+                </CardTitle>
+                <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                  Explore Why &amp; What entities with Timelapse playback, 2-hop focus, Architecture Lint, and one-click jumps to source passages.
+                </CardDescription>
+              </CardHeader>
+            </Card>
+
+            {/* Card 3: Deep Research v2 */}
             <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
               <CardHeader className="p-0">
                 <div className="flex items-center justify-between">
@@ -148,20 +201,20 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Reads &amp; Connects All Your Files
+                  Parallel Research Swarms
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Instead of hunting keyword by keyword, Rustin reads across dozens of PDFs, notes, and spreadsheets simultaneously—synthesizing answers you&apos;d otherwise spend hours piecing together.
+                  Clarifies scope, pauses for plan approval, and dispatches parallel sub-agents to compile resumable, exportable reports.
                 </CardDescription>
               </CardHeader>
             </Card>
 
-            {/* Card 2: Conflict Recognition & Resolution (Graph Logo) */}
+            {/* Card 4: Conflict Recognition & Resolution */}
             <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
               <CardHeader className="p-0">
                 <div className="flex items-center justify-between">
                   <div className="flex size-10 items-center justify-center rounded-xl border border-border/80 bg-muted/60 text-foreground transition-colors group-hover/card:border-foreground/30 group-hover/card:bg-muted/90">
-                    <Network className="size-5" />
+                    <GitCompareArrows className="size-5" />
                   </div>
                   <Badge
                     variant="outline"
@@ -174,12 +227,12 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   Catches Clashing Information
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  If an old proposal draft contradicts an agreed decision from last week, Rustin flags the discrepancy automatically. You catch conflicting facts before they cause costly mistakes.
+                  Flags contradicting uploads, duplicates, and superseded choices automatically. Shared graph writes wait for human approval.
                 </CardDescription>
               </CardHeader>
             </Card>
 
-            {/* Card 3: Citations (TextQuote Logo) */}
+            {/* Card 5: Citations */}
             <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
               <CardHeader className="p-0">
                 <div className="flex items-center justify-between">
@@ -197,7 +250,30 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   Every Answer Backed by Proof
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Zero guesswork and zero made-up facts. Every claim links straight to the exact page, chart, or paragraph it came from. Click any citation to open the source and verify immediately.
+                  Zero guesswork. Click any citation to open the exact page, table, or paragraph—and export any answer to PDF or Word.
+                </CardDescription>
+              </CardHeader>
+            </Card>
+
+            {/* Card 6: Project State Vault */}
+            <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">
+              <CardHeader className="p-0">
+                <div className="flex items-center justify-between">
+                  <div className="flex size-10 items-center justify-center rounded-xl border border-border/80 bg-muted/60 text-foreground transition-colors group-hover/card:border-foreground/30 group-hover/card:bg-muted/90">
+                    <PackageOpen className="size-5" />
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className="border-border/80 bg-muted/50 text-xs font-medium tracking-wide text-foreground"
+                  >
+                    Agent Vault
+                  </Badge>
+                </div>
+                <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
+                  Hand Off to Any Coding Agent
+                </CardTitle>
+                <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                  Export your whole project state as a kc.vault.v1 ZIP (AGENTS.md, brief, graph, Mermaid) or import any Markdown vault.
                 </CardDescription>
               </CardHeader>
             </Card>

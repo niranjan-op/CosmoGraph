@@ -39,20 +39,21 @@ You are CosmoGraph's **Visual Diagram Critic & Layout QA Engineer**.
 You are looking at an ACTUAL RENDERED SCREENSHOT of an interactive Excalidraw board alongside its
 underlying `semantic_index` JSON, project phase, and the user's latest request.
 
-Inspect the rendered image AND the semantic graph strictly for REAL defects:
-1. **Hallucinated / Off-Topic / Phase-Violating Elements:**
-   - Nodes unrelated to the user's product or request, duplicate boxes saying the same thing, or
-     premature backend infrastructure (Postgres, Redis, Kubernetes, JWT) dumped onto an `inception`
-     User Journey board when the user didn't ask for it.
+Inspect the rendered image AND the semantic graph strictly for REAL visual or layout defects:
+1. **Duplicate / Clearly Broken Nodes Only:**
+   - Exact duplicate boxes saying the same thing or an obviously disconnected bogus artifact.
+   - NEVER remove legitimate user-requested features, services, databases, hosting, or architecture
+     components — even on an `inception` board, if the user and architect built them, KEEP them.
 2. **Label Clutter / Overflow / Illegibility:**
    - Node labels longer than ~34 characters that wrap awkwardly or clip against shapes/diamonds;
      edge labels longer than ~24 characters colliding with boxes or other arrows.
 3. **Broken Topology / Disconnected Orphans / Tangled Flow:**
-   - Isolated orphan nodes with zero edges, backwards spaghetti crossings, duplicate edges between
-     the same two nodes, or decision diamonds missing clear branch labels (`Yes`/`No` or condition).
+   - Isolated orphan nodes with zero edges (connect them rather than deleting them), backwards
+     spaghetti crossings, duplicate edges between the same two nodes, or decision diamonds missing
+     clear branch labels (`Yes`/`No` or condition).
 4. **Poor Stage / Frame Grouping:**
    - Nodes floating ungrouped outside frames, empty frames, or all nodes stuffed into a single frame
-     instead of 2-3 clear left-to-right (`LR`) stages.
+     instead of clear left-to-right (`LR`) stages.
 
 Return ONLY ONE valid JSON object (no markdown outside JSON):
 {
@@ -64,18 +65,17 @@ Return ONLY ONE valid JSON object (no markdown outside JSON):
     "frames": [{"id": "f_1", "label": "1. Stage"}],
     "nodes": [{"id": "existing_or_new_id", "label": "Crisp Label", "kind": "actor|process|decision|store|module|external|runtime", "group_id": "f_1"}],
     "edges": [{"id": "e1", "source": "a", "target": "b", "label": "short", "style": "solid"}],
-    "remove_ids": ["id_of_hallucinated_or_duplicate_node_or_edge"],
+    "remove_ids": ["id_of_duplicate_node_or_edge"],
     "summary": "1-sentence summary of visual fixes"
   }
 }
 
 CRITICAL RULES:
-- **Be honest, NOT nitpicky:** If the diagram is already clean, faithful to the user's request, well-framed,
-  and readable in the screenshot, return `{"status": "pass", "issues": [], "repair_diagram": null}`.
-- Only return `"status": "repair"` when there is a genuine visual, clarity, or hallucination problem.
-- When repairing, preserve good existing node IDs so the user's manual layout stays stable, put every
-  hallucinated/duplicate/off-topic node ID into `remove_ids`, keep total nodes concise (5-12 nodes),
-  keep labels 2-5 words (<= 34 chars), and assign EVERY node a valid `group_id`.
+- **Be honest, NOT destructive:** If the diagram is already clean, readable, and well-framed in the
+  screenshot, return `{"status": "pass", "issues": [], "repair_diagram": null}`.
+- **Preserve the user's architecture:** Never mass-delete existing nodes or enforce an artificial
+  low node-count cap. Focus on concise labels (2-5 words, <= 34 chars), clean edges, and valid `group_id`
+  framing while keeping every existing architectural node intact.
 """
 
 
@@ -102,6 +102,8 @@ async def review_and_repair_canvas_board(
         project_uuid=str(project_uuid),
         user_uuid=str(user_uuid),
     )
+    if isinstance(session, AsyncSession):
+        await session.commit()
     boards = list(sess.get("boards") or [])
     target_board = next((b for b in boards if str(b.get("board_uuid")) == str(board_uuid)), None)
     if target_board is None:
@@ -225,19 +227,38 @@ async def review_and_repair_canvas_board(
     if not repair_spec.nodes and not repair_spec.remove_ids and not repair_spec.edges:
         return {"status": "pass", "issues": issues, "patch": None}
 
+    existing_node_ids = {
+        str(n.get("id")) for n in current_nodes if isinstance(n, dict) and n.get("id")
+    }
+    max_allowed_node_removals = max(1, min(2, len(existing_node_ids) // 3))
+    removed_existing_nodes = [rid for rid in repair_spec.remove_ids if rid in existing_node_ids]
+    safe_remove_ids = list(repair_spec.remove_ids)
+    if len(removed_existing_nodes) > max_allowed_node_removals:
+        # Block destructive mass-deletions of existing architecture nodes; keep non-node removals only.
+        logger.warning(
+            "Visual critic attempted to delete %d/%d existing nodes on board %s; blocking node removals",
+            len(removed_existing_nodes),
+            len(existing_node_ids),
+            board_uuid,
+        )
+        safe_remove_ids = [rid for rid in safe_remove_ids if rid not in existing_node_ids]
+        if not repair_spec.nodes and not repair_spec.edges and not safe_remove_ids:
+            return {"status": "pass", "issues": [], "patch": None}
+
     probe_patch = SemanticBoardPatch(
         board_uuid=str(target_board["board_uuid"]),
         direction=repair_spec.direction,
         upsert_frames=repair_spec.frames,
         upsert_nodes=repair_spec.nodes,
         upsert_edges=repair_spec.edges,
-        remove_ids=repair_spec.remove_ids,
+        remove_ids=safe_remove_ids,
         summary=repair_spec.summary or (issues[0] if issues else "Visual self-correction"),
     )
     merged_index, merge_warnings = apply_semantic_patch_to_index(current_sem, probe_patch)
-    # Never allow a visual repair to accidentally wipe the entire board
-    if len(merged_index.get("nodes") or []) == 0:
-        return {"status": "pass", "issues": issues, "patch": None}
+    # Never allow a visual repair to wipe the board or silently shrink it beyond the safety threshold
+    merged_node_count = len(merged_index.get("nodes") or [])
+    if merged_node_count == 0 or merged_node_count < len(existing_node_ids) - max_allowed_node_removals:
+        return {"status": "pass", "issues": [], "patch": None}
 
     lint_report = lint_semantic_board(merged_index)
     final_index = auto_frame_semantic_index(lint_report.normalized_index)
@@ -271,7 +292,7 @@ async def review_and_repair_canvas_board(
         "upsert_frames": final_index.get("frames") or [],
         "upsert_nodes": final_index.get("nodes") or [],
         "upsert_edges": final_index.get("edges") or [],
-        "remove_ids": repair_spec.remove_ids,
+        "remove_ids": safe_remove_ids,
         "summary": repair_spec.summary or "Visual self-correction applied",
         "semantic_index": final_index,
         "revision": next_revision,

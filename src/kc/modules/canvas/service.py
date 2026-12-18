@@ -9,7 +9,11 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.kc.modules.canvas.graph_sync import sync_card_action_to_graph
+from src.kc.modules.canvas.graph_sync import (
+    count_project_graph_nodes,
+    sync_canvas_graph_updates,
+    sync_card_action_to_graph,
+)
 from src.kc.modules.canvas.patch_engine import semantic_index_to_mermaid
 from src.kc.modules.canvas.schemas import (
     CanvasActionRequest,
@@ -826,3 +830,130 @@ async def apply_canvas_action(
 
 class CanvasRevisionConflictError(RuntimeError):
     """Raised when a board save specifies a stale optimistic revision."""
+
+
+_BOARD_NODE_KIND_TO_GRAPH_TYPE: dict[str, str] = {
+    "actor": "ExternalEntity",
+    "external": "ExternalEntity",
+    "process": "Module",
+    "module": "Module",
+    "decision": "Decision",
+    "store": "DataStore",
+    "runtime": "Runtime",
+}
+
+
+async def sync_canvas_session_to_graph(
+    session: AsyncSession,
+    *,
+    project_uuid: str,
+    user_uuid: str,
+) -> dict[str, Any]:
+    """Manually commit staged canvas graph updates (or current board/dossier state) to the Knowledge Graph."""
+    sess = await get_or_create_canvas_session(
+        session, project_uuid=str(project_uuid), user_uuid=str(user_uuid)
+    )
+    session_uuid = sess["session_uuid"]
+    state: dict[str, Any] = dict(sess.get("state") or {})
+    pending = state.get("pending_graph_updates")
+    pending_nodes = [dict(n) for n in (pending.get("nodes") or []) if isinstance(n, dict)] if isinstance(pending, dict) else []
+    pending_edges = [dict(e) for e in (pending.get("edges") or []) if isinstance(e, dict)] if isinstance(pending, dict) else []
+    last_msg_uuid = pending.get("last_message_uuid") if isinstance(pending, dict) else None
+
+    # Fallback: if no staged deltas exist yet (e.g. user edited the board directly), derive nodes/edges
+    # from the active board's semantic_index + agreed dossier features so the button always works cleanly.
+    if not pending_nodes and not pending_edges:
+        boards = list(sess.get("boards") or [])
+        active_board = next((b for b in boards if b.get("board_uuid") == sess.get("active_board_uuid")), None) or (
+            boards[0] if boards else None
+        )
+        id_to_label: dict[str, str] = {}
+        if active_board:
+            sem = active_board.get("semantic_index_json") or {}
+            for bn in sem.get("nodes") or []:
+                if not isinstance(bn, dict):
+                    continue
+                lbl = str(bn.get("label") or "").strip()
+                nid = str(bn.get("id") or "").strip()
+                if not lbl:
+                    continue
+                if nid:
+                    id_to_label[nid] = lbl
+                gtype = _BOARD_NODE_KIND_TO_GRAPH_TYPE.get(str(bn.get("kind") or "module").lower(), "Module")
+                pending_nodes.append(
+                    {
+                        "name": lbl[:100],
+                        "type": gtype,
+                        "status": "agreed",
+                        "summary": f"{active_board.get('title') or 'Canvas'} ({active_board.get('phase') or 'inception'}) component",
+                    }
+                )
+            for be in sem.get("edges") or []:
+                if not isinstance(be, dict):
+                    continue
+                src_l = id_to_label.get(str(be.get("source") or "").strip())
+                dst_l = id_to_label.get(str(be.get("target") or "").strip())
+                if src_l and dst_l and src_l != dst_l:
+                    pending_edges.append(
+                        {
+                            "src_name": src_l,
+                            "dst_name": dst_l,
+                            "type": "FLOWS_TO",
+                            "summary": str(be.get("label") or "")[:120],
+                        }
+                    )
+        for feat in state.get("features") or []:
+            if isinstance(feat, dict) and str(feat.get("title") or "").strip():
+                pending_nodes.append(
+                    {
+                        "name": str(feat["title"]).strip()[:100],
+                        "type": "Requirement",
+                        "status": str(feat.get("status") or "open"),
+                        "summary": str(feat.get("description") or feat["title"]).strip()[:240],
+                    }
+                )
+
+    if not pending_nodes and not pending_edges:
+        total = await count_project_graph_nodes(session, project_uuid=str(project_uuid))
+        return {
+            "synced_nodes": [],
+            "synced_edges": [],
+            "total_nodes": total,
+            "pending_nodes": 0,
+            "pending_edges": 0,
+            "warnings": [],
+        }
+
+    kg_res = await sync_canvas_graph_updates(
+        session,
+        project_uuid=str(project_uuid),
+        session_uuid=session_uuid,
+        message_uuid=str(last_msg_uuid) if last_msg_uuid else None,
+        user_uuid=str(user_uuid),
+        convo_uuid=sess.get("convo_uuid"),
+        nodes=pending_nodes,
+        edges=pending_edges,
+    )
+    state["pending_graph_updates"] = {"nodes": [], "edges": [], "last_message_uuid": last_msg_uuid}
+    await session.execute(
+        text(
+            """
+            UPDATE canvas_sessions
+            SET state_json = CAST(:st AS jsonb),
+                updated_at = now()
+            WHERE session_uuid = :s
+            """
+        ),
+        {"st": json.dumps(state), "s": session_uuid},
+    )
+    if hasattr(session, "commit"):
+        await session.commit()
+
+    return {
+        "synced_nodes": kg_res.get("synced_nodes") or [],
+        "synced_edges": kg_res.get("synced_edges") or [],
+        "total_nodes": kg_res.get("total_nodes", sess.get("graph_node_count", 0)),
+        "pending_nodes": 0,
+        "pending_edges": 0,
+        "warnings": kg_res.get("warnings") or [],
+    }

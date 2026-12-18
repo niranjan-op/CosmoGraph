@@ -404,6 +404,31 @@ async def compact_conversation(
     final_ts = updated_row.get("compacted_at") if updated_row else None
     final_ts_iso = _iso_ts(final_ts) or compacted_at_iso
 
+    # Event-driven curation trigger (D033 §1): extract pending graph proposals from aged-out turns.
+    if isinstance(session, AsyncSession) and len(to_compact) >= 2:
+        try:
+            proj_row = (
+                await session.execute(
+                    text("SELECT project_uuid, created_by FROM conversations WHERE convo_uuid = :c"),
+                    {"c": c_str},
+                )
+            ).mappings().first()
+            if proj_row and proj_row.get("project_uuid"):
+                from src.kc.modules.graph.curation import curate_from_compaction
+
+                async with session.begin_nested():
+                    await curate_from_compaction(
+                        session,
+                        project_uuid=str(proj_row["project_uuid"]),
+                        convo_uuid=c_str,
+                        aged_out_messages=to_compact,
+                        watermark_iso=_iso_ts(new_wm) or str(final_count),
+                        user_uuid=str(proj_row["created_by"]) if proj_row.get("created_by") else None,
+                        model=chat_model,
+                    )
+        except Exception as cur_exc:  # noqa: BLE001
+            logger.debug("Compaction graph curation skipped (%s): %s", c_str, scrub_secrets(str(cur_exc)))
+
     return {
         "compacted": True,
         "convo_uuid": c_str,

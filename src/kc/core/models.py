@@ -100,6 +100,8 @@ def build_chat_model(
             "model": spec.model,
             "base_url": effective_base,
             "api_key": SecretStr(clean_key or "missing-key"),
+            "timeout": 120.0,
+            "max_retries": 2,
         }
         if max_output_tokens is not None:
             kwargs["max_tokens"] = int(max_output_tokens)
@@ -276,8 +278,11 @@ async def ainvoke_metered(
     """
     assert_not_shutdown_sync()
     if session is not None or meter_standalone:
+        # On live AsyncSession instances, meter in a standalone short-lived transaction so
+        # `usage` row locks and QueuePool connections are never held across slow LLM HTTP calls.
+        meter_sess = None if isinstance(session, AsyncSession) else session
         await consume_global_resource(
-            session,
+            meter_sess,
             kind="llm_call",
             amount=1,
             cap=settings.global_daily_llm_calls,

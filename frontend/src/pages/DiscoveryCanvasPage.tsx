@@ -53,10 +53,12 @@ import {
   extractTemporaryFileApi,
   getEffectiveIdToken,
   getProjectCanvasApi,
+  isTransientNetworkError,
   performCanvasActionApi,
   resumeCanvasTurnStreamApi,
   saveCanvasBoardApi,
   streamCanvasTurnApi,
+  syncCanvasGraphApi,
   updateProjectApi,
   visualReviewCanvasBoardApi,
   type CanvasStreamHandlers,
@@ -145,6 +147,8 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   )
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
   const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true)
+  const [syncingGraph, setSyncingGraph] = useState(false)
+  const [pendingGraphCount, setPendingGraphCount] = useState(0)
 
   const [sessionData, setSessionData] = useState<CanvasSessionPayload | null>(null)
   const [loadingSession, setLoadingSession] = useState<boolean>(Boolean(projectId))
@@ -185,6 +189,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const visualStatusTimerRef = useRef<number | null>(null)
   const boardRevisionsRef = useRef<Record<string, number>>({})
   const boardHasSemanticNodesRef = useRef<Record<string, boolean>>({})
+  const appliedPatchKeysRef = useRef<Set<string>>(new Set())
   const saveQueueByBoardRef = useRef<Record<string, Promise<void>>>({})
   const pendingResumeTurnRef = useRef<{ projectUuid: string; turnId: string } | null>(null)
   const pendingBootstrapTurnRef = useRef<{
@@ -418,14 +423,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
             })
           } catch (err) {
             if (!force && err instanceof ApiError && err.status === 409) {
-              // Server bumped revision (e.g., agent turn or visual check); persist live scene and re-sync revision
-              updated = await saveCanvasBoardApi(token, targetProj, boardUuid, {
-                ...basePayload,
-                force: true,
-              })
-            } else {
-              throw err
+              // Server revision is newer (e.g., an agent turn landed while this autosave was in flight).
+              // Drop the stale autosave instead of force-overwriting the newer board.
+              console.warn('Dropped stale board autosave after revision conflict (409)')
+              return
             }
+            throw err
           }
           boardRevisionsRef.current[updated.board_uuid] = updated.revision
           boardHasSemanticNodesRef.current[updated.board_uuid] =
@@ -452,6 +455,33 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const applyDonePayload = useCallback(
     (done: CanvasTurnDonePayload | null) => {
       if (!done || !user) return
+      let boardToHydrate: CanvasBoardRecord | null = null
+      if (done.boards && done.boards.length > 0) {
+        const targetId = done.active_board_uuid || done.boards[0]?.board_uuid
+        const targetBoard = done.boards.find((b) => b.board_uuid === targetId) || null
+        if (targetBoard) {
+          const prevRev = boardRevisionsRef.current[targetBoard.board_uuid] ?? 0
+          const patchKey = `${targetBoard.board_uuid}:${targetBoard.revision}`
+          const sem = targetBoard.semantic_index_json
+          const hasNodes = Boolean(sem?.nodes && sem.nodes.length > 0)
+          if (
+            targetBoard.revision > prevRev &&
+            hasNodes &&
+            !appliedPatchKeysRef.current.has(patchKey)
+          ) {
+            appliedPatchKeysRef.current.add(patchKey)
+            boardToHydrate = targetBoard
+          }
+        }
+        for (const b of done.boards) {
+          const curRev = boardRevisionsRef.current[b.board_uuid]
+          if (curRev === undefined || b.revision > curRev) {
+            boardRevisionsRef.current[b.board_uuid] = b.revision
+          }
+          boardHasSemanticNodesRef.current[b.board_uuid] =
+            (b.semantic_index_json?.nodes?.length ?? 0) > 0
+        }
+      }
       setSessionData((prev) => {
         if (!prev) return prev
         const alreadyHasAi = prev.messages.some((m) => m.message_uuid === done.ai_message_uuid)
@@ -483,19 +513,71 @@ export function DiscoveryCanvasPage(): React.ReactElement {
                 created_at: new Date().toISOString(),
               },
             ]
+        const nextBoards =
+          done.boards && done.boards.length > 0
+            ? done.boards.map((incoming) => {
+                const existing = prev.boards.find((b) => b.board_uuid === incoming.board_uuid)
+                const incomingHasEls = Boolean(incoming.scene_json?.elements?.length)
+                if (!incomingHasEls && existing?.scene_json?.elements?.length && incoming.revision <= existing.revision) {
+                  return { ...incoming, scene_json: existing.scene_json }
+                }
+                return incoming
+              })
+            : prev.boards
         return {
           ...prev,
           active_turn_id: null,
           project_name: done.project_name || prev.project_name,
           phase: done.phase,
           active_board_uuid: done.active_board_uuid,
+          boards: nextBoards,
           state: done.state,
           graph_node_count: done.graph_sync?.total_nodes ?? prev.graph_node_count,
           messages: nextMessages,
         }
       })
+      if (typeof done.graph_sync?.pending_nodes === 'number') {
+        setPendingGraphCount(done.graph_sync.pending_nodes)
+      } else {
+        setPendingGraphCount(done.state?.pending_graph_updates?.nodes?.length ?? 0)
+      }
+
+      if (boardToHydrate && boardToHydrate.semantic_index_json) {
+        const recoveredBoard = boardToHydrate
+        const sem = recoveredBoard.semantic_index_json
+        window.requestAnimationFrame(() => {
+          void (async () => {
+            if (!boardRef.current) return
+            const mergedEls = await boardRef.current.applyPatch({
+              board_uuid: recoveredBoard.board_uuid,
+              direction: sem.direction || 'LR',
+              upsert_frames: sem.frames || [],
+              upsert_nodes: sem.nodes || [],
+              upsert_edges: sem.edges || [],
+              remove_ids: [],
+              summary: 'Synced board after reconnect',
+              semantic_index: sem,
+              revision: recoveredBoard.revision,
+            })
+            if (mergedEls && mergedEls.length > 0 && boardRef.current) {
+              const nextDigest = boardRef.current.getDigest()
+              const scene = {
+                elements: mergedEls,
+                appState: boardRef.current.getCurrentScene().appState,
+              }
+              await handleSaveBoard(
+                recoveredBoard.board_uuid,
+                scene,
+                nextDigest,
+                true,
+                done.project_uuid,
+              )
+            }
+          })()
+        })
+      }
     },
-    [executionMode, selectedModel, user],
+    [executionMode, handleSaveBoard, selectedModel, user],
   )
 
   const setTimedVisualStatus = useCallback((next: VisualReviewStatus | null, clearAfterMs?: number) => {
@@ -609,6 +691,10 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const buildStreamHandlers = useCallback(
     (targetProjectId: string, signal: AbortSignal): CanvasStreamHandlers => ({
       signal,
+      onReconnect() {
+        // Server replays full buffered `streaming_text` on reconnect; clear local accumulator to avoid doubling.
+        setStreamingText('')
+      },
       onInit(init) {
         if (init.turn_id || init.ai_message_uuid) {
           activeTurnIdRef.current = init.turn_id || init.ai_message_uuid || null
@@ -661,6 +747,14 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         )
       },
       onPatch(patch: SemanticBoardPatch) {
+        const patchKey =
+          patch.revision !== undefined ? `${patch.board_uuid}:${patch.revision}` : null
+        if (patchKey && appliedPatchKeysRef.current.has(patchKey)) {
+          return
+        }
+        if (patchKey) {
+          appliedPatchKeysRef.current.add(patchKey)
+        }
         if (patch.revision !== undefined) {
           boardRevisionsRef.current[patch.board_uuid] = patch.revision
         }
@@ -722,7 +816,6 @@ export function DiscoveryCanvasPage(): React.ReactElement {
                 appState: boardRef.current.getCurrentScene().appState,
               }
               await handleSaveBoard(patch.board_uuid, scene, nextDigest, true, targetProjectId)
-              void runVisualSelfCorrection(targetProjectId, patch.board_uuid, lastTurnPromptRef.current)
             }
           })()
         })
@@ -776,12 +869,16 @@ export function DiscoveryCanvasPage(): React.ReactElement {
               }
             : prev,
         )
+        setPendingGraphCount(0)
+      },
+      onGraphPending(info) {
+        setPendingGraphCount(info.pending_nodes)
       },
       onToken(delta) {
         setStreamingText((prev) => prev + delta)
       },
     }),
-    [handleSaveBoard, runVisualSelfCorrection],
+    [handleSaveBoard],
   )
 
   const executeDiscoveryTurn = useCallback(
@@ -881,7 +978,13 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         applyDonePayload(done)
       } catch (err) {
         if ((err as { name?: string })?.name !== 'AbortError') {
-          setActionError(err instanceof Error ? err.message : 'Discovery turn failed')
+          setActionError(
+            isTransientNetworkError(err)
+              ? 'Connection lost while streaming the canvas turn. Refresh to check if it completed, or try again.'
+              : err instanceof Error
+                ? err.message
+                : 'Discovery turn failed',
+          )
         }
       } finally {
         setSending(false)
@@ -927,7 +1030,13 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         applyDonePayload(done)
       } catch (err) {
         if ((err as { name?: string })?.name !== 'AbortError') {
-          setActionError(err instanceof Error ? err.message : 'Could not resume active canvas turn')
+          setActionError(
+            isTransientNetworkError(err)
+              ? 'Connection lost while reconnecting to the active canvas turn. Refresh to check its latest status.'
+              : err instanceof Error
+                ? err.message
+                : 'Could not resume active canvas turn',
+          )
         }
       } finally {
         setSending(false)
@@ -956,7 +1065,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
 
   const gateWithSerpKeyIfNeeded = useCallback(
     (action: (useWebSearch: boolean) => Promise<void>) => {
-      if (webSearchEnabled && selectedEffort !== 'low' && !getSerpApiKey()) {
+      if (webSearchEnabled && !getSerpApiKey()) {
         pendingAfterSerpRef.current = action
         setSerpPromptDraft('')
         setSerpPromptOpen(true)
@@ -964,8 +1073,35 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       }
       void action(webSearchEnabled)
     },
-    [selectedEffort, webSearchEnabled],
+    [webSearchEnabled],
   )
+
+  const handleSyncGraph = useCallback(async () => {
+    if (!projectId || !user || syncingGraph) return
+    setSyncingGraph(true)
+    setActionError(null)
+    try {
+      const token = getEffectiveIdToken(user.idToken)
+      const res = await syncCanvasGraphApi(token, projectId)
+      setPendingGraphCount(res.pending_nodes ?? 0)
+      setSessionData((prev) =>
+        prev
+          ? {
+              ...prev,
+              graph_node_count: res.total_nodes ?? prev.graph_node_count,
+              state: {
+                ...prev.state,
+                pending_graph_updates: { nodes: [], edges: [] },
+              },
+            }
+          : prev,
+      )
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to update Knowledge Graph')
+    } finally {
+      setSyncingGraph(false)
+    }
+  }, [projectId, syncingGraph, user])
 
   const handleConfirmSerpPrompt = useCallback(
     (saveKey: boolean) => {
@@ -1553,6 +1689,11 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         onToggleTheme={handleToggleTheme}
         vaultReady={Boolean(sessionData?.state.vault_ready)}
         graphNodeCount={sessionData?.graph_node_count || 0}
+        pendingGraphCount={
+          pendingGraphCount || sessionData?.state.pending_graph_updates?.nodes?.length || 0
+        }
+        syncingGraph={syncingGraph}
+        onSyncGraph={() => void handleSyncGraph()}
         onRenameProject={handleRenameProject}
         onOpenKnowledgeDrawer={() => setKnowledgeDrawerOpen(true)}
         onOpenVaultDialog={() => setVaultDialogOpen(true)}
@@ -1643,6 +1784,11 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           projectUuid={projectId}
           canEdit={true}
           theme={theme}
+          pendingGraphCount={
+            pendingGraphCount || sessionData?.state.pending_graph_updates?.nodes?.length || 0
+          }
+          syncingGraph={syncingGraph}
+          onSyncGraph={handleSyncGraph}
           onGraphCountChange={(count) =>
             setSessionData((prev) => (prev ? { ...prev, graph_node_count: count } : prev))
           }

@@ -41,7 +41,7 @@ function TitleSync(): null {
     const p = location.pathname
     if (p === '/') {
       document.title =
-        'CosmoGraph — Cited Knowledge Base & Decision Graph'
+        'CosmoGraph — Discovery Canvas, Cited Knowledge Graph & Agent Vaults'
     } else if (p === '/login') {
       document.title = 'Sign In | CosmoGraph'
     } else if (p === '/signup') {

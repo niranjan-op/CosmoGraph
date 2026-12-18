@@ -113,6 +113,8 @@ def _tool_trace_meta(t_name: str, t_args: dict[str, Any]) -> tuple[str, str, str
         return "rag_hybrid", "Searching document passages", "Examined source passages", hint[:120]
     if t_name in ("create_document", "create_artifact"):
         return "reasoning", "Creating project document", "Created project document", hint[:120]
+    if t_name == "propose_graph_update":
+        return "reasoning", "Drafting Knowledge Graph proposal", "Queued Knowledge Graph proposal", hint[:120]
     if t_name == "analyze_impact":
         return "reasoning", "Running multi-hop blast-radius analysis", "Ran multi-hop impact analysis", hint[:120]
     if t_name == "audit_architecture_drift":
@@ -298,6 +300,22 @@ class _CreateDocumentArgs(BaseModel):
     content: str | None = Field(
         default=None,
         description="Optional complete Markdown/text body if already composed; omit to synthesize from project sources",
+    )
+
+
+class _ProposeGraphUpdateArgs(BaseModel):
+    title: str = Field(description="Concise 3-8 word title summarizing the proposed graph update")
+    summary: str = Field(default="", description="1-sentence rationale for this graph update")
+    nodes: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Candidate nodes to propose (each with name, type in Decision/Requirement/Constraint/Assumption/"
+            "Question/Alternative/Module/DataStore/DataObject/Runtime/ExternalEntity, status, summary, quote)"
+        ),
+    )
+    edges: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description="Optional candidate edges (src_name, dst_name, type, quote)",
     )
 
 
@@ -821,6 +839,90 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                 "Do NOT call this for greetings, capability questions, or simple direct lookups."
             ),
             args_schema=_TreeOfThoughtsArgs,
+        )
+    )
+
+    async def _run_propose_graph_update(
+        title: str,
+        summary: str = "",
+        nodes: list[dict[str, Any]] | None = None,
+        edges: list[dict[str, Any]] | None = None,
+    ) -> str:
+        from src.kc.modules.graph.curation import (
+            create_pending_proposal,
+            normalize_chat_tool_proposal_items,
+        )
+
+        clean_nodes, clean_edges = normalize_chat_tool_proposal_items(nodes or [], edges or [])
+        if not clean_nodes and not clean_edges:
+            return json.dumps({"queued": False, "error": "Provide at least one valid node or edge."})
+        norm_args: dict[str, Any] = {
+            "title": (title or "Proposed Graph Update").strip()[:160],
+            "summary": (summary or "").strip()[:400],
+            "nodes": clean_nodes,
+            "edges": clean_edges,
+        }
+        key = _call_key("propose_graph_update", norm_args)
+        if key in ctx.seen:
+            return ctx._seen_results[key]
+        limit_msg = _check_caps(ctx, tool_name="propose_graph_update", bucket="propose_graph_update")
+        if limit_msg is not None:
+            return limit_msg
+        ctx.calls_by_tool["propose_graph_update"] += 1
+
+        proposal_res: dict[str, Any] | None = None
+        try:
+            if ctx.session is not None and isinstance(ctx.session, AsyncSession):
+                proposal_res = await create_pending_proposal(
+                    ctx.session,
+                    project_uuid=ctx.project_uuid,
+                    source_kind="chat_tool",
+                    source_ref=f"convo:{ctx.convo_uuid or 'chat'}",
+                    title=norm_args["title"],
+                    summary=norm_args["summary"] or f"{len(clean_nodes)} node(s), {len(clean_edges)} edge(s)",
+                    payload={
+                        "convo_uuid": ctx.convo_uuid,
+                        "nodes": clean_nodes,
+                        "edges": clean_edges,
+                    },
+                    created_by=ctx.user_uuid,
+                )
+            else:
+                proposal_res = {
+                    "proposal_uuid": "staged",
+                    "status": "pending",
+                    "title": norm_args["title"],
+                    "nodes": clean_nodes,
+                    "edges": clean_edges,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("propose_graph_update failed: %s", scrub_secrets(str(exc)))
+            return json.dumps({"queued": False, "error": scrub_secrets(str(exc))[:200]})
+
+        t_result = {
+            "queued": True,
+            "proposal_uuid": (proposal_res or {}).get("proposal_uuid"),
+            "status": "pending",
+            "title": norm_args["title"],
+            "node_count": len(clean_nodes),
+            "edge_count": len(clean_edges),
+            "note": "Queued as a pending Knowledge Graph proposal for explicit user approval (no direct graph write).",
+        }
+        ctx.tool_outputs.append({"tool": "propose_graph_update", "args": norm_args, "result": t_result})
+        out_str = json.dumps(t_result, default=str)
+        ctx.seen.add(key)
+        ctx._seen_results[key] = out_str
+        return out_str
+
+    tools.append(
+        StructuredTool.from_function(
+            coroutine=_run_propose_graph_update,
+            name="propose_graph_update",
+            description=(
+                "Queue a pending Knowledge Graph proposal (never mutates the graph directly) ONLY when the user "
+                "explicitly states a firm architectural decision, constraint, requirement, or pivot to record."
+            ),
+            args_schema=_ProposeGraphUpdateArgs,
         )
     )
 

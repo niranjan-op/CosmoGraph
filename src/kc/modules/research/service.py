@@ -996,6 +996,27 @@ async def advance_run(
                         run_uuid,
                         scrub_secrets(str(art_exc)),
                     )
+                if isinstance(session, AsyncSession):
+                    try:
+                        from src.kc.modules.graph.curation import (
+                            curate_from_research_run,
+                        )
+
+                        async with session.begin_nested():
+                            await curate_from_research_run(
+                                session,
+                                project_uuid=str(run["project_uuid"]),
+                                run_uuid=str(run_uuid),
+                                user_uuid=str(run["user_uuid"]) if run.get("user_uuid") else None,
+                                question=str(run.get("question") or ""),
+                                report=report,
+                            )
+                    except Exception as cur_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Research graph curation skipped for run %s: %s",
+                            run_uuid,
+                            scrub_secrets(str(cur_exc)),
+                        )
             await session.execute(
                 text(
                     """

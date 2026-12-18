@@ -158,6 +158,18 @@ export function SiteSearchModal(): React.ReactElement {
         },
       },
       {
+        id: 'page-canvas',
+        group: 'Pages',
+        title: 'Discovery Canvas',
+        subtitle: 'Co-draw ideas and system architecture with an Agile AI architect',
+        keywords: 'canvas excalidraw diagram architecture inception discovery',
+        icon: <LayersIcon className="size-4 text-primary" aria-hidden="true" />,
+        onSelect: () => {
+          setOpen(false)
+          navigate('/canvas/new')
+        },
+      },
+      {
         id: 'page-projects',
         group: 'Pages',
         title: 'Project Workspaces',
@@ -208,11 +220,20 @@ export function SiteSearchModal(): React.ReactElement {
       {
         id: 'sec-intelligence',
         group: 'Sections',
-        title: 'Meet Rustin (Intelligence)',
-        subtitle: 'Deep research, conflict detection, and page-level proof',
-        keywords: 'rustin intelligence agent conflicts citations',
+        title: 'Meet Rustin (Capabilities)',
+        subtitle: 'Discovery Canvas, 2D/3D Graph, Deep Research, conflicts, citations & Agent Vault',
+        keywords: 'rustin intelligence canvas 2d 3d graph conflicts citations vault',
         icon: <LayersIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
         onSelect: () => navigateToSection('#intelligence'),
+      },
+      {
+        id: 'sec-vault',
+        group: 'Sections',
+        title: 'Project State Vault (kc.vault.v1)',
+        subtitle: 'Export AGENTS.md & project brain to coding agents, or import Markdown vaults',
+        keywords: 'vault export import zip claude cursor codex agents md obsidian',
+        icon: <LayersIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
+        onSelect: () => navigateToSection('#vault'),
       },
       {
         id: 'sec-walkthrough',

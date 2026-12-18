@@ -120,9 +120,15 @@ class Settings(DbSettings):
             "web_fetch": 3,
             "create_document": 1,
             "tree_of_thoughts": 2,
+            "propose_graph_update": 2,
         }
     )
     agent_max_tool_calls_per_turn: int = 8
+    # Serverless background graph gardening (D033)
+    garden_dry_run: bool = False
+    garden_max_llm_calls_per_sweep: int = 6
+    garden_duplicate_cosine_threshold: float = 0.90
+    garden_cron_secret: str | None = None
     # Optional directory holding DejaVuSans*.ttf + DejaVuSansMono.ttf for Unicode PDF exports.
     export_pdf_font_dir: str | None = None
     openrouter_api_key: str | None = None

@@ -185,6 +185,11 @@ export interface CanvasSessionState {
   features: FeatureItem[]
   cards: CanvasCard[]
   pending_questions?: DiscoveryQuestion[]
+  pending_graph_updates?: {
+    nodes?: Array<Record<string, unknown>>
+    edges?: Array<Record<string, unknown>>
+    last_message_uuid?: string | null
+  }
   phase_ready: boolean
   vault_ready: boolean
 }

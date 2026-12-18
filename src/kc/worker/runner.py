@@ -5,6 +5,7 @@ import time
 from src.kc.core.config import settings
 from src.kc.modules.artifacts.service import run_artifact_job
 from src.kc.modules.chat.project_summary import run_project_summary_job
+from src.kc.modules.graph.garden import run_graph_garden_job
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
     claim,
@@ -78,6 +79,7 @@ HANDLERS = {
     "vault_export": run_vault_export_job,
     "vault_import": run_vault_import_job,
     "project_summary": run_project_summary_job,
+    "graph_garden": run_graph_garden_job,
 }
 
 

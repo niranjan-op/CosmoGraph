@@ -25,15 +25,15 @@ export function FooterSection(): React.ReactElement {
             <PatternRadialHalftone className="closing-halftone" />
             <CardContent className="relative z-10 mx-auto flex max-w-2xl flex-col items-center gap-4 px-6">
               <CardTitle className="text-3xl font-semibold tracking-tight text-foreground sm:text-5xl">
-                Turn scattered files into clear, cited answers.
+                From blank canvas to cited decisions and agent-ready vaults.
               </CardTitle>
               <CardDescription className="text-base text-muted-foreground sm:text-lg">
-                Upload your notes, PDFs, slides, and spreadsheets—and verify
-                every answer on the exact page it came from.
+                Co-draw your architecture, ground Rustin in your files, explore your
+                2D/3D graph, and hand off a clean vault to any coding agent.
               </CardDescription>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-3.5">
                 <Button asChild size="pill">
-                  <Link to={user ? '/projects' : '/login'}>
+                  <Link to={user ? '/projects' : '/signup'}>
                     <span>
                       {user ? 'Open Project Workspace' : 'Start Mapping'}
                     </span>
@@ -52,13 +52,9 @@ export function FooterSection(): React.ReactElement {
                   size="pill"
                   className="border-border bg-card/70 pr-4 text-foreground backdrop-blur-md hover:bg-muted"
                 >
-                  <a
-                    href="https://github.com/niranjan-op/The-Brain"
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <span>View on GitHub</span>
-                  </a>
+                  <Link to={user ? '/canvas/new' : '/signup'}>
+                    <span>Try Discovery Canvas</span>
+                  </Link>
                 </Button>
               </div>
             </CardContent>
@@ -80,9 +76,9 @@ export function FooterSection(): React.ReactElement {
                 </span>
               </Link>
               <p className="max-w-md text-sm text-muted-foreground">
-                The workspace for students, researchers, and teams to ask
-                questions across their files, verify exact page quotes, and keep
-                a shared map of decisions.
+                The workspace to co-draw architecture on Discovery Canvas, verify
+                exact page quotes, explore a 2D/3D decision graph, and export
+                agent-ready vaults.
               </p>
               <div className="mt-1 inline-flex w-full min-w-0 max-w-full items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-1.5 font-mono text-xs text-muted-foreground sm:w-fit">
                 <span className="min-w-0 truncate">
@@ -117,6 +113,14 @@ export function FooterSection(): React.ReactElement {
                     className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Meet Rustin
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="#vault"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
+                  >
+                    Agent Vault
                   </a>
                 </li>
                 <li>
@@ -168,6 +172,14 @@ export function FooterSection(): React.ReactElement {
                     className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
                     Projects Workspace
+                  </Link>
+                </li>
+                <li>
+                  <Link
+                    to="/canvas/new"
+                    className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
+                  >
+                    Discovery Canvas
                   </Link>
                 </li>
                 <li>

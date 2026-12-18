@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
@@ -33,13 +34,30 @@ from src.kc.modules.research.schema import (
     TaskBudget,
 )
 from src.kc.modules.research.subagent import SubagentOutcome, run_subagent
+from src.kc.modules.websearch.fetch import SSRFBlockedError, fetch_safe_page
 
 logger = logging.getLogger(__name__)
+_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+
+
+def _extract_explicit_urls(text_in: str, limit: int = 2) -> list[str]:
+    """Extract up to `limit` distinct public HTTP(S) URLs mentioned directly in the user's message."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in _URL_RE.findall(text_in or ""):
+        cleaned = match.rstrip(".,;:!?")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+            if len(urls) >= limit:
+                break
+    return urls
 
 _PLANNER_SYSTEM_PROMPT = """\
-You are the Research Planner for an interactive product & architecture discovery canvas.
-Given the project state and the user's latest message, decide whether running 1 fast parallel wave
-of research sub-agents will materially improve the architect's response.
+You are the Research Planner for an interactive product, systems architecture, and technical discovery canvas.
+Before the Discovery Architect answers, asks questions, or draws on the whiteboard, decide whether running
+a thorough parallel wave of web search + web fetch (and project doc search when available) will ground the
+design in real-world engineering evidence.
 
 Return ONLY strict JSON matching:
 {
@@ -47,21 +65,31 @@ Return ONLY strict JSON matching:
   "tasks": [
     {
       "specialty": "Short 2-5 word focus area",
-      "objective": "Specific, keyword-rich research brief telling the sub-agent what concrete apps, UX patterns, libraries, architecture trade-offs, or benchmarks to investigate",
-      "acceptance_criteria": ["Concrete verifiable output expected with source URLs"]
+      "objective": "Specific, keyword-rich research brief telling the sub-agent what to search with web_search and which primary docs, engineering write-ups, existing implementations, or research papers to read via web_fetch",
+      "acceptance_criteria": ["Concrete verifiable findings grounded in fetched pages with source URLs"]
     }
   ]
 }
 
 Rules:
-- Every real-world software product is a composition of proven design choices borrowed from existing apps.
-  When designing a new app, feature, UX workflow, or technical architecture, plan 1 to MAX_TASKS distinct,
-  non-overlapping tasks (e.g. Task 1: real-world competitor/reference app UX patterns & feature teardowns;
-  Task 2: modern web/architecture implementation patterns, libraries, sync/auth/pricing trade-offs).
+- Whenever the user proposes a new product idea, feature, architecture, stack choice, or technical challenge,
+  plan 1 to MAX_TASKS distinct, non-overlapping research tasks tailored to THIS exact domain:
+  1. **Existing Implementations & Industry Best Practices:** Discover how real open-source projects,
+     domain-specific products, and engineering teams actually implemented this exact problem (architecture,
+     UX patterns, data models, failure modes, and trade-offs). Discover genuine domain leaders via search —
+     never default to a fixed list of famous tech companies.
+  2. **Technical / Architecture Deep Dive:** Search AND use `web_fetch` on primary documentation, engineering
+     postmortems, RFCs, or benchmarks to read real implementation details beyond surface snippets.
+  3. **Research-Level / Academic Literature (when applicable):** Whenever the idea involves algorithms, AI/ML,
+     cryptography, distributed sync/CRDTs, search/retrieval, security protocols, compilers, or novel methods,
+     dedicate a task to searching and calling `web_fetch` on relevant research paper abstracts/summaries
+     (e.g. arXiv, ACM/IEEE summaries, technical surveys) so the design reflects current state-of-the-art.
+- Instruct each sub-agent in its `objective` to follow up `web_search` with `web_fetch` on the top 1-2
+  most authoritative URLs so conclusions come from real fetched pages, not search snippets alone.
 - NEVER echo conversational phrasing like "I want to create..." in objectives—write sharp research briefs
-  naming concrete domains, candidate reference apps, or technical decisions to investigate.
-- Set `"should_research": false` and `"tasks": []` when the user is only making a simple diagram edit
-  (renaming, moving, deleting, recoloring nodes), greeting, or giving a minor tweak that needs no lookup.
+  naming concrete technical questions, candidate open-source/product implementations, or paper topics.
+- Set `"should_research": false` and `"tasks": []` ONLY when the user is making a purely local diagram edit
+  (renaming, moving, deleting, recoloring nodes) or sending a casual greeting with no idea or technical topic.
 """
 
 
@@ -247,38 +275,93 @@ async def run_canvas_mini_research(
     subagent_model_factory: Callable[[Literal["subagent", "subagent_escalated"]], BaseChatModel] | None = None,
     on_trace: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
-    """Run a 1-wave parallel Mini Deep Research pass for Discovery Canvas.
+    """Run a 1-wave parallel Mini Deep Research pass (`web_search` + `web_fetch` + project RAG) for Discovery Canvas.
 
     Returns a compact verified research brief (`{"tasks": [...], "sources": [...], "llm_calls": int}`)
     ready to pass straight into the Discovery Architect synthesis prompt.
     """
-    if effort == "low" or planner_model is None or subagent_model_factory is None:
+    if planner_model is None or subagent_model_factory is None:
         return {"tasks": [], "sources": [], "llm_calls": 0}
 
-    max_tasks = 2 if effort == "high" else 1
-    max_tool_calls = 3 if effort == "high" else 2
-    wave_timeout_s = 35.0 if effort == "high" else 22.0
+    max_tasks = 3 if effort == "high" else (2 if effort == "medium" else 1)
+    max_tool_calls = 5 if effort == "high" else (4 if effort == "medium" else 3)
+    wave_timeout_s = 50.0 if effort == "high" else (20.0 if effort == "low" else 35.0)
 
     source_scope, docs_meta = await _load_project_doc_scope(session, project_uuid)
     is_real_db_session = isinstance(session, AsyncSession)
-    has_live_web = bool((serp_api_key or "").strip()) or (
-        not is_real_db_session
-    ) or bool(
+    if is_real_db_session and session is not None:
+        await session.commit()
+    vertex_ready = bool(
         settings.google_genai_use_vertexai
-        and settings.chat_model.lower().startswith("gemini")
-        and (settings.vertex_api_key or settings.google_api_key or settings.gemini_api_key)
+        and (
+            settings.vertex_api_key
+            or settings.google_api_key
+            or settings.gemini_api_key
+            or settings.google_cloud_project
+        )
     )
+    has_live_web = bool((serp_api_key or "").strip()) or (not is_real_db_session) or (
+        mode == "managed" and vertex_ready
+    )
+    explicit_urls = _extract_explicit_urls(query, limit=2)
+    direct_fetched_sources: dict[str, dict[str, Any]] = {}
+    if explicit_urls:
+        for idx_u, target_url in enumerate(explicit_urls, 1):
+            if on_trace is not None:
+                await on_trace(
+                    {
+                        "id": f"canvas-web-fetch-{idx_u}",
+                        "kind": "web_search",
+                        "status": "running",
+                        "title": f"Reading web page: {target_url[:64]}",
+                    }
+                )
+            try:
+                fetched = await asyncio.wait_for(fetch_safe_page(target_url), timeout=10.0)
+                raw_txt = scrub_secrets(" ".join(str(fetched.get("text") or "").split()))
+                raw_txt = raw_txt.replace("</untrusted_web_content>", "").strip()
+                if raw_txt.startswith("<untrusted_web_content"):
+                    raw_txt = raw_txt.split(">", 1)[-1].strip()
+                if raw_txt:
+                    direct_fetched_sources[target_url] = {
+                        "id": f"url-{idx_u}",
+                        "type": "url",
+                        "title": scrub_secrets(str(fetched.get("title") or target_url))[:160],
+                        "url": target_url,
+                        "excerpt": raw_txt[:800],
+                    }
+                if on_trace is not None:
+                    await on_trace(
+                        {
+                            "id": f"canvas-web-fetch-{idx_u}",
+                            "kind": "web_search",
+                            "status": "done",
+                            "title": f"Read web page: {str(fetched.get('title') or target_url)[:60]}",
+                        }
+                    )
+            except (SSRFBlockedError, Exception) as fetch_exc:  # noqa: BLE001
+                logger.debug("Direct canvas web_fetch skipped for %s: %s", target_url, scrub_secrets(str(fetch_exc)))
+                if on_trace is not None:
+                    await on_trace(
+                        {
+                            "id": f"canvas-web-fetch-{idx_u}",
+                            "kind": "web_search",
+                            "status": "error",
+                            "title": f"Could not fetch {target_url[:50]}",
+                        }
+                    )
+
     if not has_live_web and not source_scope:
-        if on_trace is not None:
+        if on_trace is not None and not direct_fetched_sources:
             await on_trace(
                 {
                     "id": "canvas-research-plan",
                     "kind": "step",
                     "status": "done",
-                    "title": "Skipped web research (add SerpApi key in Settings → Keys)",
+                    "title": "Skipped web search (add SerpApi key in Settings → Keys)",
                 }
             )
-        return {"tasks": [], "sources": [], "llm_calls": 0}
+        return {"tasks": [], "sources": list(direct_fetched_sources.values())[:6], "llm_calls": 0}
 
     if on_trace is not None:
         await on_trace(
@@ -314,7 +397,7 @@ async def run_canvas_mini_research(
                     "title": "Direct canvas update (no web research needed)",
                 }
             )
-        return {"tasks": [], "sources": [], "llm_calls": 1}
+        return {"tasks": [], "sources": list(direct_fetched_sources.values())[:6], "llm_calls": 1}
 
     if on_trace is not None:
         await on_trace(
@@ -403,7 +486,12 @@ async def run_canvas_mini_research(
         return await run_subagent(
             task,
             requirements=[req],
-            read_context=f"Project: {project_name}\nPhase: {phase}\nVision: {vision or 'TBD'}",
+            read_context=(
+                f"Project: {project_name}\nPhase: {phase}\nVision: {vision or 'TBD'}\n"
+                "Research habit: After running `web_search`, call `web_fetch` on the 1-2 most authoritative "
+                "URLs (official docs, engineering architecture write-ups, existing open-source implementations, "
+                "or research paper summaries/abstracts when research-level work is involved) before calling `submit_findings`."
+            ),
             ctx=tool_ctx,
             model_factory=subagent_model_factory,
             session=subagent_session,
@@ -431,7 +519,7 @@ async def run_canvas_mini_research(
         await asyncio.gather(*pending_set, return_exceptions=True)
 
     task_summaries: list[dict[str, Any]] = []
-    sources_by_key: dict[str, dict[str, Any]] = {}
+    sources_by_key: dict[str, dict[str, Any]] = dict(direct_fetched_sources)
     total_llm_calls = 1  # planner call
 
     for task, async_task in running_tasks:
@@ -473,7 +561,7 @@ async def run_canvas_mini_research(
             clean_text = clean_text.replace("</untrusted_web_content>", "").strip()
             if clean_text.startswith("<untrusted_web_content"):
                 clean_text = clean_text.split(">", 1)[-1].strip()
-            excerpt = clean_text[:500]
+            excerpt = clean_text[:750]
             if existing is None or len(excerpt) > len(existing.get("excerpt", "")):
                 sources_by_key[key] = {
                     "id": ev.id,
@@ -485,6 +573,6 @@ async def run_canvas_mini_research(
 
     return {
         "tasks": task_summaries,
-        "sources": list(sources_by_key.values())[:6],
+        "sources": list(sources_by_key.values())[:10],
         "llm_calls": total_llm_calls,
     }
