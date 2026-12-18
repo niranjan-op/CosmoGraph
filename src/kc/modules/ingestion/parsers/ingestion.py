@@ -16,12 +16,12 @@ from src.kc.modules.ingestion.embedder import (
     embed_documents,
 )
 from src.kc.modules.ingestion.images import describe_image, image_chunk
-from src.kc.modules.ingestion.parsers.docling_parser import parse_and_chunk
 from src.kc.modules.ingestion.parsers.parse import (
     JobCancelledError,
     is_cancel_requested,
     set_job_stage,
 )
+from src.kc.modules.ingestion.parsers.router import parse_and_chunk
 
 EMBED_CONCURRENCY = 8
 EMBED_BATCH_SIZE = 32
@@ -93,6 +93,7 @@ async def chunker(row):
             doc["mime_type"],
             doc_uuid_str,
             storage_path=doc["storage_path"],
+            user_uuid=str(row["user_uuid"]) if row.get("user_uuid") else None,
         )
         chunks = parsed["chunks"]
         doc_kind = parsed.get("doc_kind", "other")

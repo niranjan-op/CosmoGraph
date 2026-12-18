@@ -47,7 +47,7 @@ class TaskRegistry:
 
 
 async def claim(worker_id: str):
-    # Lease must outlast a full ingest (Docling on large PDFs can exceed 5 min); otherwise a
+    # Lease must outlast a full ingest (cloud parsing + graph extraction on large PDFs); otherwise a
     # sibling worker's reap() requeues a still-running job and it gets processed twice.
     async with SessionLocal() as session:
         row = (await session.execute(text("""

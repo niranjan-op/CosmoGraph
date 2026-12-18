@@ -2,7 +2,7 @@
 name = "cosmograph"
 version = "0.1.0"
 requires-python = ">=3.13"
-# API image: keep this slim (no docling / torch).
+# Slim, 100% permissive (MIT/BSD/Apache-2.0) stack: INT8 ONNX embeddings + lightweight parsers (no docling / torch).
 dependencies = [
     "fastapi[standard]>=0.141",
     "sqlalchemy[asyncio]>=2.1",
@@ -16,9 +16,19 @@ dependencies = [
     "google-genai>=2.30.1",
     "neo4j>=5.28",
     "certifi",  # CA bundle for Aura TLS (see src/kc/modules/graph/aura.py)
+    "httpx>=0.28",
     "markdown-it-py>=3",
     "python-docx>=1.1",
+    "openpyxl>=3.1",
     "fpdf2>=2.8",
+    "pypdfium2>=4.30",
+    "pdfplumber>=0.11",
+    "pypdf>=5.0",
+    "pillow>=11.0",
+    "numpy>=2.0",
+    "onnxruntime>=1.20",
+    "tokenizers>=0.20",
+    "huggingface-hub>=0.27",
     "langgraph==1.2.25",
     "langgraph-checkpoint-postgres==3.2.1",
     "langchain-core==1.8.5",
@@ -27,12 +37,8 @@ dependencies = [
 ]
 
 [dependency-groups]
-# Worker image only: `uv sync --group worker`.
-worker = [
-    "docling>=2.137",
-    "torch>=2.14,<2.15",  # torchvision 0.29.x is built against torch 2.14
-    "torchvision",  # direct dep so it comes from the same CPU index as torch (ABI match)
-]
+# Kept for backwards compatibility with scripts invoking `uv sync --group worker`.
+worker = []
 dev = [
     "pytest>=9.2",
     "pytest-asyncio",
@@ -42,16 +48,6 @@ dev = [
 
 [tool.uv]
 package = false  # app is run from the repo root (`src.kc...`, `main:app`), not installed
-
-# Linux (the worker image) gets CPU-only torch; Windows dev keeps the default wheel.
-[tool.uv.sources]
-torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
-torchvision = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

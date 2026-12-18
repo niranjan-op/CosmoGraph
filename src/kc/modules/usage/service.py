@@ -37,6 +37,8 @@ VALID_USAGE_KINDS = {
     "api_request",
     "doc_export",
     "spend_micros",
+    "llamaparse_credits",
+    "reducto_micros",
 }
 
 

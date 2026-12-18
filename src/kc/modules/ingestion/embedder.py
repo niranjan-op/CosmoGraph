@@ -1,64 +1,122 @@
-"""Local 768-dim text embeddings via BAAI/bge-base-en-v1.5 (matches chunks.embedding vector(768)).
+"""Local 768-dim text embeddings via INT8-quantized ONNX Runtime (`BAAI/bge-base-en-v1.5`).
 
-Runs locally on CPU/GPU via HuggingFace `transformers` + `torch` with CLS pooling and L2 normalisation.
+Runs locally on CPU via `onnxruntime` + HuggingFace `tokenizers` (MIT / Apache-2.0, zero PyTorch)
+with CLS pooling and L2 normalization. Keeps `settings.embed_model` ("BAAI/bge-base-en-v1.5") as
+the DB model tag so existing `vector(768)` rows remain compatible without re-indexing.
 """
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 from typing import Any
+
+import numpy as np
 
 from src.kc.core.config import settings
 
 EMBED_DIMS = 768
+EMBED_MAX_LENGTH = 512
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 _MODEL_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
-_LOADED_MODELS: dict[str, tuple[Any, Any, str]] = {}
+# Cache key: (repo_id, onnx_filename) -> (tokenizer, ort_session, input_names)
+_LOADED_MODELS: dict[tuple[str, str], tuple[Any, Any, set[str]]] = {}
 
 
-def _get_local_embedder(model_name: str) -> tuple[Any, Any, str]:
+def _resolve_onnx_source(model_name: str) -> tuple[str, str]:
+    """Map logical `embed_model` (e.g. `BAAI/bge-base-en-v1.5`) to its INT8 ONNX HuggingFace repo/file."""
+    configured_logical = (settings.embed_model or "").strip()
+    if model_name == configured_logical or model_name == "BAAI/bge-base-en-v1.5":
+        return settings.embed_onnx_repo, settings.embed_onnx_filename
+    return model_name, settings.embed_onnx_filename
+
+
+def _download_onnx_assets(repo_id: str, onnx_filename: str) -> tuple[str, str]:
+    from huggingface_hub import hf_hub_download
+
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {"1", "true", "yes"}
+    model_path = hf_hub_download(repo_id=repo_id, filename=onnx_filename, local_files_only=offline)
+    tokenizer_path = hf_hub_download(repo_id=repo_id, filename="tokenizer.json", local_files_only=offline)
+    return model_path, tokenizer_path
+
+
+def _get_local_embedder(model_name: str) -> tuple[Any, Any, set[str]]:
+    repo_id, onnx_filename = _resolve_onnx_source(model_name)
+    cache_key = (repo_id, onnx_filename)
     with _MODEL_LOCK:
-        cached = _LOADED_MODELS.get(model_name)
+        cached = _LOADED_MODELS.get(cache_key)
         if cached is not None:
             return cached
 
-        import torch
-        from transformers import AutoModel, AutoTokenizer
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        tokenizer = AutoTokenizer.from_pretrained(model_name)
-        model = AutoModel.from_pretrained(model_name).to(device)
-        model.eval()
+        model_path, tokenizer_path = _download_onnx_assets(repo_id, onnx_filename)
 
-        _LOADED_MODELS[model_name] = (tokenizer, model, device)
-        return tokenizer, model, device
+        tokenizer = Tokenizer.from_file(tokenizer_path)
+        tokenizer.enable_truncation(max_length=EMBED_MAX_LENGTH)
+        pad_id = tokenizer.token_to_id("[PAD]")
+        tokenizer.enable_padding(
+            pad_id=pad_id if pad_id is not None else 0,
+            pad_token="[PAD]",
+        )
+
+        sess_options = ort.SessionOptions()
+        threads = max(1, int(settings.embed_onnx_threads))
+        sess_options.intra_op_num_threads = threads
+        sess_options.inter_op_num_threads = 1
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        session = ort.InferenceSession(
+            model_path,
+            sess_options=sess_options,
+            providers=["CPUExecutionProvider"],
+        )
+        input_names = {inp.name for inp in session.get_inputs()}
+
+        loaded = (tokenizer, session, input_names)
+        _LOADED_MODELS[cache_key] = loaded
+        return loaded
+
+
+def preload_embedder(model_name: str | None = None) -> None:
+    """Download/cache ONNX weights and tokenizer (used during Docker build or worker warmup)."""
+    repo_id, onnx_filename = _resolve_onnx_source(model_name or settings.embed_model)
+    _download_onnx_assets(repo_id, onnx_filename)
 
 
 def _encode_texts_sync(texts: list[str], model_name: str) -> list[list[float]]:
     if not texts:
         return []
 
-    import torch
-    import torch.nn.functional as F
+    tokenizer, session, input_names = _get_local_embedder(model_name)
+    with _INFER_LOCK:
+        encodings = tokenizer.encode_batch(texts)
+        input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
+        attention_mask = np.asarray([enc.attention_mask for enc in encodings], dtype=np.int64)
 
-    tokenizer, model, device = _get_local_embedder(model_name)
-    with _INFER_LOCK, torch.no_grad():
-        encoded = tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=512,
-            return_tensors="pt",
-        )
-        encoded = {k: v.to(device) for k, v in encoded.items()}
-        outputs = model(**encoded)
-        # BGE models use CLS pooling (first token of last_hidden_state)
-        pooled = outputs.last_hidden_state[:, 0]
-        normalized = F.normalize(pooled, p=2, dim=1)
+        feed: dict[str, np.ndarray] = {}
+        if "input_ids" in input_names:
+            feed["input_ids"] = input_ids
+        if "attention_mask" in input_names:
+            feed["attention_mask"] = attention_mask
+        if "token_type_ids" in input_names:
+            feed["token_type_ids"] = np.asarray([enc.type_ids for enc in encodings], dtype=np.int64)
 
-    return normalized.cpu().tolist()
+        outputs = session.run(None, feed)
+        token_embeddings = np.asarray(outputs[0], dtype=np.float32)
+
+    # BGE models use CLS pooling (first token of last_hidden_state) + L2 normalization.
+    if token_embeddings.ndim == 3:
+        pooled = token_embeddings[:, 0, :]
+    else:
+        pooled = token_embeddings
+
+    norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+    normalized = pooled / np.maximum(norms, 1e-12)
+    return normalized.tolist()
 
 
 async def embed_documents(texts: list[str]) -> list[list[float]]:

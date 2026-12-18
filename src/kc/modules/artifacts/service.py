@@ -616,7 +616,7 @@ async def add_artifact_to_knowledge_base(
     ).mappings().one()
 
     doc_uuid_str = str(doc_row["doc_uuid"])
-    from src.kc.modules.ingestion.parsers.docling_parser import parse_txt
+    from src.kc.modules.ingestion.parsers.local_formats import parse_txt
 
     parsed_txt = parse_txt(data_bytes, filename, doc_uuid_str)
     chunks = parsed_txt.get("chunks", []) if isinstance(parsed_txt, dict) else parsed_txt

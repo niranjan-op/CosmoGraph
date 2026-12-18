@@ -66,7 +66,7 @@ async def _run_with_heartbeat(handler, job, worker_id: str) -> None:
 
 
 async def _run_ingest(job):
-    # Lazy-import Docling/PyTorch so FastAPI/Uvicorn binds PORT=8080 immediately on cold start.
+    # Lazy-import ingestion modules so FastAPI/Uvicorn binds PORT=8080 immediately on cold start.
     from src.kc.modules.ingestion.parsers.ingestion import chunker
 
     return await chunker(job)

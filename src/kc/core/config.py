@@ -101,7 +101,23 @@ class Settings(DbSettings):
     google_cloud_location: str | None = None
     image_model: str = "nvidia/nemotron-3.5-super-vl:free"
     embed_model: str = "BAAI/bge-base-en-v1.5"
+    embed_onnx_repo: str = "Qdrant/bge-base-en-v1.5-onnx-Q"
+    embed_onnx_filename: str = "model_optimized.onnx"
+    embed_onnx_threads: int = 4
     chat_model: str = "nvidia/nemotron-3.5-lightning:free"
+
+    # Tiered PDF parsing cascade: Smart-Skip (local) -> LlamaParse -> Reducto -> Local + Vision LLM
+    pdf_smart_skip_enabled: bool = True
+    llamaparse_api_key: str | None = None
+    llamaparse_base_url: str = "https://api.cloud.llamaindex.ai"
+    llamaparse_tier: Literal["fast", "cost_effective", "agentic", "agentic_plus"] = "cost_effective"
+    llamaparse_global_monthly_credits: int = 10000
+    llamaparse_user_monthly_credits: int = 400
+    reducto_api_key: str | None = None
+    reducto_base_url: str = "https://platform.reducto.ai"
+    reducto_model: Literal["r-1", "r-1-mini"] = "r-1"
+    reducto_global_budget_usd: float = 150.0
+    reducto_user_budget_usd: float = 6.0
     # Output cap for the chat agent's final answer (thinking + answer on Gemini; completion on OpenRouter).
     chat_max_output_tokens: int = 40000
     # Chat Window Limits & Rolling Compaction
