@@ -38,7 +38,6 @@ import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { CopyButton } from '../components/shared/CopyButton'
 import { LastUpdatedBadge } from '../components/shared/LastUpdatedBadge'
 import { ProjectVaultDialog } from '../components/vault/ProjectVaultDialog'
-import { PasswordInput } from '../components/shared/PasswordInput'
 import {
   ResizableHandle,
   ResizablePanel,
@@ -70,8 +69,10 @@ import {
 } from '../components/chat/ChatComposer'
 import { DeepResearchPanel } from '../components/chat/DeepResearchPanel'
 import { MessageActions } from '../components/chat/MessageActions'
-import { ModelTiersSettings } from '../components/settings/ModelTiersSettings'
-import { UserProfileSettings } from '../components/settings/UserProfileSettings'
+import {
+  WorkspaceSettingsDialog,
+  type WorkspaceSettingsTab,
+} from '../components/settings/WorkspaceSettingsDialog'
 import { Orb } from '../components/ui/orb'
 import { Badge } from '../components/ui/badge'
 import { Bubble, BubbleContent } from '../components/ui/bubble'
@@ -116,7 +117,6 @@ import {
 } from '../components/ui/empty'
 import {
   Field,
-  FieldDescription,
   FieldGroup,
   FieldLabel,
 } from '../components/ui/field'
@@ -139,7 +139,6 @@ import {
   MessageScrollerProvider,
   MessageScrollerViewport,
 } from '../components/ui/message-scroller'
-import { Progress } from '../components/ui/progress'
 import {
   Select,
   SelectContent,
@@ -157,12 +156,6 @@ import { GraphLoader } from '../components/shared/GraphLoader'
 import { Skeleton } from '../components/ui/skeleton'
 import { Spinner } from '../components/ui/spinner'
 import { useMediaQuery } from '../hooks/use-media-query'
-import {
-  Tabs,
-  TabsContent,
-  TabsList,
-  TabsTrigger,
-} from '../components/ui/tabs'
 import { Textarea } from '../components/ui/textarea'
 import {
   Trace,
@@ -187,7 +180,6 @@ import {
   deleteArtifactApi,
   deleteConversationApi,
   deleteDocumentApi,
-  deleteProjectApi,
   deleteProjectInviteApi,
   enqueueArtifactGenerationApi,
   exportArtifactApi,
@@ -214,8 +206,6 @@ import {
   updateConversationApi,
   updateExcludedSourcesApi,
   updateProjectApi,
-  updateProjectDescriptionApi,
-  updateSearchLimitsApi,
   validateUploadFile,
   type ArtifactDetailRecord,
   type ArtifactExportFormat,
@@ -241,27 +231,21 @@ import {
   subscribeAgentOrbStyle,
   subscribeResearchRun,
   syncResearchRunSnapshot,
-  loadSearchLimits,
   loadWorkspaceState,
-  MANAGED_SEARCHES_PER_USER_PER_DAY,
   mapApiConversationToWorkspace,
   mapApiDocumentToWorkspace,
   mapApiMessageToWorkspace,
   queryWorkspaceAgent,
   removeProjectFromState,
   runThemeViewTransition,
-  saveProjectLocalMeta,
   saveSearchLimits,
   saveWorkspaceState,
   setAppTheme,
-  SERP_MAX_PER_HOUR,
-  SERP_MAX_PER_MONTH,
   setLlmByokKey,
   setSerpApiKey,
   subscribeAppTheme,
   syncProjectsWithBackend,
   syncProjectWorkspaceData,
-  validateSearchLimits,
   type AgentOrbStyle,
   type AgentQueryMode,
   type ConversationVisibility,
@@ -271,7 +255,6 @@ import {
   type MessageCitation,
   type MessageTraceStep,
   type ResearchRunLiveState,
-  type SearchLimits,
   type WorkspaceConversation,
   type WorkspaceMessage,
 } from '../lib/workspaceStore'
@@ -423,46 +406,6 @@ function AgentResponseOrbAvatar({
       />
     </div>
   )
-}
-
-function formatCompactNumber(value: number): string {
-  if (!Number.isFinite(value)) return '0'
-  if (Math.abs(value) >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(1)}M`
-  }
-  if (Math.abs(value) >= 10_000) {
-    return `${(value / 1_000).toFixed(1)}k`
-  }
-  return value.toLocaleString()
-}
-
-function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let val = bytes
-  let idx = 0
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx += 1
-  }
-  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
-}
-
-function formatUsageWindowLabel(windowName: string): string {
-  switch (windowName) {
-    case 'daily':
-      return 'Daily'
-    case 'hourly':
-      return 'Hourly'
-    case 'monthly':
-      return 'Monthly'
-    case 'concurrent':
-      return 'Active'
-    case 'total':
-      return 'All-time'
-    default:
-      return windowName
-  }
 }
 
 const LazyKnowledgeGraphSection = React.lazy(
@@ -866,29 +809,11 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   // Workspace Settings dialog state (General, Profile, Model Tiers, Quotas, Search & Keys)
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false)
-  const [settingsTab, setSettingsTab] = useState<
-    'general' | 'profile' | 'models' | 'quotas' | 'keys'
-  >('general')
-  const [settingsNameDraft, setSettingsNameDraft] = useState('')
-  const [settingsDescDraft, setSettingsDescDraft] = useState('')
-  const [settingsMemoryDraft, setSettingsMemoryDraft] = useState('')
-  const [settingsMemoryEnabled, setSettingsMemoryEnabled] = useState(true)
-  const [generalSavedNote, setGeneralSavedNote] = useState<string | null>(null)
-
-  const [serpKeyDraft, setSerpKeyDraft] = useState(() => getSerpApiKey() || '')
+  const [settingsTab, setSettingsTab] = useState<WorkspaceSettingsTab>('general')
   const [savedSerpKeyPresent, setSavedSerpKeyPresent] = useState(() =>
     Boolean(getSerpApiKey()),
   )
-  const [llmByokKeyDraft, setLlmByokKeyDraft] = useState(() => getLlmByokKey() || '')
-  const [searchLimitsDraft, setSearchLimitsDraft] = useState<SearchLimits>(() =>
-    loadSearchLimits(),
-  )
-  const [searchSettingsMessage, setSearchSettingsMessage] = useState<{
-    kind: 'ok' | 'err'
-    text: string
-  } | null>(null)
 
-  const [deleteConfirmInput, setDeleteConfirmInput] = useState('')
   const [pendingDelete, setPendingDelete] = useState<{
     kind: 'conversation' | 'document' | 'artifact' | 'invite'
     id: string
@@ -901,173 +826,9 @@ export function ProjectWorkspacePage(): React.ReactElement {
   )
   const webSearchConfigured = savedSerpKeyPresent || vertexSearchEnabled
 
-  const openSettingsDialog = (
-    tab: 'general' | 'profile' | 'models' | 'quotas' | 'keys' = 'general',
-  ): void => {
+  const openSettingsDialog = (tab: WorkspaceSettingsTab = 'general'): void => {
     setSettingsTab(tab)
-    handleOpenSettingsDialog(true)
-  }
-
-  const handleOpenSettingsDialog = (open: boolean): void => {
-    setSettingsDialogOpen(open)
-    if (!open) {
-      setSettingsTab('general')
-      return
-    }
-    if (open && project) {
-      setSettingsNameDraft(project.name)
-      setSettingsDescDraft(project.description)
-      setSettingsMemoryDraft(project.memory || '')
-      setSettingsMemoryEnabled(project.memory_enabled !== false)
-      setGeneralSavedNote(null)
-      const activeSerp = getSerpApiKey() || ''
-      setSerpKeyDraft(activeSerp)
-      setSavedSerpKeyPresent(Boolean(activeSerp))
-      setLlmByokKeyDraft(getLlmByokKey() || '')
-      setSearchLimitsDraft(loadSearchLimits())
-      setSearchSettingsMessage(null)
-      setDeleteConfirmInput('')
-      const token = getEffectiveIdToken(user?.idToken)
-      if (token) {
-        void fetchUsageSummaryApi(token)
-          .then((summary) => {
-            setUsageSummary(summary)
-            if (summary.search_limits) {
-              saveSearchLimits(summary.search_limits)
-              setSearchLimitsDraft(summary.search_limits)
-            }
-          })
-          .catch(() => {
-            // Usage summary fetch failures are non-blocking for opening Settings
-          })
-      }
-    }
-  }
-
-  const handleSaveGeneralAndMemory = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault()
-    if (!project) return
-    const cleanName = settingsNameDraft.trim()
-    if (!cleanName) return
-    const cleanDesc = settingsDescDraft.trim()
-    if (cleanDesc.length > 2000) {
-      setWorkspaceError('Project description must be at most 2,000 characters.')
-      return
-    }
-    const cleanMemory = settingsMemoryDraft.trim()
-
-    setWorkspaceError(null)
-    try {
-      const token = getEffectiveIdToken(user?.idToken)
-      if (!token) {
-        throw new Error('Authentication required to update project details.')
-      }
-      if (cleanName !== project.name) {
-        await updateProjectApi(token, project.project_uuid, cleanName)
-      }
-      if (cleanDesc !== (project.description || '').trim()) {
-        await updateProjectDescriptionApi(
-          token,
-          project.project_uuid,
-          cleanDesc || null,
-        )
-      }
-      saveProjectLocalMeta(project.project_uuid, {
-        description: cleanDesc,
-        memory: cleanMemory,
-        memory_enabled: settingsMemoryEnabled,
-      })
-
-      updateStore((prev) => ({
-        ...prev,
-        projects: prev.projects.map((p) =>
-          p.project_uuid === project.project_uuid
-            ? {
-              ...p,
-              name: cleanName,
-              description: cleanDesc,
-              memory: cleanMemory,
-              memory_enabled: settingsMemoryEnabled,
-            }
-            : p,
-        ),
-      }))
-      setGeneralSavedNote('Project details and description saved.')
-    } catch (err) {
-      setGeneralSavedNote(null)
-      setWorkspaceError(
-        err instanceof Error ? err.message : 'Failed to save project settings.',
-      )
-    }
-  }
-
-  const handleSaveSearchAndApiSettings = async (
-    e: React.FormEvent,
-  ): Promise<void> => {
-    e.preventDefault()
-    const validationErr = validateSearchLimits(searchLimitsDraft)
-    if (validationErr) {
-      setSearchSettingsMessage({ kind: 'err', text: validationErr })
-      return
-    }
-    try {
-      const token = getEffectiveIdToken(user?.idToken)
-      if (!token) {
-        throw new Error('Authentication required to save search limits.')
-      }
-      setSerpApiKey(serpKeyDraft)
-      setSavedSerpKeyPresent(Boolean(serpKeyDraft.trim()))
-      setSerpKeyDraft(serpKeyDraft.trim())
-      setLlmByokKey(llmByokKeyDraft)
-      if (llmByokKeyDraft.trim()) {
-        setExecutionMode('byok')
-      }
-      const savedLimits = await updateSearchLimitsApi(token, {
-        serp_per_hour: searchLimitsDraft.serp_per_hour,
-        serp_per_day: searchLimitsDraft.serp_per_day,
-        serp_per_month: searchLimitsDraft.serp_per_month,
-      })
-      saveSearchLimits(savedLimits)
-      setSearchLimitsDraft(savedLimits)
-      setSearchSettingsMessage({
-        kind: 'ok',
-        text: serpKeyDraft.trim()
-          ? 'SerpApi key kept in memory for this session only and rate limits synced to backend.'
-          : 'Search rate limits synced to backend; no personal SerpApi key held in memory.',
-      })
-    } catch (err) {
-      setSearchSettingsMessage({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Failed to save search limits.',
-      })
-    }
-  }
-
-  const isDeleteConfirmMatch = Boolean(
-    project &&
-    (deleteConfirmInput.trim() === project.name ||
-      deleteConfirmInput.trim() === `"${project.name}"`),
-  )
-
-  const handleDeleteProjectWorkspace = async (): Promise<void> => {
-    if (!project || !isDeleteConfirmMatch) return
-    setWorkspaceError(null)
-    try {
-      const token = getEffectiveIdToken(user?.idToken)
-      if (!token) {
-        throw new Error('Authentication required to delete project workspace.')
-      }
-      await deleteProjectApi(token, project.project_uuid)
-      const nextState = removeProjectFromState(store, project.project_uuid)
-      setStore(nextState)
-      saveWorkspaceState(nextState)
-      setSettingsDialogOpen(false)
-      navigate('/projects')
-    } catch (err) {
-      setWorkspaceError(
-        err instanceof Error ? err.message : 'Failed to delete project workspace.',
-      )
-    }
+    setSettingsDialogOpen(true)
   }
 
   const updateStore = (updater: (prev: typeof store) => typeof store): void => {
@@ -1161,7 +922,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
           setUsageSummary(usage)
           if (usage.search_limits) {
             saveSearchLimits(usage.search_limits)
-            setSearchLimitsDraft(usage.search_limits)
           }
         }
 
@@ -4087,1013 +3847,230 @@ export function ProjectWorkspacePage(): React.ReactElement {
             </DialogContent>
           </Dialog>
 
-          {/* Workspace Settings Dialog (General + Appearance + Delete, Quotas, Search & Keys) */}
-          <Dialog open={settingsDialogOpen} onOpenChange={handleOpenSettingsDialog}>
-            <DialogTrigger asChild>
-              <Button
-                variant="outline"
-                size="sm"
-                aria-label="Workspace Settings"
-                className="hidden md:inline-flex"
-              >
-                <SettingsIcon data-icon="inline-start" />
-                <span className="hidden lg:inline">Settings</span>
-              </Button>
-            </DialogTrigger>
-            <DialogContent
-              data-workspace-theme={store.theme}
-              className="max-h-[90dvh] w-[calc(100vw-1.5rem)] overflow-y-auto border-border bg-card font-sans text-foreground sm:max-w-2xl"
-            >
-              <DialogHeader className="gap-1.5">
-                <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
-                  Workspace Settings
-                </DialogTitle>
-                <DialogDescription className="text-sm leading-relaxed text-foreground/80">
-                  Manage workspace details, sharing, appearance, live usage quotas, and API keys.
-                </DialogDescription>
-              </DialogHeader>
+          {/* Workspace Settings Dialog (Shared across Project Workspace & Discovery Canvas) */}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label="Workspace Settings"
+            onClick={() => openSettingsDialog('general')}
+            className="hidden md:inline-flex"
+          >
+            <SettingsIcon data-icon="inline-start" />
+            <span className="hidden lg:inline">Settings</span>
+          </Button>
+          <WorkspaceSettingsDialog
+            open={settingsDialogOpen}
+            onOpenChange={setSettingsDialogOpen}
+            tab={settingsTab}
+            onTabChange={setSettingsTab}
+            theme={store.theme}
+            idToken={getEffectiveIdToken(user?.idToken) || null}
+            projectId={project.project_uuid}
+            projectName={project.name}
+            projectDescription={project.description}
+            projectMemory={project.memory || ''}
+            projectMemoryEnabled={project.memory_enabled !== false}
+            projectCapacity={{
+              role: project.role,
+              membersCount: 1 + project.invites.length,
+              maxMembers: project.max_members,
+              docsCount: projectDocuments.length,
+              maxDocs: project.max_docs,
+              conversationsCount: projectConversations.length,
+              artifactsCount: projectArtifacts.length,
+              dailyLlmCalls: project.daily_llm_calls,
+              dailyUploads: project.daily_uploads,
+            }}
+            usageSummary={usageSummary}
+            onUsageSummaryLoaded={setUsageSummary}
+            executionMode={executionMode}
+            onExecutionModeChange={setExecutionMode}
+            onOpenManageAccess={() => setCollabDialogOpen(true)}
+            onProjectDetailsSaved={(details) => {
+              updateStore((prev) => ({
+                ...prev,
+                projects: prev.projects.map((proj) =>
+                  proj.project_uuid === project.project_uuid
+                    ? {
+                        ...proj,
+                        name: details.name,
+                        description: details.description,
+                        memory: details.memory,
+                        memory_enabled: details.memory_enabled,
+                      }
+                    : proj,
+                ),
+              }))
+            }}
+            onDeletedProject={() => {
+              const nextState = removeProjectFromState(store, project.project_uuid)
+              setStore(nextState)
+              saveWorkspaceState(nextState)
+              navigate('/projects')
+            }}
+            onModelSetsUpdated={setModelSetOverrides}
+            onKeysAndLimitsSaved={({ hasSerpKey }) => {
+              setSavedSerpKeyPresent(hasSerpKey)
+            }}
+            onError={setWorkspaceError}
+            appearanceSection={
+              <div className="flex flex-col gap-4 border-t border-border pt-5">
+                <div className="flex flex-col gap-0.5">
+                  <h3 className="text-sm font-semibold text-foreground">Appearance</h3>
+                  <p className="text-[13px] leading-relaxed text-foreground/75">
+                    Customize workspace theme and the visual orb used for your assistant.
+                  </p>
+                </div>
 
-              <Tabs
-                value={settingsTab}
-                onValueChange={(val) =>
-                  setSettingsTab(
-                    val as 'general' | 'profile' | 'models' | 'quotas' | 'keys',
-                  )
-                }
-                className="w-full"
-              >
-                <TabsList className="flex h-auto w-full flex-wrap gap-1 bg-muted/60 p-1 sm:grid sm:grid-cols-5">
-                  <TabsTrigger
-                    value="general"
-                    data-testid="kc-settings-tab-general"
-                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
-                  >
-                    General
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="profile"
-                    data-testid="kc-settings-tab-profile"
-                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
-                  >
-                    Profile
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="models"
-                    data-testid="kc-settings-tab-models"
-                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
-                  >
-                    Model Tiers
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="quotas"
-                    data-testid="kc-settings-tab-quotas"
-                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
-                  >
-                    Quotas
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="keys"
-                    data-testid="kc-settings-tab-keys"
-                    className="flex-1 text-xs font-medium text-foreground/75 data-[state=active]:bg-card data-[state=active]:text-foreground sm:text-sm"
-                  >
-                    Search &amp; Keys
-                  </TabsTrigger>
-                </TabsList>
-
-                {/* TAB 1: General (Details, Sharing, Appearance, Delete Workspace) */}
-                <TabsContent value="general" className="mt-5 flex flex-col gap-6">
-                  {/* Section 1: Workspace Details */}
-                  <form
-                    onSubmit={handleSaveGeneralAndMemory}
-                    className="flex flex-col gap-4"
-                  >
-                    <FieldGroup className="gap-4">
-                      <Field className="gap-1.5">
-                        <FieldLabel
-                          htmlFor="settings-project-name"
-                          className="text-sm font-medium text-foreground"
-                        >
-                          Workspace Name
-                        </FieldLabel>
-                        <Input
-                          id="settings-project-name"
-                          required
-                          value={settingsNameDraft}
-                          onChange={(e) => {
-                            setSettingsNameDraft(e.target.value)
-                            setGeneralSavedNote(null)
-                          }}
-                          className="text-sm text-foreground"
-                        />
-                      </Field>
-
-                      <Field className="gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel
-                            htmlFor="settings-project-desc"
-                            className="text-sm font-medium text-foreground"
-                          >
-                            Project Description
-                          </FieldLabel>
-                          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                            {settingsDescDraft.length.toLocaleString()}/2,000
-                          </span>
-                        </div>
-                        <Textarea
-                          id="settings-project-desc"
-                          data-testid="kc-settings-project-desc"
-                          rows={3}
-                          maxLength={2000}
-                          placeholder="Describe this project's domain, goals, or scope (injected into agent context)..."
-                          value={settingsDescDraft}
-                          onChange={(e) => {
-                            setSettingsDescDraft(e.target.value)
-                            setGeneralSavedNote(null)
-                          }}
-                          className="text-sm text-foreground"
-                        />
-                      </Field>
-
-                      <Field className="gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel
-                            htmlFor="settings-project-memory"
-                            className="text-sm font-medium text-foreground"
-                          >
-                            Workspace Notes
-                          </FieldLabel>
-                          <div className="flex items-center gap-2">
-                            <Checkbox
-                              id="settings-memory-enabled"
-                              checked={settingsMemoryEnabled}
-                              onCheckedChange={(checked) => {
-                                setSettingsMemoryEnabled(checked === true)
-                                setGeneralSavedNote(null)
-                              }}
-                            />
-                            <FieldLabel
-                              htmlFor="settings-memory-enabled"
-                              className="cursor-pointer text-xs font-medium text-foreground/80"
-                            >
-                              Enabled
-                            </FieldLabel>
-                          </div>
-                        </div>
-                        <Textarea
-                          id="settings-project-memory"
-                          rows={3}
-                          disabled={!settingsMemoryEnabled}
-                          placeholder="Standing notes, domain terminology, or conventions for this workspace..."
-                          value={settingsMemoryDraft}
-                          onChange={(e) => {
-                            setSettingsMemoryDraft(e.target.value)
-                            setGeneralSavedNote(null)
-                          }}
-                          className="text-sm text-foreground"
-                        />
-                      </Field>
-                    </FieldGroup>
-
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      {generalSavedNote ? (
-                        <p className="text-sm font-medium text-primary">
-                          {generalSavedNote}
-                        </p>
-                      ) : (
-                        <span />
-                      )}
-                      <Button type="submit" size="sm" className="text-sm font-medium">
-                        Save Changes
-                      </Button>
-                    </div>
-                  </form>
-
-                  {/* Section 2: Sharing (Workspace ID removed — clean sharing controls only) */}
-                  <div className="flex flex-col gap-3 border-t border-border pt-5">
-                    <div className="flex flex-col gap-0.5">
-                      <h3 className="text-sm font-semibold text-foreground">
-                        Sharing
-                      </h3>
-                      <p className="text-[13px] leading-relaxed text-foreground/75">
-                        Share this workspace link or invite collaborators ({1 + project.invites.length} of {project.max_members} seats used).
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3">
-                      <div className="flex items-center gap-2.5">
-                        <Share2Icon className="size-4 shrink-0 text-primary" />
-                        <span className="text-sm font-medium text-foreground">
-                          Workspace link &amp; collaborators
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <CopyButton
-                          value={
-                            typeof window !== 'undefined'
-                              ? `${window.location.origin}/projects/${project.project_uuid}`
-                              : `/projects/${project.project_uuid}`
-                          }
-                          label="Copy share link"
-                          copiedLabel="Link copied"
-                          showLabel
-                        />
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => {
-                            setSettingsDialogOpen(false)
-                            setCollabDialogOpen(true)
-                          }}
-                          className="text-xs font-medium"
-                        >
-                          <UsersIcon data-icon="inline-start" />
-                          Manage Access
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Section 3: Appearance (Integrated Theme + Agent Orb Style) */}
-                  <div className="flex flex-col gap-4 border-t border-border pt-5">
-                    <div className="flex flex-col gap-0.5">
-                      <h3 className="text-sm font-semibold text-foreground">
-                        Appearance
-                      </h3>
-                      <p className="text-[13px] leading-relaxed text-foreground/75">
-                        Customize workspace theme and the visual orb used for your assistant.
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3">
-                      <div className="flex flex-col gap-0.5">
-                        <span className="text-sm font-medium text-foreground">
-                          Color Theme
-                        </span>
-                        <span className="text-xs text-foreground/75">
-                          Currently using {store.theme === 'dark' ? 'Dark' : 'Light'} mode
-                        </span>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={toggleTheme}
-                        className="text-xs font-medium"
-                      >
-                        {store.theme === 'dark' ? (
-                          <>
-                            <SunIcon data-icon="inline-start" />
-                            Switch to Light
-                          </>
-                        ) : (
-                          <>
-                            <MoonIcon data-icon="inline-start" />
-                            Switch to Dark
-                          </>
-                        )}
-                      </Button>
-                    </div>
-
-                    <div
-                      className="grid grid-cols-1 gap-3 sm:grid-cols-2"
-                      role="radiogroup"
-                      aria-label="Agent Orb Style Selection"
-                    >
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={currentOrbStyle === 'sphere'}
-                        onClick={() => handleSelectOrbStyle('sphere')}
-                        className={cn(
-                          'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          currentOrbStyle === 'sphere'
-                            ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
-                            : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
-                        )}
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={cn(
-                                'flex size-4 items-center justify-center rounded-full border transition-colors',
-                                currentOrbStyle === 'sphere'
-                                  ? 'border-primary bg-primary text-primary-foreground'
-                                  : 'border-foreground/40',
-                              )}
-                            >
-                              {currentOrbStyle === 'sphere' && (
-                                <span className="size-1.5 rounded-full bg-primary-foreground" />
-                              )}
-                            </span>
-                            <span className="text-sm font-semibold text-foreground">
-                              Celestial Sphere
-                            </span>
-                          </div>
-                          {currentOrbStyle === 'sphere' && (
-                            <Badge
-                              variant="secondary"
-                              className="px-2 py-0.5 text-xs font-medium text-primary"
-                            >
-                              Active
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
-                          <AuraBlob
-                            variant="hero"
-                            color={auraPalette.color}
-                            midColor={auraPalette.midColor}
-                            deepColor={auraPalette.deepColor}
-                            backgroundColor="transparent"
-                            cursorInteraction
-                            className="size-full"
-                          />
-                        </div>
-                        <p className="text-xs leading-relaxed text-foreground/75">
-                          Luminous gaseous sphere with subtle ambient glow.
-                        </p>
-                      </button>
-
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={currentOrbStyle === 'ring'}
-                        onClick={() => handleSelectOrbStyle('ring')}
-                        className={cn(
-                          'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          currentOrbStyle === 'ring'
-                            ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
-                            : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
-                        )}
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={cn(
-                                'flex size-4 items-center justify-center rounded-full border transition-colors',
-                                currentOrbStyle === 'ring'
-                                  ? 'border-primary bg-primary text-primary-foreground'
-                                  : 'border-foreground/40',
-                              )}
-                            >
-                              {currentOrbStyle === 'ring' && (
-                                <span className="size-1.5 rounded-full bg-primary-foreground" />
-                              )}
-                            </span>
-                            <span className="text-sm font-semibold text-foreground">
-                              Fluid Ring
-                            </span>
-                          </div>
-                          {currentOrbStyle === 'ring' && (
-                            <Badge
-                              variant="secondary"
-                              className="px-2 py-0.5 text-xs font-medium text-primary"
-                            >
-                              Active
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
-                          <Orb
-                            variant="hero"
-                            colors={[
-                              auraPalette.color,
-                              auraPalette.midColor,
-                              auraPalette.deepColor,
-                            ]}
-                            backgroundColor="transparent"
-                            rotateOnHover
-                            followCursor
-                            intro={false}
-                            className="size-full"
-                          />
-                        </div>
-                        <p className="text-xs leading-relaxed text-foreground/75">
-                          Organic chromatic ring with kinetic light trails.
-                        </p>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Section 4: Delete Workspace (Integrated into General) */}
-                  <div className="flex flex-col gap-3.5 border-t border-border pt-5">
-                    <div className="flex flex-col gap-4 rounded-xl border border-destructive/45 bg-destructive/8 p-4">
-                      <div className="flex flex-col gap-1">
-                        <h3 className="text-sm font-semibold text-destructive">
-                          Delete Workspace
-                        </h3>
-                        <p className="text-[13px] leading-relaxed text-foreground/80">
-                          Deleting <strong className="font-semibold text-foreground">&quot;{project.name}&quot;</strong> permanently removes its uploaded documents, indexed passages, knowledge graph entities, and conversation history.
-                        </p>
-                      </div>
-
-                      <Field className="gap-1.5">
-                        <FieldLabel
-                          htmlFor="delete-project-confirm-input"
-                          className="text-sm font-medium text-foreground"
-                        >
-                          Type <span className="font-semibold text-foreground">&quot;{project.name}&quot;</span> to confirm deletion
-                        </FieldLabel>
-                        <Input
-                          id="delete-project-confirm-input"
-                          type="text"
-                          placeholder={project.name}
-                          value={deleteConfirmInput}
-                          onChange={(e) => setDeleteConfirmInput(e.target.value)}
-                          className="text-sm text-foreground placeholder:text-foreground/45"
-                        />
-                      </Field>
-
-                      <div className="flex justify-end">
-                        <Button
-                          type="button"
-                          variant="destructive"
-                          size="sm"
-                          disabled={!isDeleteConfirmMatch}
-                          onClick={handleDeleteProjectWorkspace}
-                          className="text-sm font-medium"
-                        >
-                          <Trash2Icon data-icon="inline-start" />
-                          Delete Workspace
-                        </Button>
-                      </div>
-                    </div>
-                  </div>
-                </TabsContent>
-
-                {/* TAB 2: User Profile */}
-                <TabsContent value="profile" className="mt-5">
-                  <UserProfileSettings
-                    theme={store.theme}
-                    idToken={getEffectiveIdToken(user?.idToken) || null}
-                    active={settingsDialogOpen && settingsTab === 'profile'}
-                  />
-                </TabsContent>
-
-                {/* TAB 3: Deep Research Model Tiers */}
-                <TabsContent value="models" className="mt-5">
-                  <ModelTiersSettings
-                    theme={store.theme}
-                    idToken={getEffectiveIdToken(user?.idToken) || null}
-                    active={settingsDialogOpen && settingsTab === 'models'}
-                    onModelSetsUpdated={setModelSetOverrides}
-                  />
-                </TabsContent>
-
-                {/* TAB 4: Live Usage & Quotas */}
-                <TabsContent value="quotas" className="mt-5 flex flex-col gap-5">
-                  {/* Top Summary Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-col gap-0.5">
-                      <h3 className="text-base font-semibold tracking-tight text-foreground">
-                        Your Usage &amp; Limits
-                      </h3>
-                      <p className="text-[13px] text-foreground/75">
-                        Live tracked consumption across AI queries, tokens, search, research, and storage.
-                      </p>
-                    </div>
-                    <Badge
-                      variant="secondary"
-                      className="px-2.5 py-1 text-xs font-medium text-foreground"
-                    >
-                      {usageSummary?.day ? `UTC ${usageSummary.day}` : 'Daily UTC Reset'}
-                    </Badge>
-                  </div>
-
-                  {/* Key Totals Overview Grid */}
-                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
-                      <span className="text-xs font-medium text-foreground/75">
-                        LLM Calls Today
-                      </span>
-                      <span className="text-lg font-semibold tabular-nums text-foreground">
-                        {(usageSummary?.daily_used.llm_call ?? 0).toLocaleString()}
-                        <span className="text-xs font-normal text-foreground/65">
-                          {' '}/ {(usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls).toLocaleString()}
-                        </span>
-                      </span>
-                      <span className="text-xs text-foreground/65 tabular-nums">
-                        Total: {formatCompactNumber(usageSummary?.totals?.llm_calls ?? usageSummary?.daily_used.llm_call ?? 0)}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
-                      <span className="text-xs font-medium text-foreground/75">
-                        LLM Tokens
-                      </span>
-                      <span className="text-lg font-semibold tabular-nums text-foreground">
-                        {formatCompactNumber(
-                          usageSummary?.totals?.llm_total_tokens ??
-                          usageSummary?.daily_used.llm_total_tokens ??
-                          0,
-                        )}
-                      </span>
-                      <span className="text-xs text-foreground/65 tabular-nums">
-                        Today: {formatCompactNumber(usageSummary?.daily_used.llm_total_tokens ?? 0)}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5">
-                      <span className="text-xs font-medium text-foreground/75">
-                        Web Searches
-                      </span>
-                      <span className="text-lg font-semibold tabular-nums text-foreground">
-                        {(
-                          (usageSummary?.daily_used.web_search ?? 0) +
-                          (usageSummary?.daily_used.serp_search ?? 0)
-                        ).toLocaleString()}
-                        <span className="text-xs font-normal text-foreground/65">
-                          {' '}/ {(
-                            (usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY) +
-                            (usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day)
-                          ).toLocaleString()}
-                        </span>
-                      </span>
-                      <span className="text-xs text-foreground/65 tabular-nums">
-                        Total: {formatCompactNumber(
-                          (usageSummary?.totals?.web_searches ?? 0) +
-                          (usageSummary?.totals?.serp_searches ?? 0),
-                        )}
-                      </span>
-                    </div>
-
-                    {(() => {
-                      const drRes = usageSummary?.resources?.find(
-                        (r) => r.key === 'deep_research',
-                      )
-                      const monthlyUsed = drRes?.used ?? 0
-                      const monthlyLimit = drRes?.limit ?? 1
-                      const drWindowLabel = formatUsageWindowLabel(
-                        drRes?.window ?? 'monthly',
-                      )
-                      return (
-                        <div
-                          data-testid="kc-usage-deep-research-card"
-                          className="flex flex-col gap-1 rounded-xl border border-border bg-muted/25 p-3.5"
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-medium text-foreground/75">
-                              Deep Research
-                            </span>
-                            <span className="rounded border border-border bg-card px-1 py-0.5 text-[10px] font-medium text-foreground/70">
-                              {drWindowLabel}
-                            </span>
-                          </div>
-                          <span className="text-lg font-semibold tabular-nums text-foreground">
-                            {monthlyUsed.toLocaleString()}
-                            <span className="text-xs font-normal text-foreground/65">
-                              {' '}/ {monthlyLimit.toLocaleString()}
-                            </span>
-                          </span>
-                          <span className="text-xs text-foreground/65 tabular-nums">
-                            Active: {drRes?.active_used ?? usageSummary?.totals?.active_research_runs ?? 0} · Total: {drRes?.total_used ?? usageSummary?.totals?.deep_research_runs ?? 0}
-                          </span>
-                        </div>
-                      )
-                    })()}
-                  </div>
-
-                  {/* Detailed Per-Resource Tracked Usage & Limits */}
-                  <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/20 p-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-foreground">
-                        Account Usage Breakdown
-                      </span>
-                      <span className="text-xs font-medium text-foreground/70">
-                        Actual usage vs. limit
-                      </span>
-                    </div>
-
-                    {usageSummary?.resources && usageSummary.resources.length > 0 ? (
-                      <div className="flex flex-col gap-3.5">
-                        {usageSummary.resources.map((res) => {
-                          const isBytes = res.unit === 'bytes'
-                          const usedText = isBytes
-                            ? formatByteSize(res.used)
-                            : res.used.toLocaleString()
-                          const limitText =
-                            res.limit !== null && res.limit !== undefined
-                              ? isBytes
-                                ? formatByteSize(res.limit)
-                                : res.limit.toLocaleString()
-                              : null
-                          const pct =
-                            res.limit && res.limit > 0
-                              ? Math.min(100, Math.round((res.used / res.limit) * 100))
-                              : null
-                          const secondaryBits: string[] = []
-                          if (res.total_used !== undefined && res.window !== 'total') {
-                            secondaryBits.push(
-                              `All-time: ${isBytes ? formatByteSize(res.total_used) : res.total_used.toLocaleString()}`,
-                            )
-                          }
-                          if (
-                            res.input_used !== undefined &&
-                            res.output_used !== undefined &&
-                            (res.input_used > 0 || res.output_used > 0)
-                          ) {
-                            secondaryBits.push(
-                              `In ${formatCompactNumber(res.input_used)} · Out ${formatCompactNumber(res.output_used)}`,
-                            )
-                          } else if (
-                            res.total_input_used !== undefined &&
-                            res.total_output_used !== undefined &&
-                            (res.total_input_used > 0 || res.total_output_used > 0)
-                          ) {
-                            secondaryBits.push(
-                              `In ${formatCompactNumber(res.total_input_used)} · Out ${formatCompactNumber(res.total_output_used)}`,
-                            )
-                          }
-                          if (res.active_used !== undefined && res.active_used > 0) {
-                            secondaryBits.push(`Active now: ${res.active_used.toLocaleString()}`)
-                          }
-                          if (res.today_used !== undefined && res.window === 'total') {
-                            secondaryBits.push(`Today: ${res.today_used.toLocaleString()}`)
-                          }
-                          if (res.max_file_bytes) {
-                            secondaryBits.push(`Max ${formatByteSize(res.max_file_bytes)}/file`)
-                          }
-                          if (res.max_per_conversation) {
-                            secondaryBits.push(`Max ${res.max_per_conversation}/chat`)
-                          }
-
-                          return (
-                            <div key={res.key} className="flex flex-col gap-1.5">
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[13px] font-medium text-foreground">
-                                    {res.label}
-                                  </span>
-                                  <span className="rounded-md border border-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground/75">
-                                    {formatUsageWindowLabel(res.window)}
-                                  </span>
-                                </div>
-                                <span className="text-[13px] font-semibold tabular-nums text-foreground">
-                                  {usedText}
-                                  {limitText !== null ? (
-                                    <span className="font-normal text-foreground/70">
-                                      {' '}/ {limitText}
-                                      {!isBytes && res.unit ? ` ${res.unit}` : ''}
-                                    </span>
-                                  ) : (
-                                    !isBytes && res.unit ? (
-                                      <span className="font-normal text-foreground/70">
-                                        {' '}{res.unit}
-                                      </span>
-                                    ) : null
-                                  )}
-                                </span>
-                              </div>
-                              {pct !== null && <Progress value={pct} />}
-                              {secondaryBits.length > 0 && (
-                                <span className="text-xs text-foreground/65 tabular-nums">
-                                  {secondaryBits.join(' · ')}
-                                </span>
-                              )}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-3.5">
-                        {[
-                          {
-                            label: 'Daily AI Queries',
-                            used: usageSummary?.daily_used.llm_call ?? 0,
-                            limit: usageSummary?.daily_limits.llm_call ?? project.daily_llm_calls,
-                            unit: 'calls',
-                          },
-                          {
-                            label: 'Daily Document Uploads',
-                            used: usageSummary?.daily_used.doc_upload ?? 0,
-                            limit: usageSummary?.daily_limits.doc_upload ?? project.daily_uploads,
-                            unit: 'uploads',
-                          },
-                          {
-                            label: 'Managed Web Searches',
-                            used: usageSummary?.daily_used.web_search ?? 0,
-                            limit: usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY,
-                            unit: 'searches',
-                          },
-                          {
-                            label: 'SerpApi Searches (Daily)',
-                            used: usageSummary?.daily_used.serp_search ?? 0,
-                            limit: usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day,
-                            unit: 'searches',
-                          },
-                          {
-                            label: 'Deep Research Runs (Monthly)',
-                            used: 0,
-                            limit: 1,
-                            unit: 'runs',
-                          },
-                        ].map((row) => (
-                          <div key={row.label} className="flex flex-col gap-1.5">
-                            <div className="flex items-center justify-between text-[13px]">
-                              <span className="font-medium text-foreground">{row.label}</span>
-                              <span className="font-semibold tabular-nums text-foreground">
-                                {row.used.toLocaleString()}{' '}
-                                <span className="font-normal text-foreground/70">
-                                  / {row.limit.toLocaleString()} {row.unit}
-                                </span>
-                              </span>
-                            </div>
-                            <Progress
-                              value={Math.min(
-                                100,
-                                Math.round((row.used / Math.max(1, row.limit)) * 100),
-                              )}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Current Workspace Capacity */}
-                  <div className="flex flex-col gap-3 rounded-xl border border-border bg-muted/20 p-4">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-foreground">
-                        This Workspace
-                      </span>
-                      <Badge
-                        variant="secondary"
-                        className="px-2 py-0.5 text-xs font-medium capitalize text-foreground"
-                      >
-                        {project.role}
-                      </Badge>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex justify-between text-[13px]">
-                          <span className="font-medium text-foreground/85">Team Members</span>
-                          <span className="font-semibold tabular-nums text-foreground">
-                            {1 + project.invites.length} / {project.max_members}
-                          </span>
-                        </div>
-                        <Progress
-                          value={Math.min(
-                            100,
-                            Math.round(
-                              ((1 + project.invites.length) / Math.max(1, project.max_members)) * 100,
-                            ),
-                          )}
-                        />
-                      </div>
-
-                      <div className="flex flex-col gap-1.5">
-                        <div className="flex justify-between text-[13px]">
-                          <span className="font-medium text-foreground/85">Workspace Documents</span>
-                          <span className="font-semibold tabular-nums text-foreground">
-                            {projectDocuments.length} / {project.max_docs}
-                          </span>
-                        </div>
-                        <Progress
-                          value={Math.min(
-                            100,
-                            Math.round((projectDocuments.length / Math.max(1, project.max_docs)) * 100),
-                          )}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-4 border-t border-border/70 pt-2.5 text-xs font-medium text-foreground/75 tabular-nums">
-                      <span>{projectConversations.length} conversations</span>
-                      <span>{projectArtifacts.length} artifacts saved</span>
-                      {usageSummary?.totals?.storage_bytes !== undefined && (
-                        <span>{formatByteSize(usageSummary.totals.storage_bytes)} total uploaded</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-col gap-2 rounded-xl border border-border bg-muted/20 p-4 text-[13px] leading-relaxed text-foreground/80">
-                    <span className="text-sm font-semibold text-foreground">
-                      Quota Rules
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/25 px-3.5 py-3">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-sm font-medium text-foreground">Color Theme</span>
+                    <span className="text-xs text-foreground/75">
+                      Currently using {store.theme === 'dark' ? 'Dark' : 'Light'} mode
                     </span>
-                    <ul className="flex list-disc flex-col gap-1.5 pl-4">
-                      <li>
-                        Metered actions check your personal allowance first, then workspace limits.
-                      </li>
-                      <li>
-                        {savedSerpKeyPresent
-                          ? 'Your personal SerpApi key held in memory for this session powers Web Search and Deep Research.'
-                          : vertexSearchEnabled
-                            ? `Managed web search includes up to ${MANAGED_SEARCHES_PER_USER_PER_DAY} grounded searches per user per day. Add a personal SerpApi key in Search & Keys (memory only) to use your own quota.`
-                            : 'Add a personal SerpApi key in Search & Keys (held in memory only, cleared on reload) to enable live Web Search.'}
-                      </li>
-                      <li>
-                        Deep Research managed quota is <strong className="font-semibold text-foreground">1 run per month</strong>, consumed when you approve a plan and refunded automatically if a run fails before producing a report.
-                      </li>
-                      <li>
-                        Switch to <strong className="font-semibold text-foreground">BYOK</strong> with your own API key (memory only) for unlimited interactive chat and BYOK Deep Research runs.
-                      </li>
-                    </ul>
                   </div>
-                </TabsContent>
-
-                {/* TAB 3: Web Search (SerpApi) & BYOK LLM Keys */}
-                <TabsContent value="keys" className="mt-5">
-                  <form
-                    onSubmit={handleSaveSearchAndApiSettings}
-                    className="flex flex-col gap-5"
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={toggleTheme}
+                    className="text-xs font-medium"
                   >
-                    <FieldGroup className="gap-4">
-                      <Field className="gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel
-                            htmlFor="settings-serp-key"
-                            className="text-sm font-medium text-foreground"
-                          >
-                            SerpApi Web Search Key
-                          </FieldLabel>
-                          <Badge
-                            variant={
-                              serpKeyDraft.trim() !== (getSerpApiKey() || '')
-                                ? 'secondary'
-                                : savedSerpKeyPresent
-                                  ? 'default'
-                                  : 'outline'
-                            }
-                            className="px-2 py-0.5 text-xs font-medium"
-                          >
-                            {serpKeyDraft.trim() !== (getSerpApiKey() || '')
-                              ? 'Unsaved — Click Save'
-                              : savedSerpKeyPresent
-                                ? 'Saved (30d Local)'
-                                : 'Not Set'}
-                          </Badge>
-                        </div>
-                        <PasswordInput
-                          id="settings-serp-key"
-                          autoComplete="off"
-                          showLabel="Show SerpApi key"
-                          hideLabel="Hide SerpApi key"
-                          placeholder="Paste your SerpApi key..."
-                          value={serpKeyDraft}
-                          onChange={(e) => {
-                            setSerpKeyDraft(e.target.value)
-                            setSearchSettingsMessage(null)
-                          }}
-                        />
-                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Used in both Managed and BYOK chat modes for Web Search &amp; Deep Research. Saved locally in this browser for 30 days — never stored in our server database.
-                        </FieldDescription>
-                      </Field>
-
-                      <Field className="gap-2">
-                        <FieldLabel className="text-sm font-medium text-foreground">
-                          SerpApi Per-User Rate Limits
-                        </FieldLabel>
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                          <div className="flex flex-col gap-1.5">
-                            <FieldLabel
-                              htmlFor="serp-limit-hour"
-                              className="text-xs font-medium text-foreground/80"
-                            >
-                              Per Hour (max {SERP_MAX_PER_HOUR})
-                            </FieldLabel>
-                            <Input
-                              id="serp-limit-hour"
-                              type="number"
-                              min={0}
-                              max={SERP_MAX_PER_HOUR}
-                              aria-invalid={
-                                searchSettingsMessage?.kind === 'err'
-                                  ? 'true'
-                                  : 'false'
-                              }
-                              value={searchLimitsDraft.serp_per_hour}
-                              onChange={(e) => {
-                                setSearchLimitsDraft((prev) => ({
-                                  ...prev,
-                                  serp_per_hour: Number(e.target.value) || 0,
-                                }))
-                                setSearchSettingsMessage(null)
-                              }}
-                              className="text-sm text-foreground"
-                            />
-                          </div>
-
-                          <div className="flex flex-col gap-1.5">
-                            <FieldLabel
-                              htmlFor="serp-limit-day"
-                              className="text-xs font-medium text-foreground/80"
-                            >
-                              Per Day
-                            </FieldLabel>
-                            <Input
-                              id="serp-limit-day"
-                              type="number"
-                              min={0}
-                              max={SERP_MAX_PER_MONTH}
-                              aria-invalid={
-                                searchSettingsMessage?.kind === 'err'
-                                  ? 'true'
-                                  : 'false'
-                              }
-                              value={searchLimitsDraft.serp_per_day}
-                              onChange={(e) => {
-                                setSearchLimitsDraft((prev) => ({
-                                  ...prev,
-                                  serp_per_day: Number(e.target.value) || 0,
-                                }))
-                                setSearchSettingsMessage(null)
-                              }}
-                              className="text-sm text-foreground"
-                            />
-                          </div>
-
-                          <div className="flex flex-col gap-1.5">
-                            <FieldLabel
-                              htmlFor="serp-limit-month"
-                              className="text-xs font-medium text-foreground/80"
-                            >
-                              Per Month (max {SERP_MAX_PER_MONTH})
-                            </FieldLabel>
-                            <Input
-                              id="serp-limit-month"
-                              type="number"
-                              min={0}
-                              max={SERP_MAX_PER_MONTH}
-                              aria-invalid={
-                                searchSettingsMessage?.kind === 'err'
-                                  ? 'true'
-                                  : 'false'
-                              }
-                              value={searchLimitsDraft.serp_per_month}
-                              onChange={(e) => {
-                                setSearchLimitsDraft((prev) => ({
-                                  ...prev,
-                                  serp_per_month: Number(e.target.value) || 0,
-                                }))
-                                setSearchSettingsMessage(null)
-                              }}
-                              className="text-sm text-foreground"
-                            />
-                          </div>
-                        </div>
-                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Set your hourly, daily, and monthly search caps (up to {SERP_MAX_PER_HOUR}/hr and {SERP_MAX_PER_MONTH}/mo). Repeated queries are cached for 24 hours.
-                        </FieldDescription>
-                      </Field>
-
-                      <Field className="gap-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <FieldLabel
-                            htmlFor="settings-byok-key"
-                            className="text-sm font-medium text-foreground"
-                          >
-                            Personal LLM API Key (BYOK)
-                          </FieldLabel>
-                          <Badge
-                            variant="outline"
-                            className="px-2 py-0.5 text-xs font-medium text-foreground/80"
-                          >
-                            Memory Only
-                          </Badge>
-                        </div>
-                        <PasswordInput
-                          id="settings-byok-key"
-                          autoComplete="off"
-                          showLabel="Show API key"
-                          hideLabel="Hide API key"
-                          placeholder="Paste your LLM API key (memory only)..."
-                          value={llmByokKeyDraft}
-                          onChange={(e) => {
-                            setLlmByokKeyDraft(e.target.value)
-                            setSearchSettingsMessage(null)
-                          }}
-                        />
-                        <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                          Held in memory only for this tab session (never written to localStorage, sessionStorage, or the database). Used whenever BYOK mode is active.
-                        </FieldDescription>
-                      </Field>
-                    </FieldGroup>
-
-                    {searchSettingsMessage && (
-                      <p
-                        className={cn(
-                          'text-sm font-medium',
-                          searchSettingsMessage.kind === 'ok'
-                            ? 'text-primary'
-                            : 'text-destructive',
-                        )}
-                      >
-                        {searchSettingsMessage.text}
-                      </p>
+                    {store.theme === 'dark' ? (
+                      <>
+                        <SunIcon data-icon="inline-start" />
+                        Switch to Light
+                      </>
+                    ) : (
+                      <>
+                        <MoonIcon data-icon="inline-start" />
+                        Switch to Dark
+                      </>
                     )}
+                  </Button>
+                </div>
 
-                    <DialogFooter>
-                      <Button type="submit" size="sm" className="text-sm font-medium">
-                        Save Search &amp; API Settings
-                      </Button>
-                    </DialogFooter>
-                  </form>
-                </TabsContent>
-              </Tabs>
-            </DialogContent>
-          </Dialog>
+                <div
+                  className="grid grid-cols-1 gap-3 sm:grid-cols-2"
+                  role="radiogroup"
+                  aria-label="Agent Orb Style Selection"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentOrbStyle === 'sphere'}
+                    onClick={() => handleSelectOrbStyle('sphere')}
+                    className={cn(
+                      'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      currentOrbStyle === 'sphere'
+                        ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
+                        : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={cn(
+                            'flex size-4 items-center justify-center rounded-full border transition-colors',
+                            currentOrbStyle === 'sphere'
+                              ? 'border-primary bg-primary text-primary-foreground'
+                              : 'border-foreground/40',
+                          )}
+                        >
+                          {currentOrbStyle === 'sphere' && (
+                            <span className="size-1.5 rounded-full bg-primary-foreground" />
+                          )}
+                        </span>
+                        <span className="text-sm font-semibold text-foreground">
+                          Celestial Sphere
+                        </span>
+                      </div>
+                      {currentOrbStyle === 'sphere' && (
+                        <Badge
+                          variant="secondary"
+                          className="px-2 py-0.5 text-xs font-medium text-primary"
+                        >
+                          Active
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+                      <AuraBlob
+                        variant="hero"
+                        color={auraPalette.color}
+                        midColor={auraPalette.midColor}
+                        deepColor={auraPalette.deepColor}
+                        backgroundColor="transparent"
+                        cursorInteraction
+                        className="size-full"
+                      />
+                    </div>
+                    <p className="text-xs leading-relaxed text-foreground/75">
+                      Luminous gaseous sphere with subtle ambient glow.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={currentOrbStyle === 'ring'}
+                    onClick={() => handleSelectOrbStyle('ring')}
+                    className={cn(
+                      'group relative flex flex-col items-start gap-3 rounded-xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      currentOrbStyle === 'ring'
+                        ? 'border-primary bg-primary/10 ring-1 ring-primary/40'
+                        : 'border-border bg-muted/20 hover:border-foreground/30 hover:bg-muted/35',
+                    )}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={cn(
+                            'flex size-4 items-center justify-center rounded-full border transition-colors',
+                            currentOrbStyle === 'ring'
+                              ? 'border-primary bg-primary text-primary-foreground'
+                              : 'border-foreground/40',
+                          )}
+                        >
+                          {currentOrbStyle === 'ring' && (
+                            <span className="size-1.5 rounded-full bg-primary-foreground" />
+                          )}
+                        </span>
+                        <span className="text-sm font-semibold text-foreground">Fluid Ring</span>
+                      </div>
+                      {currentOrbStyle === 'ring' && (
+                        <Badge
+                          variant="secondary"
+                          className="px-2 py-0.5 text-xs font-medium text-primary"
+                        >
+                          Active
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="relative mx-auto flex h-20 w-20 items-center justify-center">
+                      <Orb
+                        variant="hero"
+                        colors={[
+                          auraPalette.color,
+                          auraPalette.midColor,
+                          auraPalette.deepColor,
+                        ]}
+                        backgroundColor="transparent"
+                        rotateOnHover
+                        followCursor
+                        intro={false}
+                        className="size-full"
+                      />
+                    </div>
+                    <p className="text-xs leading-relaxed text-foreground/75">
+                      Organic chromatic ring with kinetic light trails.
+                    </p>
+                  </button>
+                </div>
+              </div>
+            }
+          />
 
           {/* Dark / Light Surface Theme Toggle (desktop/tablet) */}
           <Button

@@ -53,8 +53,8 @@ export function Navbar({
   return (
     <header
       className={`pt-safe sticky top-0 z-50 transition-all duration-200 ${isScrolled
-          ? 'border-b border-border/80 bg-background/85 backdrop-blur-xl'
-          : 'border-b border-transparent bg-transparent'
+        ? 'border-b border-border/80 bg-background/85 backdrop-blur-xl'
+        : 'border-b border-transparent bg-transparent'
         }`}
     >
       <ScrollProgressIndicator />

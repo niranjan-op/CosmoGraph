@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -39,9 +40,7 @@ def is_ip_blocked(ip_str: str) -> bool:
         or ip.is_reserved
     ):
         return True
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
-        return True
-    return False
+    return bool(isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
 
 
 async def resolve_and_validate_url(url: str) -> tuple[str, list[str]]:
@@ -52,7 +51,7 @@ async def resolve_and_validate_url(url: str) -> tuple[str, list[str]]:
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise SSRFBlockedError("URL is missing a hostname")
-    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         raise SSRFBlockedError(f"Blocked internal hostname: {host!r}")
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -103,12 +102,20 @@ def sanitize_and_wrap_html(raw_html: str, source_url: str, max_chars: int = 12_0
     return f'<untrusted_web_content source_url="{safe_url}">\n{collapsed}\n</untrusted_web_content>'
 
 
+def _extract_html_title(raw_html: str) -> str:
+    m = _TITLE_RE.search(raw_html)
+    if not m:
+        return ""
+    cleaned = _WHITESPACE_RE.sub(" ", html.unescape(_TAG_RE.sub(" ", m.group(1)))).strip()
+    return cleaned[:160]
+
+
 async def fetch_safe_page(
     url: str,
     *,
     max_bytes: int = 5_000_000,
-    timeout_s: float = 8.0,
-    max_redirects: int = 3,
+    timeout_s: float = 12.0,
+    max_redirects: int = 5,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
     """Fetch a public HTTP(S) page safely:
@@ -117,7 +124,14 @@ async def fetch_safe_page(
     - Sanitizes HTML and wraps output in `<untrusted_web_content>` tags.
     """
     current_url = url.strip()
-    headers = {"User-Agent": "CosmoGraphBot/1.0 (+safe-fetch)"}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
     async with httpx.AsyncClient(
         follow_redirects=False,
@@ -136,6 +150,9 @@ async def fetch_safe_page(
                     current_url = urljoin(current_url, location)
                     continue
 
+                if resp.status_code >= 400:
+                    raise ValueError(f"HTTP {resp.status_code} ({resp.reason_phrase or 'Error'}) fetching {current_url}")
+
                 content_length = resp.headers.get("content-length")
                 if content_length and content_length.isdigit() and int(content_length) > max_bytes:
                     raise ValueError(f"Response Content-Length ({content_length}) exceeds max_bytes ({max_bytes})")
@@ -150,6 +167,7 @@ async def fetch_safe_page(
                 decoded = bytes(buf).decode(charset, errors="replace")
                 return {
                     "url": current_url,
+                    "title": _extract_html_title(decoded) or current_url,
                     "status_code": resp.status_code,
                     "bytes_read": len(buf),
                     "content": sanitize_and_wrap_html(decoded, current_url),

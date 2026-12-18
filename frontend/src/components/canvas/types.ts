@@ -276,4 +276,5 @@ export interface CanvasTraceStep {
   kind: string
   status: 'running' | 'done' | 'error'
   title: string
+  detail?: string
 }

@@ -214,11 +214,10 @@ export function ProductWalkthroughSection(): React.ReactElement {
                     >
                       <span
                         aria-hidden="true"
-                        className={`block h-2 rounded-full transition-all duration-300 ${
-                          isActive
+                        className={`block h-2 rounded-full transition-all duration-300 ${isActive
                             ? 'w-8 bg-foreground'
                             : 'w-2.5 bg-muted-foreground/35 hover:bg-muted-foreground/65'
-                        }`}
+                          }`}
                       />
                     </button>
                   )

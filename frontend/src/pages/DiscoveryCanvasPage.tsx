@@ -8,7 +8,10 @@ import { GraphLoader } from '../components/shared/GraphLoader'
 import { PasswordInput } from '../components/shared/PasswordInput'
 import { CanvasDiscoveryChat } from '../components/canvas/CanvasDiscoveryChat'
 import { CanvasBoardBar, CanvasHeader } from '../components/canvas/CanvasHeader'
-import { CanvasSettingsDialog } from '../components/canvas/CanvasSettingsDialog'
+import {
+  WorkspaceSettingsDialog,
+  type WorkspaceSettingsTab,
+} from '../components/settings/WorkspaceSettingsDialog'
 import { CapturedKnowledgeDrawer } from '../components/canvas/CapturedKnowledgeDrawer'
 import {
   ExcalidrawBoard,
@@ -137,7 +140,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [theme, setTheme] = useState<'light' | 'dark'>(initialStore.theme)
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('managed')
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false)
-  const [settingsInitialTab, setSettingsInitialTab] = useState<'general' | 'profile' | 'models' | 'keys'>('general')
+  const [settingsTab, setSettingsTab] = useState<WorkspaceSettingsTab>('general')
   const [hasSerpApiKey, setHasSerpApiKey] = useState<boolean>(() => Boolean(getSerpApiKey()))
   const [serpPromptOpen, setSerpPromptOpen] = useState(false)
   const [serpPromptDraft, setSerpPromptDraft] = useState('')
@@ -166,6 +169,10 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [savingBoard, setSavingBoard] = useState(false)
   const [busyCardAction, setBusyCardAction] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [webSearchNotice, setWebSearchNotice] = useState<{
+    message: string
+    isQuotaLimit: boolean
+  } | null>(null)
 
   const [knowledgeDrawerOpen, setKnowledgeDrawerOpen] = useState(false)
   const [vaultDialogOpen, setVaultDialogOpen] = useState(false)
@@ -213,8 +220,8 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     return subscribeApiKeys(() => setHasSerpApiKey(Boolean(getSerpApiKey())))
   }, [])
 
-  const openSettingsTab = useCallback((tab: 'general' | 'profile' | 'models' | 'keys') => {
-    setSettingsInitialTab(tab)
+  const openSettingsTab = useCallback((tab: WorkspaceSettingsTab) => {
+    setSettingsTab(tab)
     setSettingsDialogOpen(true)
   }, [])
 
@@ -723,6 +730,26 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           }
           return [...prev, step]
         })
+        if (step.status === 'error') {
+          const combined = `${step.title || ''} ${step.detail || ''}`.toLowerCase()
+          const isQuota =
+            combined.includes('serpapi') ||
+            combined.includes('serp_search') ||
+            combined.includes('hourly limit') ||
+            combined.includes('monthly limit') ||
+            combined.includes('quota exceeded')
+          if (isQuota || step.kind === 'web_search') {
+            const detailText = (step.detail || step.title || 'Web lookup failed.').trim()
+            setWebSearchNotice({
+              message: isQuota
+                ? `Web search paused: ${detailText}`
+                : `Web lookup issue: ${detailText}`,
+              isQuotaLimit: isQuota,
+            })
+          }
+        } else if (step.status === 'done' && step.kind === 'web_search') {
+          setWebSearchNotice((prev) => (prev?.isQuotaLimit ? null : prev))
+        }
       },
       onBoardCreated(board) {
         boardRevisionsRef.current[board.board_uuid] = board.revision
@@ -1712,6 +1739,34 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         </div>
       )}
 
+      {webSearchNotice && (
+        <div
+          role="status"
+          data-testid="kc-canvas-web-search-notice"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-xs text-amber-950 dark:text-amber-200"
+        >
+          <span>{webSearchNotice.message}</span>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => openSettingsTab('keys')}
+            >
+              {webSearchNotice.isQuotaLimit ? 'Adjust SerpApi Limits' : 'Open API Keys'}
+            </Button>
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              onClick={() => setWebSearchNotice(null)}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Pane Toggle */}
       {!isDesktop && projectId && !showBlankPrompt && (
         <div className="shrink-0 border-b border-border/80 bg-card/80 px-3 py-1.5">
@@ -1810,19 +1865,20 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         />
       )}
 
-      <CanvasSettingsDialog
+      <WorkspaceSettingsDialog
         open={settingsDialogOpen}
         onOpenChange={setSettingsDialogOpen}
-        initialTab={settingsInitialTab}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
         theme={theme}
-        onSetTheme={handleSetTheme}
+        idToken={user ? getEffectiveIdToken(user.idToken) : null}
         projectId={projectId || null}
         projectName={sessionData?.project_name || 'New Discovery Idea'}
-        idToken={user ? getEffectiveIdToken(user.idToken) : null}
         executionMode={executionMode}
         onExecutionModeChange={setExecutionMode}
         onRenameProject={handleRenameProject}
         onDeletedProject={() => navigate('/projects', { replace: true })}
+        onKeysAndLimitsSaved={() => setWebSearchNotice(null)}
       />
 
       <Dialog

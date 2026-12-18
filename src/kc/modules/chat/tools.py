@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -609,6 +611,13 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             ctx._seen_results[key] = out_str
             return out_str
 
+        def _norm_allow_url(u: str) -> str:
+            clean_u = (u or "").strip()
+            if not clean_u:
+                return ""
+            parts = urlsplit(clean_u)
+            return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), (parts.path or "").rstrip("/"), parts.query, ""))
+
         async def _run_web_fetch(url: str) -> str:
             target_url = (url or "").strip()
             norm_args = {"url": target_url}
@@ -625,7 +634,8 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                 for item in ctx.web_items
                 if item.get("url")
             } | set(ctx.shown_urls.keys())
-            if not target_url or target_url not in allowed_urls:
+            allowed_norm = {_norm_allow_url(u) for u in allowed_urls if u}
+            if not target_url or (target_url not in allowed_urls and _norm_allow_url(target_url) not in allowed_norm):
                 return (
                     f"ERROR: URL {target_url!r} was not returned by web_search this turn. "
                     "Only fetch URLs returned by web_search."
@@ -635,16 +645,19 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             try:
                 t_result = await fetch_safe_page(target_url)
                 fetched_url = str(t_result.get("url") or target_url)
+                fetched_title = str(t_result.get("title") or target_url).strip() or target_url
                 content = str(t_result.get("content") or "")
                 ctx.shown_urls[fetched_url] = {
-                    "title": target_url,
+                    "title": fetched_title,
                     "url": fetched_url,
                     "snippet": content[:280],
                     "source": "fetch",
                 }
-                ctx.web_items.append({"title": target_url, "url": fetched_url, "content": content})
-            except (SSRFBlockedError, ValueError) as exc:
-                t_result = {"error": str(exc)}
+                ctx.web_items.append({"title": fetched_title, "url": fetched_url, "content": content})
+            except (SSRFBlockedError, ValueError, httpx.HTTPError, TimeoutError, OSError) as exc:
+                err_msg = scrub_secrets(str(exc)) or type(exc).__name__
+                logger.warning("Tool web_fetch failed for %s: %s", target_url[:120], err_msg)
+                t_result = {"error": err_msg}
 
             ctx.tool_outputs.append({"tool": "web_fetch", "args": norm_args, "result": t_result})
             out_str = json.dumps(t_result, default=str)
@@ -1059,16 +1072,25 @@ async def execute_tool_calls(
             logger.warning("Tool %s failed: %s", t_name, tool_error)
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        soft_error = (
+            str(parsed_result["error"]).strip()
+            if tool_error is None
+            and isinstance(parsed_result, dict)
+            and isinstance(parsed_result.get("error"), str)
+            and parsed_result["error"].strip()
+            else None
+        )
+        effective_error = tool_error or soft_error
         res_desc, res_preview = _summarize_tool_result(t_name, coerced_args, parsed_result, elapsed_ms)
         done_step: dict[str, Any] = {
             "id": step_id,
             "kind": trace_kind,
-            "title": f"{done_title} failed" if tool_error else done_title,
-            "description": tool_error[:180] if tool_error else res_desc,
+            "status": "error" if effective_error else "done",
+            "title": f"{done_title} failed" if effective_error else done_title,
+            "description": effective_error[:180] if effective_error else res_desc,
         }
-        if tool_error:
-            done_step["status"] = "error"
-            done_step["output"] = tool_error
+        if effective_error:
+            done_step["output"] = effective_error
         elif res_preview:
             done_step["output"] = res_preview
         await trace(done_step)

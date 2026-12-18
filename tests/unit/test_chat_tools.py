@@ -355,3 +355,110 @@ def test_search_args_accept_free_model_spellings_of_files():
     assert _SearchArgs(query="q", files="").files is None
     assert _SearchArgs(query="q", files="doc-1, doc-2").files == ["doc-1", "doc-2"]
     assert _SearchArgs(query="q", files=["doc-1"]).files == ["doc-1"]
+
+
+async def test_web_fetch_normalizes_trailing_slash_handles_http_errors_and_traces_status(monkeypatch):
+    import httpx
+
+    from src.kc.modules.chat.tools import execute_tool_calls
+
+    fetched_urls: list[str] = []
+
+    async def fake_fetch(url: str):
+        fetched_urls.append(url)
+        if "timeout" in url:
+            raise httpx.ReadTimeout("timed out reading page")
+        return {"url": url, "title": "Example Docs", "content": "<untrusted_web_content>ok</untrusted_web_content>"}
+
+    monkeypatch.setattr(tools_mod, "fetch_safe_page", fake_fetch)
+
+    ctx = _make_ctx(allow_web=True)
+    ctx.web_items.append({"url": "https://docs.example.com/guide/", "title": "Guide"})
+    ctx.web_items.append({"url": "https://slow.example.com/timeout", "title": "Slow"})
+    tools = build_turn_tools(ctx)
+    tools_by_name = {t.name: t for t in tools}
+
+    traces: list[dict] = []
+
+    async def emit_trace(step: dict) -> None:
+        traces.append(step)
+
+    step_n = 0
+
+    def next_step() -> int:
+        nonlocal step_n
+        step_n += 1
+        return step_n
+
+    # 1. Trailing-slash / fragment variant succeeds and emits status="done"
+    msgs_ok, _ = await execute_tool_calls(
+        [{"id": "c1", "name": "web_fetch", "args": {"url": "https://docs.example.com/guide#intro"}}],
+        tools_by_name=tools_by_name,
+        emit_trace=emit_trace,
+        step_counter=next_step,
+        terminal_tools=set(),
+    )
+    assert len(fetched_urls) == 1
+    assert msgs_ok[0].status == "success"
+    assert traces[-1]["status"] == "done"
+
+    # 2. httpx.ReadTimeout is caught cleanly into {"error": ...} and surfaces as status="error" trace
+    msgs_err, _ = await execute_tool_calls(
+        [{"id": "c2", "name": "web_fetch", "args": {"url": "https://slow.example.com/timeout"}}],
+        tools_by_name=tools_by_name,
+        emit_trace=emit_trace,
+        step_counter=next_step,
+        terminal_tools=set(),
+    )
+    assert "timed out reading page" in str(msgs_err[0].content)
+    assert traces[-1]["status"] == "error"
+    assert "timed out reading page" in str(traces[-1].get("description") or "")
+
+
+async def test_serpapi_search_commits_cache_and_fetch_rejects_http_403(monkeypatch):
+    import socket
+
+    import httpx
+    import pytest
+
+    from src.kc.modules.websearch import fetch as web_fetch
+    from src.kc.modules.websearch import service as web_svc
+    from tests.unit.test_agentic_backend import InMemoryUsageSession
+
+    class CommitTrackingSession(InMemoryUsageSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.commits = 0
+
+        async def commit(self) -> None:
+            self.commits += 1
+
+    sess = CommitTrackingSession()
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={"organic_results": [{"title": "T", "link": "https://example.com/a", "snippet": "S"}]},
+        )
+    )
+    res = await web_svc.route_and_execute_web_search(
+        sess,  # type: ignore[arg-type]
+        user_uuid="u1",
+        project_uuid="p1",
+        query="adaptive learning roadmap",
+        mode="byok",
+        serp_api_key="serp_test_key_999999",
+        transport=transport,
+    )
+    assert res["cached"] is False
+    # Commit #1 after quota deduction, Commit #2 after store_cached_search
+    assert sess.commits == 2
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    err_transport = httpx.MockTransport(lambda _req: httpx.Response(403, text="Forbidden"))
+    with pytest.raises(ValueError, match="HTTP 403"):
+        await web_fetch.fetch_safe_page("https://blocked.example.com/page", transport=err_transport)
+

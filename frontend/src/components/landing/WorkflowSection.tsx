@@ -353,8 +353,8 @@ export function WorkflowSection(): React.ReactElement {
                         aria-selected={isSelected}
                         onClick={() => setSelectedChipId(chip.id)}
                         className={`min-h-11 cursor-pointer rounded-xl border px-3 py-2 text-left text-xs font-medium leading-tight transition-colors ${isSelected
-                            ? 'border-primary/50 bg-secondary text-foreground'
-                            : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30 hover:text-foreground'
+                          ? 'border-primary/50 bg-secondary text-foreground'
+                          : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30 hover:text-foreground'
                           }`}
                       >
                         {chip.label}

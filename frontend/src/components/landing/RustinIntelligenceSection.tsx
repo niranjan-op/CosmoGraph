@@ -70,9 +70,8 @@ export function RustinIntelligenceSection(): React.ReactElement {
         className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-60"
       >
         <div
-          className={`size-64 rounded-full bg-gradient-to-tr from-sky-500/15 via-purple-600/15 to-cyan-400/10 blur-[100px] transition-all duration-1000 ease-out sm:size-[28rem] ${
-            isInView ? 'scale-105 opacity-80' : 'scale-90 opacity-25'
-          }`}
+          className={`size-64 rounded-full bg-gradient-to-tr from-sky-500/15 via-purple-600/15 to-cyan-400/10 blur-[100px] transition-all duration-1000 ease-out sm:size-[28rem] ${isInView ? 'scale-105 opacity-80' : 'scale-90 opacity-25'
+            }`}
         />
       </div>
 
@@ -83,18 +82,16 @@ export function RustinIntelligenceSection(): React.ReactElement {
             {/* Outer Orbital Pulse Ring */}
             <div
               aria-hidden="true"
-              className={`pointer-events-none absolute size-52 rounded-full border border-sky-400/25 transition-all duration-1000 ease-out sm:size-72 md:size-96 ${
-                isInView
+              className={`pointer-events-none absolute size-52 rounded-full border border-sky-400/25 transition-all duration-1000 ease-out sm:size-72 md:size-96 ${isInView
                   ? 'scale-100 opacity-60 shadow-[0_0_40px_rgba(56,189,248,0.25)]'
                   : 'scale-90 opacity-20 shadow-none'
-              }`}
+                }`}
             />
 
             {/* Inner Celestial Core Canvas */}
             <div
-              className={`relative size-52 transition-all duration-1000 ease-out sm:size-72 md:size-96 ${
-                isInView ? 'scale-100 opacity-100' : 'scale-[0.92] opacity-80'
-              }`}
+              className={`relative size-52 transition-all duration-1000 ease-out sm:size-72 md:size-96 ${isInView ? 'scale-100 opacity-100' : 'scale-[0.92] opacity-80'
+                }`}
               data-testid="landing-rustin-orb"
             >
               <AuraBlob
@@ -118,11 +115,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
 
           {/* Title & Narrative: Meet Rustin! */}
           <div
-            className={`transition-all duration-1000 ease-out ${
-              isInView
+            className={`transition-all duration-1000 ease-out ${isInView
                 ? 'translate-y-0 opacity-100'
                 : 'translate-y-4 opacity-75'
-            }`}
+              }`}
           >
             <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl md:text-5xl">
               Meet Rustin!
@@ -134,11 +130,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
 
           {/* Six Agentic Capability Cards */}
           <div
-            className={`mt-12 grid w-full grid-cols-1 gap-5 text-left sm:mt-16 md:grid-cols-2 lg:grid-cols-3 md:gap-6 ${
-              isInView
+            className={`mt-12 grid w-full grid-cols-1 gap-5 text-left sm:mt-16 md:grid-cols-2 lg:grid-cols-3 md:gap-6 ${isInView
                 ? 'translate-y-0 opacity-100'
                 : 'translate-y-6 opacity-75'
-            } transition-all duration-1000 ease-out`}
+              } transition-all duration-1000 ease-out`}
           >
             {/* Card 1: Discovery Canvas */}
             <Card className="group/card relative rounded-2xl border-border/70 bg-card/60 p-6 backdrop-blur-md transition-all duration-300 hover:border-border hover:bg-card/85 hover:shadow-[0_8px_30px_rgba(0,0,0,0.15)]">

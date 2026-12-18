@@ -606,8 +606,8 @@ export interface SearchLimits {
 const SEARCH_LIMITS_KEY = 'kc_search_limits_v1'
 
 export const DEFAULT_SEARCH_LIMITS: SearchLimits = {
-  serp_per_hour: 10,
-  serp_per_day: 25,
+  serp_per_hour: 25,
+  serp_per_day: 60,
   serp_per_month: SERP_MAX_PER_MONTH,
 }
 

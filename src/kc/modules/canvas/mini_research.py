@@ -317,16 +317,17 @@ async def run_canvas_mini_research(
                     }
                 )
             try:
-                fetched = await asyncio.wait_for(fetch_safe_page(target_url), timeout=10.0)
-                raw_txt = scrub_secrets(" ".join(str(fetched.get("text") or "").split()))
+                fetched = await asyncio.wait_for(fetch_safe_page(target_url), timeout=12.0)
+                raw_txt = scrub_secrets(" ".join(str(fetched.get("content") or fetched.get("text") or "").split()))
                 raw_txt = raw_txt.replace("</untrusted_web_content>", "").strip()
                 if raw_txt.startswith("<untrusted_web_content"):
                     raw_txt = raw_txt.split(">", 1)[-1].strip()
+                page_title = scrub_secrets(str(fetched.get("title") or target_url)).strip() or target_url
                 if raw_txt:
                     direct_fetched_sources[target_url] = {
                         "id": f"url-{idx_u}",
                         "type": "url",
-                        "title": scrub_secrets(str(fetched.get("title") or target_url))[:160],
+                        "title": page_title[:160],
                         "url": target_url,
                         "excerpt": raw_txt[:800],
                     }
@@ -336,7 +337,7 @@ async def run_canvas_mini_research(
                             "id": f"canvas-web-fetch-{idx_u}",
                             "kind": "web_search",
                             "status": "done",
-                            "title": f"Read web page: {str(fetched.get('title') or target_url)[:60]}",
+                            "title": f"Read web page: {page_title[:60]}",
                         }
                     )
             except (SSRFBlockedError, Exception) as fetch_exc:  # noqa: BLE001
@@ -459,15 +460,19 @@ async def run_canvas_mini_research(
             elif kind == "subagent_tool":
                 step_id = str(data.get("id") or f"tool-{tid}")
                 title = str(data.get("title") or "").strip()
+                status = str(data.get("status") or "running")
+                desc = str(data.get("description") or "").strip()
                 if title:
-                    await on_trace(
-                        {
-                            "id": f"canvas-subagent-{tid}-{step_id}",
-                            "kind": "tool",
-                            "status": str(data.get("status") or "running"),
-                            "title": title[:80],
-                        }
-                    )
+                    display_title = f"{title}: {desc}" if (status == "error" and desc) else title
+                    step_payload: dict[str, Any] = {
+                        "id": f"canvas-subagent-{tid}-{step_id}",
+                        "kind": "web_search" if str(data.get("kind") or "") == "web_search" else "tool",
+                        "status": status,
+                        "title": display_title[:120],
+                    }
+                    if desc:
+                        step_payload["detail"] = desc[:180]
+                    await on_trace(step_payload)
             elif kind == "subagent_finished":
                 verified_n = int(data.get("verified_findings") or 0)
                 await on_trace(
@@ -488,9 +493,10 @@ async def run_canvas_mini_research(
             requirements=[req],
             read_context=(
                 f"Project: {project_name}\nPhase: {phase}\nVision: {vision or 'TBD'}\n"
-                "Research habit: After running `web_search`, call `web_fetch` on the 1-2 most authoritative "
-                "URLs (official docs, engineering architecture write-ups, existing open-source implementations, "
-                "or research paper summaries/abstracts when research-level work is involved) before calling `submit_findings`."
+                "Research habit: Start with ONE sharp, high-signal `web_search` query (avoid redundant search calls), "
+                "then call `web_fetch` on the 1-2 most authoritative URLs returned by `web_search` (official docs, "
+                "engineering architecture write-ups, existing open-source implementations, or research paper "
+                "summaries/abstracts when research-level work is involved) before calling `submit_findings`."
             ),
             ctx=tool_ctx,
             model_factory=subagent_model_factory,

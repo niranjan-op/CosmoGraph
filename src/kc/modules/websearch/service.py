@@ -8,6 +8,7 @@ import json
 from typing import Any, Literal
 
 import httpx
+from google.genai import types as genai_types
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,35 +165,54 @@ async def _execute_serpapi_http(
 
 
 async def _execute_vertex_grounded_search(query: str) -> tuple[list[dict[str, Any]], int]:
-    """Run Gemini Interactions/GenerateContent grounded Google Search (managed mode only)."""
+    """Run Gemini GenerateContent grounded Google Search (managed mode only)."""
+    search_model = settings.chat_model if (settings.chat_model or "").startswith("gemini-") else "gemini-2.5-flash"
+
     async def _call() -> Any:
         return await asyncio.wait_for(
-            _gemini_client().aio.interactions.create(
-                model=settings.chat_model,
-                input=[{"type": "text", "text": f"Search the web for: {query}"}],
-                tools=[{"type": "google_search"}],  # pyright: ignore[reportArgumentType]
-                store=False,
-                stream=False,
+            _gemini_client().aio.models.generate_content(
+                model=search_model,
+                contents=f"Search the web and summarize key factual sources for: {query}",
+                config=genai_types.GenerateContentConfig(
+                    tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())],
+                    max_output_tokens=512,
+                ),
             ),
-            timeout=12.0,
+            timeout=15.0,
         )
 
-    interaction = await call_with_retries(_call, max_attempts=1)
+    response = await call_with_retries(_call, max_attempts=1)
     results: list[dict[str, Any]] = []
     queries_executed = 0
 
-    for out in getattr(interaction, "outputs", None) or []:
-        if getattr(out, "type", None) == "google_search_call":
-            queries_executed += 1
-        elif getattr(out, "type", None) == "google_search_result":
-            for r in getattr(out, "result", None) or []:
-                url = str(getattr(r, "url", None) or (r.get("url") if isinstance(r, dict) else "") or "")
-                title = str(getattr(r, "title", None) or (r.get("title") if isinstance(r, dict) else "") or "")
-                snippet = str(getattr(r, "rendered_content", None) or (r.get("snippet") if isinstance(r, dict) else "") or "")
-                if url or snippet:
-                    results.append({"title": title, "url": url, "snippet": snippet[:500]})
+    candidates = getattr(response, "candidates", None) or []
+    gm = getattr(candidates[0], "grounding_metadata", None) if candidates else None
+    web_queries = getattr(gm, "web_search_queries", None) or []
+    queries_executed = len(web_queries)
 
-    output_text = getattr(interaction, "output_text", "") or ""
+    # Map chunk index -> supporting text excerpts when available
+    chunk_snippets: dict[int, list[str]] = {}
+    for sup in getattr(gm, "grounding_supports", None) or []:
+        seg = getattr(sup, "segment", None)
+        seg_text = str(getattr(seg, "text", None) or "").strip()
+        if not seg_text:
+            continue
+        for idx in getattr(sup, "grounding_chunk_indices", None) or []:
+            chunk_snippets.setdefault(int(idx), []).append(seg_text)
+
+    for idx, ch in enumerate(getattr(gm, "grounding_chunks", None) or []):
+        web = getattr(ch, "web", None)
+        if web is None and isinstance(ch, dict):
+            web = ch.get("web")
+        if web is None:
+            continue
+        url = str(getattr(web, "uri", None) or (web.get("uri") if isinstance(web, dict) else "") or "").strip()
+        title = str(getattr(web, "title", None) or (web.get("title") if isinstance(web, dict) else "") or "").strip()
+        snippet = " ".join(chunk_snippets.get(idx, [])).strip()[:500]
+        if url or snippet:
+            results.append({"title": title or url, "url": url, "snippet": snippet})
+
+    output_text = str(getattr(response, "text", "") or "").strip()
     if not results and output_text:
         results.append({"title": "Grounded Web Summary", "url": "", "snippet": output_text[:600]})
 
@@ -285,6 +305,8 @@ async def route_and_execute_web_search(
             query=norm_q,
             results=results,
         )
+        if hasattr(session, "commit"):
+            await session.commit()
         return {
             "source": "serpapi",
             "cached": False,
@@ -340,6 +362,8 @@ async def route_and_execute_web_search(
         query=norm_q,
         results=results,
     )
+    if hasattr(session, "commit"):
+        await session.commit()
     return {
         "source": "vertex",
         "cached": False,

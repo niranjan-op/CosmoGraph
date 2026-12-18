@@ -23,8 +23,8 @@ SERP_MAX_PER_HOUR = 50
 SERP_MAX_PER_MONTH = 250
 
 DEFAULT_SEARCH_LIMITS: dict[str, int] = {
-    "serp_per_hour": 10,
-    "serp_per_day": 25,
+    "serp_per_hour": 25,
+    "serp_per_day": 60,
     "serp_per_month": SERP_MAX_PER_MONTH,
 }
 
@@ -506,6 +506,10 @@ async def check_serp_window_limits(
             limit=limits["serp_per_hour"],
             used=used_hour,
             byok_available=False,
+            message=(
+                f"SerpApi hourly limit reached ({used_hour}/{limits['serp_per_hour']}). "
+                "Raise your limit in Settings → Keys or wait for the hourly window to roll over."
+            ),
         )
     if used_month >= limits["serp_per_month"]:
         raise QuotaExceededError(
@@ -515,6 +519,10 @@ async def check_serp_window_limits(
             limit=limits["serp_per_month"],
             used=used_month,
             byok_available=False,
+            message=(
+                f"SerpApi monthly limit reached ({used_month}/{limits['serp_per_month']}). "
+                "Update your limit in Settings → Keys."
+            ),
         )
 
 
