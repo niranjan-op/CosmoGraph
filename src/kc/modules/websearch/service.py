@@ -227,7 +227,7 @@ async def route_and_execute_web_search(
     query: str,
     mode: Literal["managed", "byok"] = "managed",
     serp_api_key: str | None = None,
-    search_limits_override: dict[str, int] | None = None,
+    search_limits_override: dict[str, int | None] | None = None,
     run_searches_used: int = 0,
     run_search_budget: int | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -235,8 +235,9 @@ async def route_and_execute_web_search(
     """Execute a web search following D019/D020 routing and billing rules (T095, T096):
     1. Enforces per-run `run_search_budget` if provided.
     2. If the user's request-scoped `serp_api_key` (`X-SerpApi-Key`) is present (in either
-       `managed` or `byok` mode), routes via SerpApi subject to `search_limits` (`<= 50/hr`,
-       `<= 250/mo`) and 24h cache. SerpApi keys are never loaded from server `.env`.
+       `managed` or `byok` mode), routes via SerpApi subject to optional user-configured
+       `search_limits` (no upper ceiling; `None` means uncapped) and 24h cache.
+       SerpApi keys are never loaded from server `.env`.
     3. Else if `mode == 'byok'`, refuses search (`WebSearchRestrictedError`) — managed Vertex
        search is never billed on behalf of a BYOK session.
     4. Else (`mode == 'managed'`), routes via Vertex/Gemini grounded search with 24h cache
@@ -268,15 +269,20 @@ async def route_and_execute_web_search(
                 "queries_metered": 0,
             }
 
-        limits = (
+        raw_limits = (
             dict(search_limits_override)
             if search_limits_override is not None
             else await get_search_limits(session, str(user_uuid))
         )
+        limits: dict[str, int | None] = {
+            "serp_per_hour": int(raw_limits["serp_per_hour"]) if raw_limits.get("serp_per_hour") is not None else None,
+            "serp_per_day": int(raw_limits["serp_per_day"]) if raw_limits.get("serp_per_day") is not None else None,
+            "serp_per_month": int(raw_limits["serp_per_month"]) if raw_limits.get("serp_per_month") is not None else None,
+        }
         validate_search_limits(
-            serp_per_hour=int(limits["serp_per_hour"]),
-            serp_per_day=int(limits["serp_per_day"]),
-            serp_per_month=int(limits["serp_per_month"]),
+            serp_per_hour=limits["serp_per_hour"],
+            serp_per_day=limits["serp_per_day"],
+            serp_per_month=limits["serp_per_month"],
         )
         await check_serp_window_limits(session, user_uuid=str(user_uuid), limits=limits)
         serp_event_uuid = await check_and_consume_quota(
@@ -285,7 +291,7 @@ async def route_and_execute_web_search(
             project_uuid=project_uuid,
             kind="serp_search",
             amount=1,
-            user_limit=int(limits["serp_per_day"]),
+            user_limit=limits["serp_per_day"],
         )
         if hasattr(session, "commit"):
             await session.commit()

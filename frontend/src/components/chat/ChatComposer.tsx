@@ -265,8 +265,7 @@ export function ChatComposer({
           >
             <span>
               Chat window full ({convoMessageCount}/{maxConvoMessages} messages).
-              Start a fresh chat carrying your compacted summary to continue
-              seamlessly.
+              Start a fresh chat with your compacted summary to keep going.
             </span>
             <Button
               type="button"

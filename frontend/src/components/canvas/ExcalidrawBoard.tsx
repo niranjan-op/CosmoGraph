@@ -743,7 +743,7 @@ export const ExcalidrawBoard = forwardRef<ExcalidrawBoardHandle, ExcalidrawBoard
               <QuoteIcon data-icon="inline-start" />
               <span>
                 {selectedQuotes.length === 1
-                  ? `Quote “${selectedQuotes[0].label.slice(0, 28)}” to agent`
+                  ? `Quote "${selectedQuotes[0].label.slice(0, 28)}" to agent`
                   : `Quote ${selectedQuotes.length} selected elements to agent`}
               </span>
             </Button>

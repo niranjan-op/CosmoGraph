@@ -593,40 +593,34 @@ export function removeProjectFromState(
 
 /** Managed search: Vertex grounding, fixed per-user daily allowance. */
 export const MANAGED_SEARCHES_PER_USER_PER_DAY = 15
-/** SerpApi free-plan ceilings; user-set caps may never exceed these. */
-export const SERP_MAX_PER_HOUR = 50
-export const SERP_MAX_PER_MONTH = 250
 
 export interface SearchLimits {
-  serp_per_hour: number
-  serp_per_day: number
-  serp_per_month: number
+  serp_per_hour: number | null
+  serp_per_day: number | null
+  serp_per_month: number | null
 }
 
-const SEARCH_LIMITS_KEY = 'kc_search_limits_v1'
+const SEARCH_LIMITS_KEY = 'kc_search_limits_v2'
 
 export const DEFAULT_SEARCH_LIMITS: SearchLimits = {
-  serp_per_hour: 25,
-  serp_per_day: 60,
-  serp_per_month: SERP_MAX_PER_MONTH,
+  serp_per_hour: null,
+  serp_per_day: null,
+  serp_per_month: null,
 }
 
-/** Returns an error message, or null when the caps are valid. */
+/** Returns an error message, or null when the limits are valid. */
 export function validateSearchLimits(limits: SearchLimits): string | null {
   const { serp_per_hour, serp_per_day, serp_per_month } = limits
   const values = [serp_per_hour, serp_per_day, serp_per_month]
-  if (values.some((v) => !Number.isInteger(v) || v < 0)) {
-    return 'Limits must be whole numbers of zero or more.'
+  if (values.some((v) => v !== null && (!Number.isInteger(v) || v < 0))) {
+    return 'Limits must be whole numbers of zero or more, or blank for unlimited.'
   }
-  if (serp_per_hour > SERP_MAX_PER_HOUR) {
-    return `Hourly limit cannot exceed ${SERP_MAX_PER_HOUR}.`
-  }
-  if (serp_per_month > SERP_MAX_PER_MONTH) {
-    return `Monthly limit cannot exceed ${SERP_MAX_PER_MONTH}.`
-  }
-  if (serp_per_day > serp_per_month) {
-    return 'Daily limit cannot be higher than the monthly limit.'
-  }
+  return null
+}
+
+function normalizeLoadedLimit(value: unknown): number | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) return value
   return null
 }
 
@@ -634,8 +628,13 @@ export function loadSearchLimits(): SearchLimits {
   try {
     const raw = window.localStorage.getItem(SEARCH_LIMITS_KEY)
     if (!raw) return DEFAULT_SEARCH_LIMITS
-    const parsed = { ...DEFAULT_SEARCH_LIMITS, ...(JSON.parse(raw) as Partial<SearchLimits>) }
-    return validateSearchLimits(parsed) ? DEFAULT_SEARCH_LIMITS : parsed
+    const parsedRaw = JSON.parse(raw) as Partial<Record<keyof SearchLimits, unknown>>
+    const parsed: SearchLimits = {
+      serp_per_hour: normalizeLoadedLimit(parsedRaw.serp_per_hour),
+      serp_per_day: normalizeLoadedLimit(parsedRaw.serp_per_day),
+      serp_per_month: normalizeLoadedLimit(parsedRaw.serp_per_month),
+    }
+    return parsed
   } catch {
     return DEFAULT_SEARCH_LIMITS
   }
@@ -1197,7 +1196,7 @@ export function applyResearchEventToState(
         title:
           qCount > 0
             ? `Analysed question (${qCount} clarifying question${qCount === 1 ? '' : 's'})`
-            : 'Analysed question — proceeding to requirements',
+            : 'Analysed question, moving to requirements',
       })
       break
     }
@@ -1442,7 +1441,7 @@ export function applyResearchEventToState(
       traceSteps = upsertTraceStep(traceSteps, {
         id: `dr-conflicts-${event.event_id}`,
         kind: 'reasoning',
-        title: `Conflicting sources detected (${count}) — awaiting your input`,
+        title: `Conflicting sources detected (${count}), waiting for your input`,
         status: 'pending',
       })
       break
@@ -1456,7 +1455,7 @@ export function applyResearchEventToState(
         title: hasPriority
           ? 'Applied source priority & resumed'
           : resolvedCount > 0
-            ? `Resolved ${resolvedCount} conflict${resolvedCount === 1 ? '' : 's'} — resuming`
+            ? `Resolved ${resolvedCount} conflict${resolvedCount === 1 ? '' : 's'}, resuming`
             : 'Proceeding with noted conflicts',
       })
       break
@@ -1929,7 +1928,7 @@ export async function queryWorkspaceAgent(params: {
       effort: params.effort,
       research_mode: (researchMode === 'web' ? 'web' : 'quick') as 'web' | 'quick',
       history: historySlice,
-      search_limits: searchLimits as unknown as Record<string, number>,
+      search_limits: searchLimits as unknown as Record<string, number | null>,
       ephemeral_attachments:
         params.ephemeralAttachments && params.ephemeralAttachments.length > 0
           ? params.ephemeralAttachments
@@ -2062,7 +2061,7 @@ export async function queryWorkspaceAgent(params: {
         return {
           content:
             d.message ||
-            'This conversation reached its message window limit. Start a new chat with your compacted summary to continue seamlessly.',
+            'This conversation reached its message window limit. Start a new chat with your compacted summary to keep going.',
           citations: [],
           traceSteps: [
             {

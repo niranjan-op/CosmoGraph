@@ -165,7 +165,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
   }
 
   const finishAuthSuccess = (_method: string, label: string): void => {
-    setSuccessMessage(`${label} — opening your workspaces...`)
+    setSuccessMessage(`${label}. Opening your workspaces...`)
     window.setTimeout(() => {
       navigate('/projects')
     }, 450)
@@ -316,8 +316,8 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
               </h1>
               <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
                 {activeTab === 'login'
-                  ? 'Sign in to access your living project brain.'
-                  : 'Turn your files into a living project brain.'}
+                  ? 'Sign in to open your project workspaces.'
+                  : 'Create an account to organize files, diagrams, and project decisions.'}
               </p>
             </div>
 
@@ -711,7 +711,7 @@ export function LoginPage({ initialMode }: LoginPageProps): React.ReactElement {
                   className="text-primary"
                   aria-hidden="true"
                 />
-                <span>Just exploring? Open instant demo workspace</span>
+                <span>Want to try it first? Open the demo workspace</span>
               </button>
             </div>
           </div>

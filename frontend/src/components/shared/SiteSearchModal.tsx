@@ -148,7 +148,7 @@ export function SiteSearchModal(): React.ReactElement {
       {
         id: 'page-home',
         group: 'Pages',
-        title: 'Home — CosmoGraph',
+        title: 'Home | CosmoGraph',
         subtitle: 'Overview, workflow pipeline, Rustin intelligence, and walkthrough',
         keywords: 'landing home overview',
         icon: <LayersIcon className="size-4 text-primary" aria-hidden="true" />,
@@ -161,7 +161,7 @@ export function SiteSearchModal(): React.ReactElement {
         id: 'page-canvas',
         group: 'Pages',
         title: 'Discovery Canvas',
-        subtitle: 'Co-draw ideas and system architecture with an Agile AI architect',
+        subtitle: 'Draw ideas and system architecture with an AI architect',
         keywords: 'canvas excalidraw diagram architecture inception discovery',
         icon: <LayersIcon className="size-4 text-primary" aria-hidden="true" />,
         onSelect: () => {
@@ -230,7 +230,7 @@ export function SiteSearchModal(): React.ReactElement {
         id: 'sec-vault',
         group: 'Sections',
         title: 'Project State Vault (kc.vault.v1)',
-        subtitle: 'Export AGENTS.md & project brain to coding agents, or import Markdown vaults',
+        subtitle: 'Export AGENTS.md and project files to coding agents, or import Markdown vaults',
         keywords: 'vault export import zip claude cursor codex agents md obsidian',
         icon: <LayersIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
         onSelect: () => navigateToSection('#vault'),
@@ -256,7 +256,7 @@ export function SiteSearchModal(): React.ReactElement {
       {
         id: 'sec-faq',
         group: 'Sections',
-        title: 'Frequently Asked Questions',
+        title: 'Frequently asked questions',
         subtitle: 'Formats, citations, source scoping, roles, and BYOK quotas',
         keywords: 'faq help questions answers',
         icon: <HelpCircleIcon className="size-4 text-muted-foreground" aria-hidden="true" />,
@@ -311,7 +311,7 @@ export function SiteSearchModal(): React.ReactElement {
       {
         id: 'act-contact',
         group: 'Actions',
-        title: 'Open Contact & Feedback',
+        title: 'Contact & feedback',
         subtitle: 'Send feedback, ask a question, or copy repository details',
         keywords: 'contact feedback support bug question',
         icon: <MessageCircleIcon className="size-4 text-primary" aria-hidden="true" />,

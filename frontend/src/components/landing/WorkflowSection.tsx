@@ -155,10 +155,10 @@ export function WorkflowSection(): React.ReactElement {
             variant="outline"
             className="h-6 border-border bg-card/80 px-3 text-xs font-medium text-foreground backdrop-blur-md"
           >
-            How It Works
+            How it works
           </Badge>
           <h2 className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
-            From blank canvas and scattered files to cited answers &amp; agent vaults.
+            Bring in sketches and files. Get cited answers and exportable vaults.
           </h2>
         </div>
 
@@ -185,7 +185,7 @@ export function WorkflowSection(): React.ReactElement {
                   Start or sketch
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                  Open a workspace or co-draw on Discovery Canvas
+                  Open a workspace or draw on Discovery Canvas
                 </p>
               </div>
               <div
@@ -272,7 +272,7 @@ export function WorkflowSection(): React.ReactElement {
               >
                 <div className="text-center">
                   <span className="text-xs font-semibold uppercase tracking-wider text-foreground/80">
-                    Your Project Brain
+                    Project index
                   </span>
                 </div>
 
@@ -283,10 +283,10 @@ export function WorkflowSection(): React.ReactElement {
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
-                      2D/3D Knowledge Graph
+                      2D/3D knowledge graph
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Maps Why &amp; What entities, Timelapse &amp; Lint
+                      Why &amp; What entities, Timelapse, and Lint
                     </p>
                   </div>
                 </div>
@@ -298,10 +298,10 @@ export function WorkflowSection(): React.ReactElement {
                   </div>
                   <div className="text-left">
                     <h3 className="text-base font-semibold text-foreground">
-                      Hybrid Search
+                      Hybrid search
                     </h3>
                     <p className="mt-0.5 text-xs text-muted-foreground">
-                      Local vectors + BM25 on every passage
+                      Local vectors and BM25 on every passage
                     </p>
                   </div>
                 </div>

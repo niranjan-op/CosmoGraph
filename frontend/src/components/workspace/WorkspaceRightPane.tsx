@@ -498,11 +498,11 @@ export function WorkspaceRightPane({
               <div className="flex items-start justify-between gap-2">
                 <div className="flex flex-col gap-1">
                   <span className="text-[13.5px] font-semibold text-foreground">
-                    Project Artifacts
+                    Project artifacts
                   </span>
                   <span className="text-xs leading-relaxed text-foreground/75">
-                    Generate grounded documents in .txt, .md, .pdf, or .docx
-                    format. Download locally or add to your Knowledge Base.
+                    Create documents in .txt, .md, .pdf, or .docx format.
+                    Download them locally or add them to your Knowledge Base.
                   </span>
                 </div>
                 <FileCodeIcon
@@ -589,7 +589,7 @@ export function WorkspaceRightPane({
                 <div className="flex items-center justify-between text-xs font-medium text-primary">
                   <span className="flex items-center gap-1.5">
                     <Spinner className="size-3.5" />
-                    Synthesizing Artifacts
+                    Building artifacts
                   </span>
                   <span className="text-[11px] text-foreground/70">
                     Background

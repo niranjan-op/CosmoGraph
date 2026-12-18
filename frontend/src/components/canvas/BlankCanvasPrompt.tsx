@@ -134,9 +134,9 @@ export function BlankCanvasPrompt({
             What do you want to build?
           </CardTitle>
           <CardDescription className="leading-relaxed">
-            Share a rough idea — even a single sentence. We will clarify features together,
-            sketch flows side by side on the canvas, explore architecture &amp; UI inspiration,
-            and generate your Project State Vault.
+            Start with a rough idea, even a single sentence. We will clarify features
+            together, sketch flows on the canvas, look at architecture and UI options,
+            and build your Project State Vault.
           </CardDescription>
           {onDismissToCanvas && (
             <CardAction>
@@ -203,7 +203,7 @@ export function BlankCanvasPrompt({
               onChange={(e) => onPromptInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handleTextareaPaste}
-              placeholder="e.g. A marketplace where pet owners book trusted local walkers — paste screenshots (Ctrl+V) or attach a brief..."
+              placeholder="e.g. A marketplace where pet owners book local dog walkers (paste screenshots with Ctrl+V or attach a brief)..."
               rows={3}
               disabled={submitting}
               autoFocus
@@ -306,7 +306,7 @@ export function BlankCanvasPrompt({
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
               <span className="flex items-center gap-1.5">
                 <CheckCircle2Icon className="size-3.5 text-emerald-500" aria-hidden="true" />
-                <span>SerpApi key saved locally — live web research ready</span>
+                <span>SerpApi key saved locally. Live web research is ready.</span>
               </span>
               <Button
                 type="button"

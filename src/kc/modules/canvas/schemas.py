@@ -495,7 +495,7 @@ class CanvasTurnRequest(BaseModel):
     effort: Literal["low", "medium", "high"] = "medium"
     web_search: bool = False
     base_url: str | None = None
-    search_limits: dict[str, int] | None = None
+    search_limits: dict[str, int | None] | None = None
 
 
 class UpdateGraphNodeRequest(BaseModel):

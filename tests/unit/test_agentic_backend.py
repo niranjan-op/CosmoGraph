@@ -75,7 +75,7 @@ class InMemoryUsageSession:
     def __init__(self, *, user_cap_override: int | None = None) -> None:
         self.usage_rows: dict[tuple[str, str, str], int] = {}
         self.events: dict[str, dict] = {}
-        self.search_limits: dict[str, dict[str, int]] = {}
+        self.search_limits: dict[str, dict[str, int | None]] = {}
         self.search_cache: dict[str, list[dict]] = {}
         self.project_daily_llm: int | None = 150
         self.user_cap_override = user_cap_override
@@ -104,8 +104,8 @@ class InMemoryUsageSession:
             key = (str(p["st"]), str(p["sid"]), str(p["kind"]))
             cur = self.usage_rows.get(key, 0)
             amt = int(p["amt"])
-            cap = int(p["cap"])
-            if cur + amt <= cap:
+            raw_cap = p.get("cap")
+            if raw_cap is None or cur + amt <= int(raw_cap):
                 self.usage_rows[key] = cur + amt
                 return FakeScalarResult(one_or_none=cur + amt)
             return FakeScalarResult(one_or_none=None)
@@ -146,9 +146,9 @@ class InMemoryUsageSession:
 
         if "INSERT INTO search_limits" in sql:
             self.search_limits[str(p["u"])] = {
-                "serp_per_hour": int(p["h"]),
-                "serp_per_day": int(p["d"]),
-                "serp_per_month": int(p["m"]),
+                "serp_per_hour": int(p["h"]) if p.get("h") is not None else None,
+                "serp_per_day": int(p["d"]) if p.get("d") is not None else None,
+                "serp_per_month": int(p["m"]) if p.get("m") is not None else None,
             }
             return FakeScalarResult()
 
@@ -216,28 +216,39 @@ async def test_atomic_quota_rollback_and_refund():
     assert await usage_svc.refund_usage_event(sess, ev_id) is False  # type: ignore[arg-type]
 
 
-async def test_search_limits_enforce_serpapi_hard_ceilings():
+async def test_search_limits_allow_uncapped_and_arbitrary_user_limits():
     sess = InMemoryUsageSession()
+    defaults = await usage_svc.get_search_limits(sess, "u1")  # type: ignore[arg-type]
+    assert defaults == {"serp_per_hour": None, "serp_per_day": None, "serp_per_month": None}
+
     saved = await usage_svc.upsert_search_limits(
         sess,  # type: ignore[arg-type]
         "u1",
-        serp_per_hour=20,
-        serp_per_day=40,
-        serp_per_month=200,
+        serp_per_hour=500,
+        serp_per_day=2000,
+        serp_per_month=10000,
     )
-    assert saved == {"serp_per_hour": 20, "serp_per_day": 40, "serp_per_month": 200}
+    assert saved == {"serp_per_hour": 500, "serp_per_day": 2000, "serp_per_month": 10000}
+
+    # Partial None (uncapped windows) and user-defined ratios are allowed
+    uncapped = await usage_svc.upsert_search_limits(
+        sess,  # type: ignore[arg-type]
+        "u1",
+        serp_per_hour=None,
+        serp_per_day=120,
+        serp_per_month=None,
+    )
+    assert uncapped == {"serp_per_hour": None, "serp_per_day": 120, "serp_per_month": None}
+    loaded = await usage_svc.get_search_limits(sess, "u1")  # type: ignore[arg-type]
+    assert loaded == {"serp_per_hour": None, "serp_per_day": 120, "serp_per_month": None}
 
     with pytest.raises(ValueError):
         await usage_svc.upsert_search_limits(
-            sess, "u1", serp_per_hour=51, serp_per_day=10, serp_per_month=100  # type: ignore[arg-type]
+            sess, "u1", serp_per_hour=-1, serp_per_day=10, serp_per_month=100  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError):
         await usage_svc.upsert_search_limits(
-            sess, "u1", serp_per_hour=10, serp_per_day=10, serp_per_month=251  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError):
-        await usage_svc.upsert_search_limits(
-            sess, "u1", serp_per_hour=10, serp_per_day=60, serp_per_month=50  # type: ignore[arg-type]
+            sess, "u1", serp_per_hour=True, serp_per_day=10, serp_per_month=100  # type: ignore[arg-type]
         )
 
 

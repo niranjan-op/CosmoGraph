@@ -196,7 +196,7 @@ export interface UsageSummaryRecord {
     llm_call: number
     doc_upload: number
     web_search: number
-    serp_search: number
+    serp_search: number | null
     active_research_runs?: number
     max_file_size_bytes?: number
     max_messages_per_conversation?: number
@@ -206,9 +206,9 @@ export interface UsageSummaryRecord {
     global_daily_upload_mb?: number
   }
   search_limits: {
-    serp_per_hour: number
-    serp_per_day: number
-    serp_per_month: number
+    serp_per_hour: number | null
+    serp_per_day: number | null
+    serp_per_month: number | null
   }
   totals?: UsageTotalsRecord
   resources?: UsageResourceItem[]
@@ -1494,7 +1494,7 @@ export async function sendConversationMessageApi(
     effort?: 'low' | 'medium' | 'high'
     research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
     history?: Array<{ type: string; content: string }>
-    search_limits?: Record<string, number>
+    search_limits?: Record<string, number | null>
     ephemeral_attachments?: EphemeralAttachmentPayload[]
     attached_doc_names?: string[]
     byokKey?: string | null
@@ -1657,7 +1657,7 @@ export async function sendConversationMessageStreamApi(
     effort?: 'low' | 'medium' | 'high'
     research_mode?: 'normal' | 'quick' | 'web' | 'deep' | 'deep_research'
     history?: Array<{ type: string; content: string }>
-    search_limits?: Record<string, number>
+    search_limits?: Record<string, number | null>
     ephemeral_attachments?: EphemeralAttachmentPayload[]
     attached_doc_names?: string[]
     byokKey?: string | null
@@ -1818,17 +1818,26 @@ export async function fetchUsageSummaryApi(idToken: string): Promise<UsageSummar
 
 export async function updateSearchLimitsApi(
   idToken: string,
-  limits: { serp_per_hour: number; serp_per_day: number; serp_per_month: number },
-): Promise<{ serp_per_hour: number; serp_per_day: number; serp_per_month: number }> {
+  limits: {
+    serp_per_hour: number | null
+    serp_per_day: number | null
+    serp_per_month: number | null
+  },
+): Promise<{
+  serp_per_hour: number | null
+  serp_per_day: number | null
+  serp_per_month: number | null
+}> {
   const res = await fetch(`${API_BASE_URL}/usage/search-limits`, {
     method: 'PUT',
     headers: buildRuntimeHeaders(idToken, { json: true }),
     body: JSON.stringify(limits),
   })
-  return readApiResponse<{ serp_per_hour: number; serp_per_day: number; serp_per_month: number }>(
-    res,
-    'Failed to save search rate limits',
-  )
+  return readApiResponse<{
+    serp_per_hour: number | null
+    serp_per_day: number | null
+    serp_per_month: number | null
+  }>(res, 'Failed to save search rate limits')
 }
 
 export async function fetchProjectGraphApi(
@@ -2948,7 +2957,7 @@ export async function streamCanvasTurnApi(
     effort?: 'low' | 'medium' | 'high'
     web_search?: boolean
     base_url?: string
-    search_limits?: Record<string, number>
+    search_limits?: Record<string, number | null>
     byokKey?: string | null
     serpKey?: string | null
   },

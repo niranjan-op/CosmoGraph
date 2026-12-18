@@ -19,13 +19,10 @@ from src.kc.modules.usage.budget import (
     variable_budget_micros,
 )
 
-SERP_MAX_PER_HOUR = 50
-SERP_MAX_PER_MONTH = 250
-
-DEFAULT_SEARCH_LIMITS: dict[str, int] = {
-    "serp_per_hour": 25,
-    "serp_per_day": 60,
-    "serp_per_month": SERP_MAX_PER_MONTH,
+DEFAULT_SEARCH_LIMITS: dict[str, int | None] = {
+    "serp_per_hour": None,
+    "serp_per_day": None,
+    "serp_per_month": None,
 }
 
 VALID_USAGE_KINDS = {
@@ -92,28 +89,24 @@ def _normalize_kind(kind: str) -> str:
 
 def validate_search_limits(
     *,
-    serp_per_hour: int,
-    serp_per_day: int,
-    serp_per_month: int,
+    serp_per_hour: int | None,
+    serp_per_day: int | None,
+    serp_per_month: int | None,
 ) -> None:
-    """Validate user-configurable SerpApi hard ceilings (D020, T096)."""
+    """Validate user-configurable SerpApi limits (None means uncapped; D020)."""
     for label, val in (
         ("serp_per_hour", serp_per_hour),
         ("serp_per_day", serp_per_day),
         ("serp_per_month", serp_per_month),
     ):
+        if val is None:
+            continue
         if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-            raise ValueError(f"{label} must be a non-negative integer")
-    if serp_per_hour > SERP_MAX_PER_HOUR:
-        raise ValueError(f"serp_per_hour cannot exceed {SERP_MAX_PER_HOUR}")
-    if serp_per_month > SERP_MAX_PER_MONTH:
-        raise ValueError(f"serp_per_month cannot exceed {SERP_MAX_PER_MONTH}")
-    if serp_per_day > serp_per_month:
-        raise ValueError("serp_per_day cannot exceed serp_per_month")
+            raise ValueError(f"{label} must be a non-negative integer or null")
 
 
-async def get_search_limits(session: AsyncSession, user_uuid: str) -> dict[str, int]:
-    """Return stored SerpApi caps for `user_uuid`, or defaults if none configured."""
+async def get_search_limits(session: AsyncSession, user_uuid: str) -> dict[str, int | None]:
+    """Return stored SerpApi limits for `user_uuid`, or uncapped defaults if none configured."""
     row = (
         await session.execute(
             text(
@@ -129,21 +122,9 @@ async def get_search_limits(session: AsyncSession, user_uuid: str) -> dict[str, 
     if row is None:
         return dict(DEFAULT_SEARCH_LIMITS)
     return {
-        "serp_per_hour": int(
-            row["serp_per_hour"]
-            if row["serp_per_hour"] is not None
-            else DEFAULT_SEARCH_LIMITS["serp_per_hour"]
-        ),
-        "serp_per_day": int(
-            row["serp_per_day"]
-            if row["serp_per_day"] is not None
-            else DEFAULT_SEARCH_LIMITS["serp_per_day"]
-        ),
-        "serp_per_month": int(
-            row["serp_per_month"]
-            if row["serp_per_month"] is not None
-            else DEFAULT_SEARCH_LIMITS["serp_per_month"]
-        ),
+        "serp_per_hour": int(row["serp_per_hour"]) if row["serp_per_hour"] is not None else None,
+        "serp_per_day": int(row["serp_per_day"]) if row["serp_per_day"] is not None else None,
+        "serp_per_month": int(row["serp_per_month"]) if row["serp_per_month"] is not None else None,
     }
 
 
@@ -151,11 +132,11 @@ async def upsert_search_limits(
     session: AsyncSession,
     user_uuid: str,
     *,
-    serp_per_hour: int,
-    serp_per_day: int,
-    serp_per_month: int,
-) -> dict[str, int]:
-    """Validate and store per-user SerpApi limits (capped at 50/hour and 250/month)."""
+    serp_per_hour: int | None = None,
+    serp_per_day: int | None = None,
+    serp_per_month: int | None = None,
+) -> dict[str, int | None]:
+    """Validate and store per-user SerpApi limits (None means no cap on that window)."""
     validate_search_limits(
         serp_per_hour=serp_per_hour,
         serp_per_day=serp_per_day,
@@ -253,8 +234,30 @@ async def _increment_scope_atomic(
     scope_id: str,
     kind: str,
     amount: int,
-    cap: int,
+    cap: int | None,
 ) -> int:
+    if cap is None:
+        new_used = (
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO usage (scope_type, scope_id, day, kind, used)
+                    VALUES (:st, :sid, (now() AT TIME ZONE 'UTC')::date, :kind, :amt)
+                    ON CONFLICT (scope_type, scope_id, day, kind)
+                    DO UPDATE SET used = usage.used + :amt
+                    RETURNING used
+                    """
+                ),
+                {
+                    "st": scope_type,
+                    "sid": scope_id,
+                    "kind": kind,
+                    "amt": amount,
+                },
+            )
+        ).scalar_one_or_none()
+        return int(new_used or 0)
+
     new_used = (
         await session.execute(
             text(
@@ -351,7 +354,7 @@ async def check_and_consume_quota(
 
     savepoint = session.begin_nested() if hasattr(session, "begin_nested") else nullcontext()
     async with savepoint:
-        if cap_user is not None:
+        if cap_user is not None or norm_kind == "serp_search":
             await _increment_scope_atomic(
                 session,
                 scope_type="user",
@@ -474,9 +477,14 @@ async def check_serp_window_limits(
     session: AsyncSession,
     *,
     user_uuid: str,
-    limits: dict[str, int],
+    limits: dict[str, int | None],
 ) -> None:
-    """Enforce rolling 1-hour and calendar-month SerpApi caps against `usage_events` (`D020`)."""
+    """Enforce optional rolling 1-hour and calendar-month SerpApi caps against `usage_events` (`D020`)."""
+    hour_limit = limits.get("serp_per_hour")
+    month_limit = limits.get("serp_per_month")
+    if hour_limit is None and month_limit is None:
+        return
+
     counts = (
         await session.execute(
             text(
@@ -498,30 +506,30 @@ async def check_serp_window_limits(
 
     used_hour = int(counts["used_hour"] or 0)
     used_month = int(counts["used_month"] or 0)
-    if used_hour >= limits["serp_per_hour"]:
+    if hour_limit is not None and used_hour >= hour_limit:
         raise QuotaExceededError(
             kind="serp_search",
             scope_type="user_hour",
             scope_id=str(user_uuid),
-            limit=limits["serp_per_hour"],
+            limit=hour_limit,
             used=used_hour,
             byok_available=False,
             message=(
-                f"SerpApi hourly limit reached ({used_hour}/{limits['serp_per_hour']}). "
-                "Raise your limit in Settings → Keys or wait for the hourly window to roll over."
+                f"SerpApi hourly limit reached ({used_hour}/{hour_limit}). "
+                "Raise or clear your limit in Settings → Keys or wait for the hourly window to roll over."
             ),
         )
-    if used_month >= limits["serp_per_month"]:
+    if month_limit is not None and used_month >= month_limit:
         raise QuotaExceededError(
             kind="serp_search",
             scope_type="user_month",
             scope_id=str(user_uuid),
-            limit=limits["serp_per_month"],
+            limit=month_limit,
             used=used_month,
             byok_available=False,
             message=(
-                f"SerpApi monthly limit reached ({used_month}/{limits['serp_per_month']}). "
-                "Update your limit in Settings → Keys."
+                f"SerpApi monthly limit reached ({used_month}/{month_limit}). "
+                "Update or clear your limit in Settings → Keys."
             ),
         )
 

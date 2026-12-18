@@ -1359,9 +1359,9 @@ async def read_usage(user: CurrentUser, session: DBSession):
 
 
 class SearchLimitsRequest(BaseModel):
-    serp_per_hour: int = Field(ge=0, le=50)
-    serp_per_day: int = Field(ge=0)
-    serp_per_month: int = Field(ge=0, le=250)
+    serp_per_hour: int | None = Field(default=None, ge=0)
+    serp_per_day: int | None = Field(default=None, ge=0)
+    serp_per_month: int | None = Field(default=None, ge=0)
 
 
 @app.put("/usage/search-limits")
@@ -1697,7 +1697,7 @@ class MessageTurnRequest(BaseModel):
     research_mode: Literal["normal", "quick", "web", "deep", "deep_research"] = "quick"
     history: list[dict[str, Any]] | None = None
     base_url: str | None = None
-    search_limits: dict[str, int] | None = None
+    search_limits: dict[str, int | None] | None = None
     ephemeral_attachments: list[EphemeralAttachment] | None = Field(default=None, max_length=5)
     attached_doc_names: list[str] | None = Field(default=None, max_length=10)
 

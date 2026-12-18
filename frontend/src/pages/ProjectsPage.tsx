@@ -472,7 +472,7 @@ export function ProjectsPage(): React.ReactElement {
         <div className="flex flex-col justify-between gap-4 border-b border-border/80 pb-6 sm:flex-row sm:items-end">
           <div className="flex flex-col gap-2">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-              Project Workspaces
+              Project workspaces
             </h1>
             <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
               Select a workspace to query uploaded documents, filter active sources per conversation, and inspect the decision graph.
@@ -519,7 +519,7 @@ export function ProjectsPage(): React.ReactElement {
               >
                 <DialogHeader className="gap-1.5">
                   <DialogTitle className="text-xl font-semibold tracking-tight text-foreground">
-                    Create Project Workspace
+                    Create a project workspace
                   </DialogTitle>
                   <DialogDescription className="text-sm leading-relaxed text-foreground/80">
                     Create your project workspace and configure collaborator access.
@@ -695,7 +695,7 @@ export function ProjectsPage(): React.ReactElement {
                   {/* Workspace Terms & Conditions */}
                   <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-4 text-[13px] text-foreground/80">
                     <span className="text-sm font-semibold text-foreground">
-                      Workspace Quotas &amp; Safeguards
+                      Workspace quotas &amp; limits
                     </span>
                     <ul className="flex list-disc flex-col gap-1.5 pl-4 text-[13px] leading-relaxed text-foreground/80">
                       <li>Up to 4 members per workspace (1 owner + 3 collaborators)</li>

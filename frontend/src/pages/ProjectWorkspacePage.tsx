@@ -1806,7 +1806,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         setUploadBanner({
           kind: 'ok',
           text: allReady
-            ? `Uploaded ${uploaded.map((d) => d.filename).join(', ')} — ready for retrieval.`
+            ? `Uploaded ${uploaded.map((d) => d.filename).join(', ')}. Ready for retrieval.`
             : `Queued ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} for background processing. Safe to refresh or navigate away.`,
         })
       }
@@ -3164,7 +3164,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
       setRightSidebarTab('artifacts')
       setArtifactBanner({
         kind: 'ok',
-        text: `Generating "${queued.title}" (.${chosenFormat}) in the background — you can continue chatting or switch tabs.`,
+        text: `Generating "${queued.title}" (.${chosenFormat}) in the background. You can keep chatting or switch tabs.`,
       })
 
       void fetchProjectJobsApi(token, project.project_uuid, true)
@@ -4007,7 +4007,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       />
                     </div>
                     <p className="text-xs leading-relaxed text-foreground/75">
-                      Luminous gaseous sphere with subtle ambient glow.
+                      Soft glowing sphere.
                     </p>
                   </button>
 
@@ -4064,7 +4064,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       />
                     </div>
                     <p className="text-xs leading-relaxed text-foreground/75">
-                      Organic chromatic ring with kinetic light trails.
+                      Rotating color ring.
                     </p>
                   </button>
                 </div>
@@ -5271,7 +5271,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         >
           <DialogHeader className="gap-1.5">
             <DialogTitle className="text-lg font-semibold tracking-tight text-foreground">
-              Generate Artifact
+              Generate artifact
             </DialogTitle>
             <DialogDescription className="text-sm leading-relaxed text-foreground/80">
               Describe the document you want to generate and pick a file format. It runs in the background so you can keep chatting or browsing while it builds.
@@ -5647,7 +5647,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base font-semibold text-foreground">
               <TriangleAlertIcon className="size-4 shrink-0 text-amber-500" />
-              <span>Data Training Notice</span>
+              <span>Data training notice</span>
             </DialogTitle>
             <DialogDescription className="pt-1 text-sm leading-relaxed text-foreground/80">
               <strong className="font-semibold text-foreground">

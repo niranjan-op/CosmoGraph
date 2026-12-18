@@ -12,15 +12,15 @@ export function HeroSection(): React.ReactElement {
       <div className="container">
         <div className="mx-auto flex max-w-4xl flex-col items-center justify-center gap-6 text-center">
           <h1 className="max-w-[16ch] text-[clamp(2.125rem,1.25rem+4vw,5rem)] leading-[1.06] font-semibold tracking-[-0.035em] text-foreground">
-            Turn ideas and files into a living project brain.
+            Keep your project specs, diagrams, and decisions in one place.
           </h1>
 
           <p className="max-w-[54ch] text-base leading-relaxed sm:text-xl">
             <span className="font-semibold text-foreground">
-              Co-draw on Discovery Canvas, upload your docs, and map decisions in 2D/3D.
+              Draw flows on Discovery Canvas, upload your docs, and inspect decisions in a 2D or 3D graph.
             </span>{' '}
             <span className="text-muted-foreground">
-              Ask Rustin with page-level citations, run Deep Research, and export an agent-ready Markdown vault.
+              Ask Rustin questions with page-level citations, run Deep Research, and export a Markdown vault for coding agents.
             </span>
           </p>
 
@@ -28,7 +28,7 @@ export function HeroSection(): React.ReactElement {
             <Button asChild size="pill" className="w-full justify-center sm:w-auto">
               <Link to={user ? '/projects' : '/signup'}>
                 <span>
-                  {user ? 'Open Knowledge Workspace' : 'Start a Project'}
+                  {user ? 'Open workspace' : 'Start a project'}
                 </span>
                 <span
                   aria-hidden="true"

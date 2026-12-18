@@ -121,10 +121,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
               }`}
           >
             <h2 className="text-3xl font-semibold tracking-tight text-foreground sm:text-4xl md:text-5xl">
-              Meet Rustin!
+              Meet Rustin
             </h2>
             <p className="mx-auto mt-4 max-w-2xl text-base leading-relaxed text-muted-foreground sm:text-lg">
-              The cognitive agent at the heart of CosmoGraph. Co-draws on Discovery Canvas, maps decisions in 2D/3D, runs parallel Deep Research, and packages agent-ready vaults—all with page-level citations.
+              Your assistant inside CosmoGraph. It draws on Discovery Canvas, maps decisions in 2D and 3D, runs Deep Research, and exports Markdown vaults with page-level citations.
             </p>
           </div>
 
@@ -150,10 +150,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Co-Draw Ideas &amp; Architecture
+                  Co-draw ideas and architecture
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Sketch on Excalidraw while Rustin builds clean ELK diagrams, reads freehand drawings, and turns trade-offs into agreed decisions.
+                  Sketch in Excalidraw while Rustin lays out diagrams, reads freehand drawings, and records agreed decisions.
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -173,10 +173,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Navigate Decisions in 2D &amp; 3D
+                  Navigate decisions in 2D and 3D
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Explore Why &amp; What entities with Timelapse playback, 2-hop focus, Architecture Lint, and one-click jumps to source passages.
+                  Browse Why and What entities with Timelapse playback, 2-hop focus, Architecture Lint, and direct links to source passages.
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -196,10 +196,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Parallel Research Swarms
+                  Parallel research runs
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Clarifies scope, pauses for plan approval, and dispatches parallel sub-agents to compile resumable, exportable reports.
+                  Clarifies scope, waits for your plan approval, and runs parallel sub-agents to build resumable, exportable reports.
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -219,10 +219,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Catches Clashing Information
+                  Catch clashing information
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Flags contradicting uploads, duplicates, and superseded choices automatically. Shared graph writes wait for human approval.
+                  Flags contradicting uploads, duplicates, and superseded choices automatically. Changes to the shared graph wait for your approval.
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -242,10 +242,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Every Answer Backed by Proof
+                  Answers backed by source pages
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Zero guesswork. Click any citation to open the exact page, table, or paragraph—and export any answer to PDF or Word.
+                  Click any citation to jump to the exact page, table, or paragraph in your files, or export the answer to PDF or Word.
                 </CardDescription>
               </CardHeader>
             </Card>
@@ -265,10 +265,10 @@ export function RustinIntelligenceSection(): React.ReactElement {
                   </Badge>
                 </div>
                 <CardTitle className="mt-4 text-lg font-semibold tracking-tight text-foreground">
-                  Hand Off to Any Coding Agent
+                  Hand off to any coding agent
                 </CardTitle>
                 <CardDescription className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                  Export your whole project state as a kc.vault.v1 ZIP (AGENTS.md, brief, graph, Mermaid) or import any Markdown vault.
+                  Export your project state as a kc.vault.v1 ZIP (with AGENTS.md, brief, graph, and Mermaid files) or import an existing Markdown vault.
                 </CardDescription>
               </CardHeader>
             </Card>

@@ -23,37 +23,37 @@ const VAULT_FILES: VaultFileItem[] = [
   {
     id: 'agents',
     path: 'AGENTS.md',
-    note: 'Reading order, project invariants, and active status rules tailored for coding agents.',
+    note: 'Reading order, project rules, and active status notes written for coding agents.',
   },
   {
     id: 'index',
     path: 'INDEX.md',
-    note: 'Machine- and human-scannable map of every file, node count, and token budget.',
+    note: 'List of every file in the vault with node counts and token budgets.',
   },
   {
     id: 'brief',
     path: 'IMPLEMENTATION_BRIEF.md',
-    note: 'AI-synthesized architecture brief, non-negotiables, blockers, and phased build checklist.',
+    note: 'Architecture summary, hard constraints, open blockers, and build checklist.',
   },
   {
     id: 'why',
     path: 'graph/why/*.md',
-    note: 'Agreed Decisions, Requirements, Constraints, and Questions—superseded items quarantined.',
+    note: 'Agreed decisions, requirements, constraints, and questions, with superseded items separated.',
   },
   {
     id: 'what',
     path: 'graph/what/*.md',
-    note: 'Modules, DataStores, Runtimes, and lint findings with relative cross-file links.',
+    note: 'Modules, data stores, runtimes, and lint findings with links between files.',
   },
   {
     id: 'canvas',
     path: 'canvas/*.md',
-    note: 'Every Inception and System Design board mirrored as clean Mermaid diagrams.',
+    note: 'Mermaid diagrams exported from your Inception and System Design boards.',
   },
   {
     id: 'manifest',
     path: 'vault.json',
-    note: 'Versioned kc.vault.v1 manifest for deterministic round-trip import into any project.',
+    note: 'Versioned kc.vault.v1 manifest so you can re-import the vault into any project.',
   },
 ]
 
@@ -96,7 +96,7 @@ export function VaultFlowSection(): React.ReactElement {
             id="vault-heading"
             className="mt-2 text-2xl font-semibold tracking-tight text-foreground sm:text-4xl"
           >
-            From project brain to coding agent—and back.
+            Move project context to your coding agent and back.
           </h2>
         </div>
 
@@ -255,8 +255,8 @@ export function VaultFlowSection(): React.ReactElement {
                 </div>
 
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  Copy the built-in Vault-Generator Prompt into any coding agent
-                  to turn an existing repo into an import-ready vault.
+                  Copy the Vault-Generator prompt into any coding agent to
+                  package an existing repo as an importable vault.
                 </p>
               </div>
             </div>

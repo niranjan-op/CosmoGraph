@@ -154,7 +154,7 @@ export function WorkspaceProjectSummary({
             className="flex flex-col gap-3 py-2"
           >
             <p className="text-xs leading-relaxed text-muted-foreground">
-              Synthesizing a grounded brief for {projectName} in the background.
+              Writing a brief for {projectName} in the background.
               It will be saved automatically for future visits.
             </p>
             <div className="flex flex-col gap-2">
@@ -180,9 +180,9 @@ export function WorkspaceProjectSummary({
               </EmptyMedia>
               <EmptyTitle className="text-sm">Brief not generated yet</EmptyTitle>
               <EmptyDescription className="text-xs leading-relaxed">
-                Generate a persistent briefing from your {totalSourcesCount}{' '}
+                Generate a saved brief from your {totalSourcesCount}{' '}
                 {totalSourcesCount === 1 ? 'source' : 'sources'}. Once saved, it
-                loads instantly whenever you open this project.
+                loads immediately whenever you open this project.
               </EmptyDescription>
             </EmptyHeader>
             {canRefresh && (
@@ -212,8 +212,8 @@ export function WorkspaceProjectSummary({
               </EmptyMedia>
               <EmptyTitle className="text-sm">No project brief yet</EmptyTitle>
               <EmptyDescription className="text-xs leading-relaxed">
-                Upload documents in the Sources panel and CosmoGraph will build
-                and save a grounded briefing automatically in the background.
+                Upload documents in the Sources panel and CosmoGraph will write
+                and save a project brief in the background.
               </EmptyDescription>
             </EmptyHeader>
             {onUploadSources && (

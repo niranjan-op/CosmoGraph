@@ -693,7 +693,7 @@ export function CanvasDiscoveryChat({
                 data-testid="kc-canvas-web-search-toggle"
                 title={
                   webSearchEnabled
-                    ? 'Web search is ON — the agent will look up live docs, pricing, and benchmarks'
+                    ? 'Web search is on. The agent can look up live docs, pricing, and benchmarks.'
                     : 'Turn on web search for live docs, pricing, and current tech benchmarks'
                 }
                 className={

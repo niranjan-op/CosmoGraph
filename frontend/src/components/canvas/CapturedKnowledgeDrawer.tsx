@@ -395,9 +395,9 @@ export function CapturedKnowledgeDrawer({
                   <Separator />
                 </>
               )}
-              {renderGroup('Why Layer — Decisions & Requirements', whyNodes)}
+              {renderGroup('Why layer: Decisions & requirements', whyNodes)}
               <Separator />
-              {renderGroup('What Layer — Modules & Infrastructure', whatNodes)}
+              {renderGroup('What layer: Modules & infrastructure', whatNodes)}
             </>
           )}
         </div>

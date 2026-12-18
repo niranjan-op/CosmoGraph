@@ -119,7 +119,7 @@ export function Navbar({
           {user ? (
             <Button asChild size="pill" className="hidden sm:inline-flex">
               <Link to="/projects">
-                Open Workspace
+                Open workspace
                 <span
                   aria-hidden="true"
                   className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"
@@ -140,7 +140,7 @@ export function Navbar({
               </Button>
               <Button asChild size="pill" className="hidden sm:inline-flex">
                 <Link to="/signup">
-                  Get Started
+                  Get started
                   <span
                     aria-hidden="true"
                     className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"
@@ -175,7 +175,7 @@ export function Navbar({
                   <span>CosmoGraph</span>
                 </SheetTitle>
                 <SheetDescription className="text-xs text-muted-foreground">
-                  Discovery Canvas, cited knowledge base, 2D/3D decision graph, and agent-ready vaults.
+                  Discovery Canvas, cited knowledge base, 2D/3D decision graph, and Markdown vaults.
                 </SheetDescription>
               </SheetHeader>
               <Separator className="bg-border/70" />
@@ -218,7 +218,7 @@ export function Navbar({
                 <SheetClose asChild>
                   <Button asChild size="pill" className="w-full justify-between">
                     <Link to={user ? '/projects' : '/login'}>
-                      <span>{user ? 'Open Workspace' : 'Start Mapping'}</span>
+                      <span>{user ? 'Open workspace' : 'Start a project'}</span>
                       <span
                         aria-hidden="true"
                         className="inline-flex size-8 items-center justify-center rounded-full bg-primary-foreground text-primary"

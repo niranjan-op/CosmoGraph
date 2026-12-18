@@ -783,7 +783,7 @@ export function ProjectVaultDialog({
                         </FieldLabel>
                         <FieldDescription>
                           Runs 2 grounded model calls (~15–45s) to write{' '}
-                          <span className="font-mono">IMPLEMENTATION_BRIEF.md</span> and a project-tailored{' '}
+                          <span className="font-mono">IMPLEMENTATION_BRIEF.md</span> and a project-specific{' '}
                           <span className="font-mono">AGENTS.md</span>. Uncheck for an instant deterministic export (0 LLM calls).
                         </FieldDescription>
                       </FieldContent>

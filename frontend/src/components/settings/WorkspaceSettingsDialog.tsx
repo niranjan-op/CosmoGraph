@@ -34,8 +34,6 @@ import { cn } from '@/lib/utils'
 import {
   API_KEY_TTL_DAYS,
   MANAGED_SEARCHES_PER_USER_PER_DAY,
-  SERP_MAX_PER_HOUR,
-  SERP_MAX_PER_MONTH,
   getLlmByokKey,
   getSerpApiKey,
   loadSearchLimits,
@@ -785,10 +783,17 @@ export function WorkspaceSettingsDialog({
                   <span className="text-xs font-normal text-foreground/65">
                     {' '}
                     /{' '}
-                    {(
-                      (usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY) +
-                      (usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day)
-                    ).toLocaleString()}
+                    {(() => {
+                      const managedLimit =
+                        usageSummary?.daily_limits.web_search ?? MANAGED_SEARCHES_PER_USER_PER_DAY
+                      const serpLimit =
+                        usageSummary?.daily_limits.serp_search !== undefined
+                          ? usageSummary.daily_limits.serp_search
+                          : searchLimitsDraft.serp_per_day
+                      return serpLimit === null
+                        ? 'Unlimited'
+                        : (managedLimit + serpLimit).toLocaleString()
+                    })()}
                   </span>
                 </span>
                 <span className="text-xs text-foreground/65 tabular-nums">
@@ -963,7 +968,9 @@ export function WorkspaceSettingsDialog({
                       label: 'SerpApi Searches (Daily)',
                       used: usageSummary?.daily_used.serp_search ?? 0,
                       limit:
-                        usageSummary?.daily_limits.serp_search ?? searchLimitsDraft.serp_per_day,
+                        usageSummary?.daily_limits.serp_search !== undefined
+                          ? usageSummary.daily_limits.serp_search
+                          : searchLimitsDraft.serp_per_day,
                       unit: 'searches',
                     },
                     {
@@ -979,16 +986,20 @@ export function WorkspaceSettingsDialog({
                         <span className="font-semibold tabular-nums text-foreground">
                           {row.used.toLocaleString()}{' '}
                           <span className="font-normal text-foreground/70">
-                            / {row.limit.toLocaleString()} {row.unit}
+                            {row.limit === null
+                              ? `/ Unlimited ${row.unit}`
+                              : `/ ${row.limit.toLocaleString()} ${row.unit}`}
                           </span>
                         </span>
                       </div>
-                      <Progress
-                        value={Math.min(
-                          100,
-                          Math.round((row.used / Math.max(1, row.limit)) * 100),
-                        )}
-                      />
+                      {row.limit !== null && (
+                        <Progress
+                          value={Math.min(
+                            100,
+                            Math.round((row.used / Math.max(1, row.limit)) * 100),
+                          )}
+                        />
+                      )}
                     </div>
                   ))}
                 </div>
@@ -1137,7 +1148,7 @@ export function WorkspaceSettingsDialog({
                       className="px-2 py-0.5 text-xs font-medium"
                     >
                       {serpKeyDraft.trim() !== (getSerpApiKey() || '')
-                        ? 'Unsaved — Click Save'
+                        ? 'Unsaved (click Save)'
                         : savedSerpKeyPresent
                           ? `Saved (${API_KEY_TTL_DAYS}d Local)`
                           : 'Not Set'}
@@ -1157,34 +1168,56 @@ export function WorkspaceSettingsDialog({
                   />
                   <FieldDescription className="text-xs leading-relaxed text-foreground/75">
                     Used in both Managed and BYOK modes for Web Search, Discovery Canvas research,
-                    and Deep Research. Saved locally in this browser for {API_KEY_TTL_DAYS} days —
+                    and Deep Research. Saved locally in this browser for {API_KEY_TTL_DAYS} days,
                     never stored in our server database.
                   </FieldDescription>
                 </Field>
 
                 <Field className="gap-2">
-                  <FieldLabel className="text-sm font-medium text-foreground">
-                    SerpApi Per-User Rate Limits
-                  </FieldLabel>
+                  <div className="flex items-center justify-between gap-2">
+                    <FieldLabel className="text-sm font-medium text-foreground">
+                      SerpApi Rate Limits (Optional)
+                    </FieldLabel>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchLimitsDraft({
+                          serp_per_hour: null,
+                          serp_per_day: null,
+                          serp_per_month: null,
+                        })
+                        setSearchSettingsMessage(null)
+                      }}
+                      className="text-xs font-medium text-foreground/70 underline-offset-2 hover:text-foreground hover:underline"
+                    >
+                      Uncap all
+                    </button>
+                  </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <div className="flex flex-col gap-1.5">
                       <FieldLabel
                         htmlFor="serp-limit-hour"
                         className="text-xs font-medium text-foreground/80"
                       >
-                        Per Hour (max {SERP_MAX_PER_HOUR})
+                        Per Hour
                       </FieldLabel>
                       <Input
                         id="serp-limit-hour"
                         type="number"
                         min={0}
-                        max={SERP_MAX_PER_HOUR}
+                        placeholder="Unlimited"
                         aria-invalid={searchSettingsMessage?.kind === 'err' ? 'true' : 'false'}
-                        value={searchLimitsDraft.serp_per_hour}
+                        value={
+                          searchLimitsDraft.serp_per_hour === null ||
+                          Number.isNaN(searchLimitsDraft.serp_per_hour)
+                            ? ''
+                            : searchLimitsDraft.serp_per_hour
+                        }
                         onChange={(e) => {
+                          const raw = e.target.value.trim()
                           setSearchLimitsDraft((prev) => ({
                             ...prev,
-                            serp_per_hour: Number(e.target.value) || 0,
+                            serp_per_hour: raw === '' ? null : Number(raw),
                           }))
                           setSearchSettingsMessage(null)
                         }}
@@ -1203,13 +1236,19 @@ export function WorkspaceSettingsDialog({
                         id="serp-limit-day"
                         type="number"
                         min={0}
-                        max={SERP_MAX_PER_MONTH}
+                        placeholder="Unlimited"
                         aria-invalid={searchSettingsMessage?.kind === 'err' ? 'true' : 'false'}
-                        value={searchLimitsDraft.serp_per_day}
+                        value={
+                          searchLimitsDraft.serp_per_day === null ||
+                          Number.isNaN(searchLimitsDraft.serp_per_day)
+                            ? ''
+                            : searchLimitsDraft.serp_per_day
+                        }
                         onChange={(e) => {
+                          const raw = e.target.value.trim()
                           setSearchLimitsDraft((prev) => ({
                             ...prev,
-                            serp_per_day: Number(e.target.value) || 0,
+                            serp_per_day: raw === '' ? null : Number(raw),
                           }))
                           setSearchSettingsMessage(null)
                         }}
@@ -1222,19 +1261,25 @@ export function WorkspaceSettingsDialog({
                         htmlFor="serp-limit-month"
                         className="text-xs font-medium text-foreground/80"
                       >
-                        Per Month (max {SERP_MAX_PER_MONTH})
+                        Per Month
                       </FieldLabel>
                       <Input
                         id="serp-limit-month"
                         type="number"
                         min={0}
-                        max={SERP_MAX_PER_MONTH}
+                        placeholder="Unlimited"
                         aria-invalid={searchSettingsMessage?.kind === 'err' ? 'true' : 'false'}
-                        value={searchLimitsDraft.serp_per_month}
+                        value={
+                          searchLimitsDraft.serp_per_month === null ||
+                          Number.isNaN(searchLimitsDraft.serp_per_month)
+                            ? ''
+                            : searchLimitsDraft.serp_per_month
+                        }
                         onChange={(e) => {
+                          const raw = e.target.value.trim()
                           setSearchLimitsDraft((prev) => ({
                             ...prev,
-                            serp_per_month: Number(e.target.value) || 0,
+                            serp_per_month: raw === '' ? null : Number(raw),
                           }))
                           setSearchSettingsMessage(null)
                         }}
@@ -1243,8 +1288,8 @@ export function WorkspaceSettingsDialog({
                     </div>
                   </div>
                   <FieldDescription className="text-xs leading-relaxed text-foreground/75">
-                    Set your hourly, daily, and monthly search caps (up to {SERP_MAX_PER_HOUR}/hr
-                    and {SERP_MAX_PER_MONTH}/mo). Repeated queries are cached for 24 hours.
+                    Set custom hourly, daily, or monthly search caps, or leave any box empty for
+                    unlimited searches. Repeated queries are cached for 24 hours.
                   </FieldDescription>
                 </Field>
 

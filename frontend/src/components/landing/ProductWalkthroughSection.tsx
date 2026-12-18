@@ -14,7 +14,7 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
     id: 'create-projects',
     title: 'Create a project or open Discovery Canvas',
     description:
-      'Spin up a dedicated workspace with isolated files, 2D/3D decision graphs, and Discovery Canvas boards—or start directly from a blank idea.',
+      'Create a workspace with its own files, 2D/3D decision graph, and Discovery Canvas boards, or start from a blank canvas.',
     imageSrc: '/screenshots/step-create-project.png',
     imageAlt:
       'CosmoGraph Project Workspaces dashboard showing active projects and workspace controls',
@@ -23,16 +23,16 @@ const WALKTHROUGH_STEPS: WalkthroughStep[] = [
     id: 'upload-files',
     title: 'Upload sources or import a Markdown vault',
     description:
-      'Drop in PDFs, Word docs, slides, spreadsheets, diagrams, or a vault .zip—and tick the exact sources Rustin may read per thread.',
+      'Upload PDFs, Word docs, slides, spreadsheets, diagrams, or a vault .zip, and choose which sources Rustin can read in each thread.',
     imageSrc: '/screenshots/step-upload-files.png',
     imageAlt:
       'CosmoGraph workspace with Rustin ready and the Sources panel for uploading and ticking project documents',
   },
   {
     id: 'ask-insights',
-    title: 'Get cited answers, graphs & exports',
+    title: 'Check citations, browse the graph, and export',
     description:
-      'Ask across your ticked sources for answers linked to exact pages and paragraphs, then export to PDF, DOCX, or an agent-ready kc.vault.v1 ZIP.',
+      'Ask questions across your selected sources with links to exact pages and paragraphs, then export answers to PDF, DOCX, or a kc.vault.v1 ZIP.',
     imageSrc: '/screenshots/step-ask-insights.png',
     imageAlt:
       'CosmoGraph workspace displaying a cited answer with clickable page and paragraph references and export controls',
@@ -247,13 +247,13 @@ export function ProductWalkthroughSection(): React.ReactElement {
           <div className="mx-auto max-w-4xl">
             <div className="mb-8 max-w-2xl text-left">
               <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-4xl">
-                Resumable Deep Research swarms that write verified reports.
+                Multi-step Deep Research that pauses for your review.
               </h2>
               <p className="mt-3 text-sm leading-relaxed text-muted-foreground sm:text-base">
-                When a quick answer isn&apos;t enough, launch Deep Research to
-                clarify scope, approve a validated task plan, dispatch parallel
-                specialist agents across your files and the web, and export
-                evidence-verified reports to Markdown, PDF, or Word.
+                For larger questions, Deep Research asks clarifying questions,
+                waits for you to approve the task plan, searches your files and
+                the web in parallel, and writes a report you can export to
+                Markdown, PDF, or Word.
               </p>
             </div>
 

@@ -25,17 +25,18 @@ export function FooterSection(): React.ReactElement {
             <PatternRadialHalftone className="closing-halftone" />
             <CardContent className="relative z-10 mx-auto flex max-w-2xl flex-col items-center gap-4 px-6">
               <CardTitle className="text-3xl font-semibold tracking-tight text-foreground sm:text-5xl">
-                From blank canvas to cited decisions and agent-ready vaults.
+                Sketch your system, check your sources, and hand off clean context.
               </CardTitle>
               <CardDescription className="text-base text-muted-foreground sm:text-lg">
-                Co-draw your architecture, ground Rustin in your files, explore your
-                2D/3D graph, and hand off a clean vault to any coding agent.
+                Draw diagrams on Discovery Canvas, ask questions backed by your
+                documents, browse the 2D/3D graph, and export a Markdown vault
+                for your coding agent.
               </CardDescription>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-3.5">
                 <Button asChild size="pill">
                   <Link to={user ? '/projects' : '/signup'}>
                     <span>
-                      {user ? 'Open Project Workspace' : 'Start Mapping'}
+                      {user ? 'Open workspace' : 'Start a project'}
                     </span>
                     <span
                       aria-hidden="true"
@@ -76,9 +77,9 @@ export function FooterSection(): React.ReactElement {
                 </span>
               </Link>
               <p className="max-w-md text-sm text-muted-foreground">
-                The workspace to co-draw architecture on Discovery Canvas, verify
-                exact page quotes, explore a 2D/3D decision graph, and export
-                agent-ready vaults.
+                A workspace for drawing system diagrams, checking answers against
+                exact source pages, browsing decision graphs, and exporting
+                Markdown vaults.
               </p>
               <div className="mt-1 inline-flex w-full min-w-0 max-w-full items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-1.5 font-mono text-xs text-muted-foreground sm:w-fit">
                 <span className="min-w-0 truncate">
@@ -171,7 +172,7 @@ export function FooterSection(): React.ReactElement {
                     to="/projects"
                     className="inline-block py-1.5 no-underline transition-colors hover:text-foreground sm:py-0"
                   >
-                    Projects Workspace
+                    Projects workspace
                   </Link>
                 </li>
                 <li>
@@ -212,7 +213,7 @@ export function FooterSection(): React.ReactElement {
             <span>MIT License · &copy; 2026 Niranjan Gadgil</span>
             <div className="flex flex-wrap items-center gap-4">
               <LastUpdatedBadge />
-              <span>Evidence before assertion · Human-approved graph writes</span>
+              <span>Cited answers · Human-approved graph changes</span>
             </div>
           </div>
         </div>

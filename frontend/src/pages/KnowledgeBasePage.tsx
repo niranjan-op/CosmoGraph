@@ -810,7 +810,7 @@ export function KnowledgeBasePage(): React.ReactElement {
               id="kb-page-heading"
               className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl"
             >
-              Project Knowledge Base
+              Project knowledge base
             </h1>
             <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
               Manage all uploaded documents for{' '}
@@ -1266,10 +1266,10 @@ export function KnowledgeBasePage(): React.ReactElement {
                 className="flex items-center gap-2 text-lg font-semibold text-foreground"
               >
                 <LayersIcon className="size-4 text-primary" />
-                <span>Synthesized Project Artifacts ({artifacts.length})</span>
+                <span>Generated project artifacts ({artifacts.length})</span>
               </h2>
               <p className="text-sm text-foreground/75">
-                Promote any generated artifact into the project Knowledge Base so future answers cite its sections and paragraphs, or install it locally.
+                Add any generated artifact to the project Knowledge Base so future answers cite its sections and paragraphs, or download it locally.
               </p>
             </div>
 
@@ -1433,7 +1433,7 @@ export function KnowledgeBasePage(): React.ReactElement {
                           Passage #{chunk.ordinal + 1} · {chunk.kind}
                         </span>
                         <CopyButton
-                          value={`"${chunk.text}" — ${inspectedDoc?.filename || 'Document'} (${chunk.page_label})`}
+                          value={`"${chunk.text}" - ${inspectedDoc?.filename || 'Document'} (${chunk.page_label})`}
                           ariaLabel={`Copy passage ${chunk.ordinal + 1}`}
                         />
                       </div>
@@ -1467,7 +1467,7 @@ export function KnowledgeBasePage(): React.ReactElement {
           className="sm:max-w-lg"
         >
           <DialogHeader>
-            <DialogTitle>Architectural Conflict Check</DialogTitle>
+            <DialogTitle>Architectural conflict check</DialogTitle>
             <DialogDescription>
               Checking <strong>{conflictTargetDoc?.filename}</strong> against active project decisions and specifications.
             </DialogDescription>

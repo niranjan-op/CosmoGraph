@@ -256,7 +256,7 @@ function computeResearchProgress(
       const taskFrac = totalTasks > 0 ? doneTasks / totalTasks : 0.7
       return {
         percent: Math.round(25 + taskFrac * 55),
-        stageLabel: 'Conflicting sources found — awaiting resolution',
+        stageLabel: 'Conflicting sources found, waiting for resolution',
         etaLabel: 'Paused for your input',
         elapsedLabel: null,
         visible: true,
@@ -264,7 +264,7 @@ function computeResearchProgress(
     }
     return {
       percent: totalTasks > 0 ? Math.round(25 + (doneTasks / totalTasks) * 55) : 30,
-      stageLabel: 'Paused — action needed',
+      stageLabel: 'Paused, action needed',
       etaLabel: 'Waiting for your input',
       elapsedLabel: null,
       visible: true,
