@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
@@ -34,24 +33,29 @@ from src.kc.modules.research.schema import (
     TaskBudget,
 )
 from src.kc.modules.research.subagent import SubagentOutcome, run_subagent
-from src.kc.modules.websearch.fetch import SSRFBlockedError, fetch_safe_page
+from src.kc.modules.websearch.fetch import (
+    SSRFBlockedError,
+    build_web_fetch_failure_payload,
+    extract_explicit_urls,
+    fetch_safe_page,
+)
 
 logger = logging.getLogger(__name__)
-_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
 
 
-def _extract_explicit_urls(text_in: str, limit: int = 2) -> list[str]:
-    """Extract up to `limit` distinct public HTTP(S) URLs mentioned directly in the user's message."""
-    urls: list[str] = []
-    seen: set[str] = set()
-    for match in _URL_RE.findall(text_in or ""):
-        cleaned = match.rstrip(".,;:!?")
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            urls.append(cleaned)
-            if len(urls) >= limit:
-                break
-    return urls
+def _format_failed_urls_note(failed_urls: list[dict[str, Any]]) -> str:
+    if not failed_urls:
+        return ""
+    lines = [
+        "Direct URL fetches that failed (do NOT retry web_fetch on these URLs; use web_search with their topic keywords or alternate sources):"
+    ]
+    for item in failed_urls[:4]:
+        u = str(item.get("url") or "")
+        err = str(item.get("error") or item.get("error_kind") or "fetch failed")
+        hint = str(item.get("suggested_search_query") or "").strip()
+        hint_suffix = f" | Suggested search query: {hint!r}" if hint else ""
+        lines.append(f"- {u}: {err}{hint_suffix}")
+    return "\n".join(lines)
 
 _PLANNER_SYSTEM_PROMPT = """\
 You are the Research Planner for an interactive product, systems architecture, and technical discovery canvas.
@@ -303,8 +307,9 @@ async def run_canvas_mini_research(
     has_live_web = bool((serp_api_key or "").strip()) or (not is_real_db_session) or (
         mode == "managed" and vertex_ready
     )
-    explicit_urls = _extract_explicit_urls(query, limit=2)
+    explicit_urls = extract_explicit_urls(query, limit=2)
     direct_fetched_sources: dict[str, dict[str, Any]] = {}
+    failed_urls_by_url: dict[str, dict[str, Any]] = {}
     if explicit_urls:
         for idx_u, target_url in enumerate(explicit_urls, 1):
             if on_trace is not None:
@@ -341,7 +346,10 @@ async def run_canvas_mini_research(
                         }
                     )
             except (SSRFBlockedError, Exception) as fetch_exc:  # noqa: BLE001
-                logger.debug("Direct canvas web_fetch skipped for %s: %s", target_url, scrub_secrets(str(fetch_exc)))
+                failure = build_web_fetch_failure_payload(target_url, fetch_exc)
+                failure["error"] = scrub_secrets(str(failure["error"]))
+                failed_urls_by_url[target_url] = failure
+                logger.debug("Direct canvas web_fetch skipped for %s: %s", target_url, failure["error"])
                 if on_trace is not None:
                     await on_trace(
                         {
@@ -349,6 +357,7 @@ async def run_canvas_mini_research(
                             "kind": "web_search",
                             "status": "error",
                             "title": f"Could not fetch {target_url[:50]}",
+                            "detail": str(failure["error"])[:180],
                         }
                     )
 
@@ -362,7 +371,12 @@ async def run_canvas_mini_research(
                     "title": "Skipped web search (add SerpApi key in Settings → Keys)",
                 }
             )
-        return {"tasks": [], "sources": list(direct_fetched_sources.values())[:6], "llm_calls": 0}
+        return {
+            "tasks": [],
+            "sources": list(direct_fetched_sources.values())[:6],
+            "failed_urls": list(failed_urls_by_url.values())[:6],
+            "llm_calls": 0,
+        }
 
     if on_trace is not None:
         await on_trace(
@@ -398,7 +412,12 @@ async def run_canvas_mini_research(
                     "title": "Direct canvas update (no web research needed)",
                 }
             )
-        return {"tasks": [], "sources": list(direct_fetched_sources.values())[:6], "llm_calls": 1}
+        return {
+            "tasks": [],
+            "sources": list(direct_fetched_sources.values())[:6],
+            "failed_urls": list(failed_urls_by_url.values())[:6],
+            "llm_calls": 1,
+        }
 
     if on_trace is not None:
         await on_trace(
@@ -488,16 +507,23 @@ async def run_canvas_mini_research(
                     }
                 )
 
-        return await run_subagent(
-            task,
-            requirements=[req],
-            read_context=(
-                f"Project: {project_name}\nPhase: {phase}\nVision: {vision or 'TBD'}\n"
+        failed_note = _format_failed_urls_note(list(failed_urls_by_url.values()))
+        read_context_parts = [
+            f"Project: {project_name}\nPhase: {phase}\nVision: {vision or 'TBD'}",
+            (
                 "Research habit: Start with ONE sharp, high-signal `web_search` query (avoid redundant search calls), "
                 "then call `web_fetch` on the 1-2 most authoritative URLs returned by `web_search` (official docs, "
                 "engineering architecture write-ups, existing open-source implementations, or research paper "
                 "summaries/abstracts when research-level work is involved) before calling `submit_findings`."
             ),
+        ]
+        if failed_note:
+            read_context_parts.append(failed_note)
+
+        return await run_subagent(
+            task,
+            requirements=[req],
+            read_context="\n\n".join(read_context_parts),
             ctx=tool_ctx,
             model_factory=subagent_model_factory,
             session=subagent_session,
@@ -555,6 +581,10 @@ async def run_canvas_mini_research(
                     "findings": findings_compact,
                 }
             )
+        for failed_item in getattr(outcome, "failed_urls", None) or []:
+            failed_u = str(failed_item.get("url") or "").strip()
+            if failed_u and failed_u not in failed_urls_by_url and failed_u not in direct_fetched_sources:
+                failed_urls_by_url[failed_u] = failed_item
         for ev in outcome.evidence:
             if not isinstance(ev, EvidenceItem):
                 continue
@@ -580,5 +610,6 @@ async def run_canvas_mini_research(
     return {
         "tasks": task_summaries,
         "sources": list(sources_by_key.values())[:10],
+        "failed_urls": list(failed_urls_by_url.values())[:6],
         "llm_calls": total_llm_calls,
     }

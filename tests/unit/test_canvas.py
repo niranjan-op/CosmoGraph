@@ -2740,4 +2740,82 @@ def test_discovery_prompt_uses_tot_cot_cove_human_tone_and_zero_brand_anchoring(
     assert "first turn of the chat" not in str(followup_msgs[-1].content)
 
 
+@pytest.mark.asyncio
+async def test_canvas_mini_research_propagates_blocked_url_to_synthesis_prompt():
+    from src.kc.modules.canvas.dossier import AgileDiscoveryDossier
+    from src.kc.modules.canvas.mini_research import run_canvas_mini_research
+    from src.kc.modules.canvas.turn_engine import _build_turn_messages
+    from src.kc.modules.websearch.fetch import WebFetchError
+
+    blocked_url = (
+        "https://medium.com/@k.balu124/"
+        "the-complete-version-control-guide-for-technical-writers-in-docs-as-code-a79f1d1aa556"
+    )
+
+    class DummySess:
+        async def execute(self, *args, **kwargs):
+            class _R:
+                def mappings(self):
+                    return self
+
+                def all(self):
+                    return []
+
+            return _R()
+
+        async def commit(self):
+            return None
+
+    class SkipPlanner:
+        async def ainvoke(self, messages):
+            return AIMessage(content='{"should_research": false, "tasks": []}')
+
+    async def fake_fetch(url: str):
+        raise WebFetchError(f"HTTP 403 (Forbidden) fetching {url}", url=url, status_code=403)
+
+    traces: list[dict[str, Any]] = []
+
+    async def on_trace(step: dict[str, Any]) -> None:
+        traces.append(step)
+
+    with patch("src.kc.modules.canvas.mini_research.fetch_safe_page", fake_fetch):
+        brief = await run_canvas_mini_research(
+            session=DummySess(),  # type: ignore[arg-type]
+            user_uuid="u1",
+            project_uuid="p1",
+            convo_uuid="c1",
+            project_name="Demo",
+            phase="inception",
+            query=f"Summarize {blocked_url}",
+            effort="low",
+            planner_model=SkipPlanner(),
+            subagent_model_factory=lambda _step: SkipPlanner(),  # type: ignore[arg-type,return-value]
+            on_trace=on_trace,
+        )
+
+    assert len(brief["failed_urls"]) == 1
+    assert brief["failed_urls"][0]["http_status"] == 403
+    assert brief["failed_urls"][0]["error_kind"] == "access_blocked"
+    assert any(t.get("status") == "error" and "HTTP 403" in str(t.get("detail") or "") for t in traces)
+
+    msgs = _build_turn_messages(
+        phase="inception",
+        project_name="Demo",
+        boards=[],
+        active_board=None,
+        dossier=AgileDiscoveryDossier(original_user_prompt=f"Summarize {blocked_url}"),
+        digest=None,
+        existing_graph_nodes=[],
+        research_brief=brief,
+        recent_messages=[],
+        user_content=f"Summarize {blocked_url}",
+        clean_query=f"Summarize {blocked_url}",
+        effort="low",
+    )
+    rendered = "\n".join(str(m.content) for m in msgs)
+    assert "failed_urls" in rendered
+    assert "NEVER claim to have read a failed URL" in rendered
+    assert blocked_url in rendered
+
+
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -80,6 +80,7 @@ class SubagentOutcome:
     evidence: list[EvidenceItem]
     llm_calls: int
     escalated: bool
+    failed_urls: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _filter_subagent_tools(ctx: TurnToolContext, allowed_entries: list[str]) -> list[BaseTool]:
@@ -540,4 +541,5 @@ async def run_subagent(
         evidence=evidence,
         llm_calls=total_llm_calls,
         escalated=escalated,
+        failed_urls=list(active_ctx.failed_urls.values()),
     )

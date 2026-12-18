@@ -642,6 +642,11 @@ async def run_agentic_turn(
             max_tool_calls=max_tool_calls,
             enforce_empty_scope=(session is not None or bool(merged_excluded)),
         )
+        if allow_web_tools:
+            from src.kc.modules.websearch.fetch import extract_explicit_urls
+
+            for u in extract_explicit_urls(clean_query, limit=3):
+                tool_ctx.shown_urls[u] = {"title": u, "url": u, "snippet": "", "source": "user_prompt"}
 
         extra_tools = [] if (not use_tools or max_tool_calls <= 0) else None
         lc_history = _history_to_messages(effective_history[-settings.chat_recent_history_messages :])

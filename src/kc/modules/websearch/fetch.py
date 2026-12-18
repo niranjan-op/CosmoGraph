@@ -7,7 +7,7 @@ import ipaddress
 import re
 import socket
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
@@ -17,10 +17,127 @@ _SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript)[^>]*>.*?</\1>", re.IGNO
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
+_PUBLIC_URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+_TRAILING_HEX_SLUG_RE = re.compile(r"(?:^|-)([0-9a-f]{8,})$", re.IGNORECASE)
 
 
 class SSRFBlockedError(ValueError):
     """Raised when a URL resolves to a blocked/private/loopback/link-local IP or uses a forbidden scheme."""
+
+
+class WebFetchError(ValueError):
+    """Raised when fetching a public URL fails due to HTTP status or payload constraints."""
+
+    def __init__(self, message: str, *, url: str = "", status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.url = url
+        self.status_code = status_code
+
+
+def extract_explicit_urls(text_in: str, limit: int = 2) -> list[str]:
+    """Extract up to `limit` distinct HTTP(S) URLs mentioned directly in text."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in _PUBLIC_URL_RE.findall(text_in or ""):
+        cleaned = match.rstrip(".,;:!?")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            urls.append(cleaned)
+            if len(urls) >= limit:
+                break
+    return urls
+
+
+def extract_url_topic_hint(url: str) -> str:
+    """Derive a clean keyword search phrase from a URL path slug when direct fetching is blocked."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return ""
+    segments = [unquote(seg).strip() for seg in (parsed.path or "").split("/") if seg.strip()]
+    # Skip author handles like @user and short numeric IDs; take the longest descriptive slug.
+    descriptive = [
+        seg for seg in segments
+        if not seg.startswith("@") and not seg.isdigit() and len(seg) > 3
+    ]
+    target = max(descriptive, key=len, default="")
+    if not target:
+        return ""
+    # Drop trailing short hash IDs common on Medium/Substack/blog URLs (e.g. -a79f1d1aa556)
+    target = _TRAILING_HEX_SLUG_RE.sub("", target)
+    target = re.sub(r"\.[a-z0-9]{1,5}$", "", target, flags=re.IGNORECASE)
+    words = [w for w in re.split(r"[-_+.]+", target) if w]
+    return " ".join(words)[:120]
+
+
+def build_web_fetch_failure_payload(url: str, exc: Exception) -> dict[str, Any]:
+    """Classify a failed web_fetch error into structured guidance so the LLM switches strategy."""
+    raw_err = str(exc).strip() or type(exc).__name__
+    status_code = exc.status_code if isinstance(exc, WebFetchError) else None
+    if status_code is None:
+        match = _HTTP_STATUS_RE.search(raw_err)
+        if match:
+            status_code = int(match.group(1))
+
+    if isinstance(exc, SSRFBlockedError):
+        error_kind = "ssrf_blocked"
+    elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        error_kind = "timeout"
+    elif status_code in (401, 403):
+        error_kind = "access_blocked"
+    elif status_code in (404, 410):
+        error_kind = "not_found"
+    elif status_code == 429:
+        error_kind = "rate_limited"
+    else:
+        error_kind = "fetch_failed"
+
+    topic_hint = extract_url_topic_hint(url)
+    host = urlparse(url.strip()).netloc.lower()
+
+    if error_kind == "access_blocked":
+        next_step = (
+            f"Access blocked ({status_code}) by {host or 'target host'} (bot protection, login, or paywall). "
+            "Do NOT retry web_fetch on this URL. Switch methods: run web_search using "
+            + (f"'{topic_hint}' " if topic_hint else "the article title/author/keywords ")
+            + "to find accessible summaries, mirrors, or official docs, or inform the user the URL cannot "
+            "be fetched automatically and ask them to paste or upload the text."
+        )
+    elif error_kind == "not_found":
+        next_step = (
+            f"Page not found (HTTP {status_code}). Do NOT retry this exact URL; use web_search to locate "
+            "the updated or canonical page."
+        )
+    elif error_kind == "rate_limited":
+        next_step = (
+            "Rate-limited (HTTP 429). Switch to web_search or another non-rate-limited URL instead of retrying immediately."
+        )
+    elif error_kind == "ssrf_blocked":
+        next_step = "URL blocked by security policy (non-public or invalid address). Do not retry this URL."
+    elif error_kind == "timeout":
+        next_step = (
+            "Request timed out. You may try one alternative URL from web_search or summarize from other sources."
+        )
+    else:
+        next_step = (
+            "Direct fetch failed. Do NOT invent page contents; pivot to web_search for alternative accessible sources "
+            "or report to the user that the URL could not be read."
+        )
+
+    payload: dict[str, Any] = {
+        "error": raw_err,
+        "url": url,
+        "accessible": False,
+        "error_kind": error_kind,
+        "retry_recommended": error_kind == "timeout",
+        "next_step": next_step,
+    }
+    if status_code is not None:
+        payload["http_status"] = status_code
+    if topic_hint:
+        payload["suggested_search_query"] = topic_hint
+    return payload
 
 
 def is_ip_blocked(ip_str: str) -> bool:
@@ -151,17 +268,27 @@ async def fetch_safe_page(
                     continue
 
                 if resp.status_code >= 400:
-                    raise ValueError(f"HTTP {resp.status_code} ({resp.reason_phrase or 'Error'}) fetching {current_url}")
+                    raise WebFetchError(
+                        f"HTTP {resp.status_code} ({resp.reason_phrase or 'Error'}) fetching {current_url}",
+                        url=current_url,
+                        status_code=int(resp.status_code),
+                    )
 
                 content_length = resp.headers.get("content-length")
                 if content_length and content_length.isdigit() and int(content_length) > max_bytes:
-                    raise ValueError(f"Response Content-Length ({content_length}) exceeds max_bytes ({max_bytes})")
+                    raise WebFetchError(
+                        f"Response Content-Length ({content_length}) exceeds max_bytes ({max_bytes})",
+                        url=current_url,
+                    )
 
                 buf = bytearray()
                 async for chunk in resp.aiter_bytes():
                     buf.extend(chunk)
                     if len(buf) > max_bytes:
-                        raise ValueError(f"Response body exceeded max_bytes ({max_bytes})")
+                        raise WebFetchError(
+                            f"Response body exceeded max_bytes ({max_bytes})",
+                            url=current_url,
+                        )
 
                 charset = resp.encoding or "utf-8"
                 decoded = bytes(buf).decode(charset, errors="replace")

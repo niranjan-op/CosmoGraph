@@ -462,3 +462,55 @@ async def test_serpapi_search_commits_cache_and_fetch_rejects_http_403(monkeypat
     with pytest.raises(ValueError, match="HTTP 403"):
         await web_fetch.fetch_safe_page("https://blocked.example.com/page", transport=err_transport)
 
+
+async def test_web_fetch_http_403_returns_structured_fallback_guidance(monkeypatch):
+    import json
+
+    from src.kc.modules.chat.tools import execute_tool_calls
+    from src.kc.modules.websearch.fetch import WebFetchError
+
+    blocked_url = (
+        "https://medium.com/@k.balu124/"
+        "the-complete-version-control-guide-for-technical-writers-in-docs-as-code-a79f1d1aa556"
+    )
+
+    async def fake_fetch(url: str):
+        raise WebFetchError(f"HTTP 403 (Forbidden) fetching {url}", url=url, status_code=403)
+
+    monkeypatch.setattr(tools_mod, "fetch_safe_page", fake_fetch)
+
+    ctx = _make_ctx(allow_web=True)
+    ctx.shown_urls[blocked_url] = {"url": blocked_url, "title": blocked_url, "source": "user_prompt"}
+    tools_by_name = {t.name: t for t in build_turn_tools(ctx)}
+
+    traces: list[dict] = []
+
+    async def emit_trace(step: dict) -> None:
+        traces.append(step)
+
+    step_n = 0
+
+    def next_step() -> int:
+        nonlocal step_n
+        step_n += 1
+        return step_n
+
+    msgs, _ = await execute_tool_calls(
+        [{"id": "c-403", "name": "web_fetch", "args": {"url": blocked_url}}],
+        tools_by_name=tools_by_name,
+        emit_trace=emit_trace,
+        step_counter=next_step,
+        terminal_tools=set(),
+    )
+
+    payload = json.loads(str(msgs[0].content))
+    assert msgs[0].status == "error"
+    assert traces[-1]["status"] == "error"
+    assert payload["accessible"] is False
+    assert payload["http_status"] == 403
+    assert payload["error_kind"] == "access_blocked"
+    assert payload["retry_recommended"] is False
+    assert "version control guide for technical writers" in payload["suggested_search_query"]
+    assert "Do NOT retry web_fetch" in payload["next_step"]
+    assert blocked_url in ctx.failed_urls
+

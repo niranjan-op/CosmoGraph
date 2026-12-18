@@ -23,7 +23,11 @@ from src.kc.modules.chat.citations import format_page_paragraph_label
 from src.kc.modules.search import graph_rag
 from src.kc.modules.search.hybrid import search_chunks
 from src.kc.modules.usage.budget import AppShutdownError
-from src.kc.modules.websearch.fetch import SSRFBlockedError, fetch_safe_page
+from src.kc.modules.websearch.fetch import (
+    SSRFBlockedError,
+    build_web_fetch_failure_payload,
+    fetch_safe_page,
+)
 from src.kc.modules.websearch.service import route_and_execute_web_search
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,7 @@ class TurnToolContext:
     shown_chunks: dict[str, dict[str, Any]] = field(default_factory=dict)
     shown_nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
     shown_urls: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_urls: dict[str, dict[str, Any]] = field(default_factory=dict)
     relationships: list[dict[str, Any]] = field(default_factory=list)
     tool_outputs: list[dict[str, Any]] = field(default_factory=list)
     created_artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -637,8 +642,8 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             allowed_norm = {_norm_allow_url(u) for u in allowed_urls if u}
             if not target_url or (target_url not in allowed_urls and _norm_allow_url(target_url) not in allowed_norm):
                 return (
-                    f"ERROR: URL {target_url!r} was not returned by web_search this turn. "
-                    "Only fetch URLs returned by web_search."
+                    f"ERROR: URL {target_url!r} was not returned by web_search or provided by the user this turn. "
+                    "Only fetch URLs returned by web_search or explicitly pasted in the user prompt."
                 )
 
             ctx.calls_by_tool["web_fetch"] += 1
@@ -655,9 +660,11 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                 }
                 ctx.web_items.append({"title": fetched_title, "url": fetched_url, "content": content})
             except (SSRFBlockedError, ValueError, httpx.HTTPError, TimeoutError, OSError) as exc:
-                err_msg = scrub_secrets(str(exc)) or type(exc).__name__
-                logger.warning("Tool web_fetch failed for %s: %s", target_url[:120], err_msg)
-                t_result = {"error": err_msg}
+                failure = build_web_fetch_failure_payload(target_url, exc)
+                failure["error"] = scrub_secrets(str(failure["error"]))
+                logger.warning("Tool web_fetch failed for %s: %s", target_url[:120], failure["error"])
+                ctx.failed_urls[target_url] = failure
+                t_result = failure
 
             ctx.tool_outputs.append({"tool": "web_fetch", "args": norm_args, "result": t_result})
             out_str = json.dumps(t_result, default=str)
@@ -680,7 +687,11 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
             StructuredTool.from_function(
                 coroutine=_run_web_fetch,
                 name="web_fetch",
-                description="Fetch and extract text from a public HTTP(S) URL returned by web_search in this turn.",
+                description=(
+                    "Fetch and extract text from a public HTTP(S) URL returned by web_search or pasted by the user. "
+                    "If it returns accessible=false (e.g. HTTP 403/401/404 or timeout), do NOT retry the same URL—follow "
+                    "`next_step` and pivot to web_search (`suggested_search_query`) or another source."
+                ),
                 args_schema=_WebFetchArgs,
             )
         )
@@ -1100,7 +1111,7 @@ async def execute_tool_calls(
                 content=output_text,
                 tool_call_id=call_id,
                 name=t_name,
-                status="error" if tool_error else "success",
+                status="error" if effective_error else "success",
             )
         )
 
