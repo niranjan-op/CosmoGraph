@@ -69,6 +69,7 @@ import {
 } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { MODELS } from '../lib/modelCatalog'
+import { collectCanvasVisitedResources } from '../lib/visitedResources'
 import {
   API_KEY_TTL_DAYS,
   getLlmByokKey,
@@ -154,6 +155,15 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [pendingGraphCount, setPendingGraphCount] = useState(0)
 
   const [sessionData, setSessionData] = useState<CanvasSessionPayload | null>(null)
+  const canvasVisitedResources = useMemo(
+    () =>
+      collectCanvasVisitedResources(
+        sessionData?.state.visited_resources,
+        sessionData?.messages || [],
+        sessionData?.state.cards || [],
+      ),
+    [sessionData],
+  )
   const [loadingSession, setLoadingSession] = useState<boolean>(Boolean(projectId))
   const [loadError, setLoadError] = useState<string | null>(null)
   const [promptDismissed, setPromptDismissed] = useState<boolean>(false)
@@ -531,6 +541,13 @@ export function DiscoveryCanvasPage(): React.ReactElement {
                 return incoming
               })
             : prev.boards
+        const mergedVisited =
+          Array.isArray(done.visited_resources) && done.visited_resources.length > 0
+            ? done.visited_resources
+            : done.state?.visited_resources
+        const nextState = mergedVisited
+          ? { ...done.state, visited_resources: mergedVisited }
+          : done.state
         return {
           ...prev,
           active_turn_id: null,
@@ -538,7 +555,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           phase: done.phase,
           active_board_uuid: done.active_board_uuid,
           boards: nextBoards,
-          state: done.state,
+          state: nextState,
           graph_node_count: done.graph_sync?.total_nodes ?? prev.graph_node_count,
           messages: nextMessages,
         }
@@ -1687,6 +1704,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         })
       }
       onOpenVault={() => setVaultDialogOpen(true)}
+      visitedResources={canvasVisitedResources}
     />
   )
 

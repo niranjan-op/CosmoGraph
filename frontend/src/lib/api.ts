@@ -291,6 +291,27 @@ export interface ConversationTraceStepApiRecord {
   output?: string
 }
 
+export interface VisitedResourceApiRecord {
+  id: string
+  kind: 'web' | 'document' | 'graph'
+  title: string
+  url?: string | null
+  doc_uuid?: string | null
+  subtitle?: string | null
+  page_label?: string | null
+  page_start?: number | null
+  page_end?: number | null
+  para_start?: number | null
+  para_end?: number | null
+  excerpt?: string | null
+  status?: 'fetched' | 'found' | 'cited' | 'blocked' | 'examined' | 'prompt' | string
+  cited?: boolean
+  source?: string | null
+  http_status?: number | null
+  error?: string | null
+  message_uuid?: string | null
+}
+
 export interface ConversationMessageTurnResponse {
   answer?: string
   cancelled?: boolean
@@ -301,6 +322,7 @@ export interface ConversationMessageTurnResponse {
   citation_details?: ConversationCitationApiRecord[]
   artifacts?: ArtifactRecord[]
   created_artifacts?: ArtifactRecord[]
+  visited_resources?: VisitedResourceApiRecord[]
   trace_steps?: ConversationTraceStepApiRecord[]
   metrics?: {
     embed_queries?: number
@@ -2732,6 +2754,15 @@ export interface CanvasTurnDonePayload {
     url?: string
     excerpt?: string
   }>
+  failed_urls?: Array<{
+    url?: string
+    error?: string
+    error_kind?: string
+    http_status?: number | null
+    suggested_search_query?: string | null
+    next_step?: string | null
+  }>
+  visited_resources?: VisitedResourceApiRecord[]
   metrics?: {
     llm_calls: number
     input_tokens: number

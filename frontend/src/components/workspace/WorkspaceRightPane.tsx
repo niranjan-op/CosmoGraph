@@ -3,6 +3,7 @@ import { Link } from 'react-router'
 import {
   ArrowUpRightIcon,
   ChevronDownIcon,
+  CompassIcon,
   DatabaseIcon,
   DownloadIcon,
   EyeIcon,
@@ -17,6 +18,7 @@ import {
   UploadIcon,
   XIcon,
 } from 'lucide-react'
+import { VisitedResourcesPane } from '@/components/shared/VisitedResourcesPane'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -43,14 +45,16 @@ import {
   type JobStatusRecord,
 } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import type { WorkspaceDocument } from '@/lib/workspaceStore'
+import type { VisitedResourceItem, WorkspaceDocument } from '@/lib/workspaceStore'
+
+export type RightSidebarTab = 'sources' | 'referred' | 'artifacts'
 
 export interface WorkspaceRightPaneProps {
   projectUuid: string
   maxDocs: number
   theme: 'dark' | 'light'
-  activeTab: 'sources' | 'artifacts'
-  onTabChange: (tab: 'sources' | 'artifacts') => void
+  activeTab: RightSidebarTab
+  onTabChange: (tab: RightSidebarTab) => void
   fileInputRef: React.RefObject<HTMLInputElement | null>
   uploadingDoc: boolean
   hasInFlightDocs: boolean
@@ -85,6 +89,10 @@ export interface WorkspaceRightPaneProps {
   onRequestDeleteArtifact: (artifact: ArtifactRecord) => void
   promotingArtifactId: string | null
   exportingArtifactKey: string | null
+
+  // Visited / referred resources props
+  visitedResources: VisitedResourceItem[]
+  onInspectVisitedDocument?: (resource: VisitedResourceItem) => void
 }
 
 export function WorkspaceRightPane({
@@ -121,17 +129,19 @@ export function WorkspaceRightPane({
   onRequestDeleteArtifact,
   promotingArtifactId,
   exportingArtifactKey,
+  visitedResources,
+  onInspectVisitedDocument,
 }: WorkspaceRightPaneProps): React.ReactElement {
   const activeArtifactJobs = activeJobs.filter((j) => j.type === 'artifact')
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-sidebar text-sidebar-foreground [container-type:inline-size]">
-      {/* Sidebar Segmented Toggle Header (`Sources | Artifacts`) */}
+      {/* Sidebar Segmented Toggle Header (`Sources | Referred | Artifacts`) */}
       <div className="flex shrink-0 flex-col gap-2 border-b border-border/80 px-3.5 py-2.5">
         <div
           role="tablist"
           aria-label="Right sidebar mode"
-          className="grid grid-cols-2 gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5"
+          className="grid grid-cols-3 gap-0.5 rounded-lg border border-border/80 bg-muted/60 p-0.5"
         >
           <button
             type="button"
@@ -140,16 +150,35 @@ export function WorkspaceRightPane({
             data-testid="kc-sidebar-tab-sources"
             onClick={() => onTabChange('sources')}
             className={cn(
-              'flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'flex h-7 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               activeTab === 'sources'
                 ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/70'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >
-            <DatabaseIcon className="size-3.5" aria-hidden="true" />
-            <span>Sources</span>
+            <DatabaseIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Sources</span>
             <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
               {projectDocuments.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'referred'}
+            data-testid="kc-sidebar-tab-referred"
+            onClick={() => onTabChange('referred')}
+            className={cn(
+              'flex h-7 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              activeTab === 'referred'
+                ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/70'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <CompassIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">Referred</span>
+            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              {visitedResources.length}
             </span>
           </button>
           <button
@@ -159,7 +188,7 @@ export function WorkspaceRightPane({
             data-testid="kc-sidebar-tab-artifacts"
             onClick={() => onTabChange('artifacts')}
             className={cn(
-              'flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'flex h-7 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               activeTab === 'artifacts'
                 ? 'bg-background text-foreground shadow-2xs ring-1 ring-border/70'
                 : 'text-muted-foreground hover:text-foreground',
@@ -168,9 +197,9 @@ export function WorkspaceRightPane({
             {activeArtifactJobs.length > 0 ? (
               <Spinner className="size-3.5 shrink-0" />
             ) : (
-              <LayersIcon className="size-3.5" aria-hidden="true" />
+              <LayersIcon className="size-3.5 shrink-0" aria-hidden="true" />
             )}
-            <span>Artifacts</span>
+            <span className="truncate">Artifacts</span>
             <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
               {projectArtifacts.length}
             </span>
@@ -490,6 +519,12 @@ export function WorkspaceRightPane({
             </Button>
           </div>
         </>
+      ) : activeTab === 'referred' ? (
+        <VisitedResourcesPane
+          resources={visitedResources}
+          onInspectDocument={onInspectVisitedDocument}
+          emptyDescription="Web pages, blocked links, document passages, and graph entities checked by the agent in this conversation appear here."
+        />
       ) : (
         /* ARTIFACTS TAB PANEL */
         <>

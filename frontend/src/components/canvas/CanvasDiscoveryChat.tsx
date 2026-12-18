@@ -5,11 +5,13 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   CircleDashedIcon,
+  CompassIcon,
   CpuIcon,
   FileTextIcon,
   GlobeIcon,
   HelpCircleIcon,
   ListChecksIcon,
+  MessageSquareIcon,
   PanelRightCloseIcon,
   PaperclipIcon,
   QuoteIcon,
@@ -18,6 +20,8 @@ import {
   WrenchIcon,
   XIcon,
 } from 'lucide-react'
+import { VisitedResourcesPane } from '../shared/VisitedResourcesPane'
+import type { VisitedResourceItem } from '@/lib/workspaceStore'
 import { AgentMarkdown } from '../chat/AgentMarkdown'
 import { GraphLoader } from '../shared/GraphLoader'
 import type { StagedAttachment } from '../chat/ChatComposer'
@@ -132,6 +136,7 @@ export interface CanvasDiscoveryChatProps {
   onSwitchPhase: (phase: CanvasPhase) => void
   onUpdateFeatureStatus: (featureId: string, status: FeatureStatus) => void
   onOpenVault: () => void
+  visitedResources?: VisitedResourceItem[]
 }
 
 export function CanvasDiscoveryChat({
@@ -173,9 +178,11 @@ export function CanvasDiscoveryChat({
   onSwitchPhase,
   onUpdateFeatureStatus,
   onOpenVault,
+  visitedResources = [],
 }: CanvasDiscoveryChatProps): React.ReactElement {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [checklistOpen, setChecklistOpen] = useState(false)
+  const [rightView, setRightView] = useState<'chat' | 'referred'>('chat')
 
   const agreedCount = features.filter((f) => f.status === 'agreed').length
   const openCount = features.filter((f) => f.status === 'open').length
@@ -233,20 +240,54 @@ export function CanvasDiscoveryChat({
         onOpenChange={setChecklistOpen}
         className="shrink-0 border-b border-border/80 bg-sidebar px-3.5 py-2 text-sidebar-foreground"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <Badge variant="outline">
               {phase === 'inception' ? 'Phase 1 · Inception' : 'Phase 2 · System Design'}
             </Badge>
-            <span className="truncate text-xs text-muted-foreground">
-              {phase === 'inception'
-                ? 'Features & flows'
-                : 'Architecture & UI inspiration'}
-            </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            {features.length > 0 && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div
+              role="tablist"
+              aria-label="Discovery side pane view"
+              className="inline-flex items-center gap-0.5 rounded-md border border-border/80 bg-muted/60 p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightView === 'chat'}
+                data-testid="kc-canvas-pane-tab-chat"
+                onClick={() => setRightView('chat')}
+                className={
+                  rightView === 'chat'
+                    ? 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium bg-background text-foreground shadow-2xs ring-1 ring-border/70'
+                    : 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground'
+                }
+              >
+                <MessageSquareIcon className="size-3" aria-hidden="true" />
+                <span>Chat</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightView === 'referred'}
+                data-testid="kc-canvas-pane-tab-referred"
+                onClick={() => setRightView('referred')}
+                className={
+                  rightView === 'referred'
+                    ? 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium bg-background text-foreground shadow-2xs ring-1 ring-border/70'
+                    : 'inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground'
+                }
+              >
+                <CompassIcon className="size-3" aria-hidden="true" />
+                <span>Referred</span>
+                <span className="font-mono text-[10px] opacity-75 tabular-nums">
+                  {visitedResources.length}
+                </span>
+              </button>
+            </div>
+            {features.length > 0 && rightView === 'chat' && (
               <CollapsibleTrigger asChild>
                 <Button type="button" variant="ghost" size="xs">
                   <ListChecksIcon data-icon="inline-start" />
@@ -321,6 +362,13 @@ export function CanvasDiscoveryChat({
         </CollapsibleContent>
       </Collapsible>
 
+      {rightView === 'referred' ? (
+        <VisitedResourcesPane
+          resources={visitedResources}
+          emptyDescription="Web pages, blocked links, and project sources checked by the Discovery agent will appear here."
+        />
+      ) : (
+        <>
       {/* Scrollable Thread via MessageScroller + Message + Bubble + Trace */}
       <MessageScrollerProvider autoScroll>
         <MessageScroller className="min-h-0 flex-1">
@@ -732,6 +780,8 @@ export function CanvasDiscoveryChat({
           </InputGroupAddon>
         </InputGroup>
       </div>
+        </>
+      )}
     </div>
   )
 }

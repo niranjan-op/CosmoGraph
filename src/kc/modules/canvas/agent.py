@@ -570,6 +570,69 @@ async def run_canvas_turn(
             "edges": staged_edges[-90:],
             "last_message_uuid": ai_uuid,
         }
+
+        turn_sources = list((research_brief or {}).get("sources") or [])
+        turn_failed = list((research_brief or {}).get("failed_urls") or [])
+        if turn_sources or turn_failed:
+            existing_visited = [
+                dict(item)
+                for item in (state.get("visited_resources") or [])
+                if isinstance(item, dict)
+            ]
+            by_key: dict[str, dict[str, Any]] = {}
+            ordered_keys: list[str] = []
+            for item in existing_visited:
+                k = str(item.get("url") or item.get("id") or "").strip()
+                if k:
+                    by_key[k] = item
+                    ordered_keys.append(k)
+
+            for src in turn_sources:
+                if not isinstance(src, dict):
+                    continue
+                src_type = str(src.get("type") or "url").lower()
+                kind = "web" if src_type == "url" else ("graph" if src_type == "node" else "document")
+                raw_url = str(src.get("url") or "").strip() or None
+                key = str(raw_url or src.get("id") or "").strip()
+                if not key:
+                    continue
+                entry = {
+                    "id": str(src.get("id") or key),
+                    "kind": kind,
+                    "title": str(src.get("title") or raw_url or key)[:180],
+                    "url": raw_url,
+                    "excerpt": str(src.get("excerpt") or "")[:360],
+                    "status": "fetched" if kind == "web" else "examined",
+                    "message_uuid": ai_uuid,
+                }
+                if key in by_key:
+                    ordered_keys = [ok for ok in ordered_keys if ok != key]
+                by_key[key] = entry
+                ordered_keys.append(key)
+
+            for fail in turn_failed:
+                if not isinstance(fail, dict):
+                    continue
+                raw_url = str(fail.get("url") or "").strip()
+                if not raw_url:
+                    continue
+                entry = {
+                    "id": raw_url,
+                    "kind": "web",
+                    "title": raw_url[:180],
+                    "url": raw_url,
+                    "excerpt": str(fail.get("error") or fail.get("next_step") or "Access blocked")[:360],
+                    "status": "blocked",
+                    "http_status": fail.get("http_status"),
+                    "error": str(fail.get("error") or "")[:240],
+                    "message_uuid": ai_uuid,
+                }
+                if raw_url in by_key:
+                    ordered_keys = [ok for ok in ordered_keys if ok != raw_url]
+                by_key[raw_url] = entry
+                ordered_keys.append(raw_url)
+
+            state["visited_resources"] = [by_key[k] for k in ordered_keys[-60:]]
         pending_graph_count = len(state["pending_graph_updates"]["nodes"])
         graph_updates_summary: dict[str, Any] = {
             "synced_nodes": [],
@@ -653,7 +716,9 @@ async def run_canvas_turn(
             "patches": emitted_patches,
             "questions": emitted_questions,
             "graph_sync": graph_updates_summary,
-            "web_sources": list((research_brief or {}).get("sources") or []),
+            "web_sources": turn_sources,
+            "failed_urls": turn_failed,
+            "visited_resources": list(state.get("visited_resources") or []),
             "metrics": {
                 "llm_calls": 1,
                 "input_tokens": total_input_tokens,

@@ -19,6 +19,7 @@ from src.kc.modules.chat.citations import (
     CITATION_CLOSE,
     CITATION_OPEN,
     GroundedAgentAnswer,
+    format_page_paragraph_label,
     humanize_answer_references,
     parse_answer_with_citations,
     validate_and_build_citations,
@@ -829,6 +830,101 @@ async def run_agentic_turn(
             "relationships": list(tool_ctx.relationships),
         }
 
+        cited_url_set = set(citation_bundle["citations"].get("urls") or [])
+        cited_chunk_set = set(citation_bundle["citations"].get("chunk_ids") or [])
+        cited_node_set = set(citation_bundle["citations"].get("node_uuids") or [])
+
+        visited_resources_out: list[dict[str, Any]] = []
+        seen_visit_keys: set[tuple[str, str]] = set()
+
+        for url_key, item in tool_ctx.shown_urls.items():
+            u = str(item.get("url") or url_key).strip()
+            if not u or ("web", u) in seen_visit_keys:
+                continue
+            seen_visit_keys.add(("web", u))
+            src_kind = str(item.get("source") or "web")
+            is_cited = u in cited_url_set
+            status = (
+                "fetched"
+                if src_kind == "fetch"
+                else ("cited" if is_cited else ("prompt" if src_kind == "user_prompt" else "found"))
+            )
+            visited_resources_out.append(
+                {
+                    "id": u,
+                    "kind": "web",
+                    "title": str(item.get("title") or u)[:180],
+                    "url": u,
+                    "excerpt": str(item.get("snippet") or "")[:360],
+                    "status": status,
+                    "cited": is_cited,
+                    "source": src_kind,
+                }
+            )
+
+        for url_key, fail in tool_ctx.failed_urls.items():
+            u = str(fail.get("url") or url_key).strip()
+            if not u or ("web", u) in seen_visit_keys:
+                continue
+            seen_visit_keys.add(("web", u))
+            visited_resources_out.append(
+                {
+                    "id": u,
+                    "kind": "web",
+                    "title": u[:180],
+                    "url": u,
+                    "excerpt": str(fail.get("error") or fail.get("next_step") or "Access blocked")[:360],
+                    "status": "blocked",
+                    "cited": False,
+                    "source": "fetch",
+                    "http_status": fail.get("http_status"),
+                    "error": str(fail.get("error") or "")[:240],
+                }
+            )
+
+        for cid, chunk in tool_ctx.shown_chunks.items():
+            c_id = str(chunk.get("chunk_id") or cid)
+            if not c_id or ("document", c_id) in seen_visit_keys:
+                continue
+            seen_visit_keys.add(("document", c_id))
+            doc_uuid = str(chunk.get("doc_uuid") or "")
+            meta = docs_meta.get(doc_uuid) or {}
+            page_label, p_start, p_end, para_start, para_end = format_page_paragraph_label(chunk)
+            visited_resources_out.append(
+                {
+                    "id": c_id,
+                    "kind": "document",
+                    "doc_uuid": doc_uuid or None,
+                    "title": str(meta.get("filename") or chunk.get("filename") or "Project Document"),
+                    "subtitle": f"{chunk.get('heading_path') or 'Section'} · {page_label}",
+                    "page_label": page_label,
+                    "page_start": p_start,
+                    "page_end": p_end,
+                    "para_start": para_start,
+                    "para_end": para_end,
+                    "excerpt": str(chunk.get("text") or "")[:360],
+                    "status": "cited" if c_id in cited_chunk_set else "examined",
+                    "cited": c_id in cited_chunk_set,
+                }
+            )
+
+        for nid, node in tool_ctx.shown_nodes.items():
+            n_id = str(node.get("node_uuid") or nid)
+            if not n_id or ("graph", n_id) in seen_visit_keys:
+                continue
+            seen_visit_keys.add(("graph", n_id))
+            visited_resources_out.append(
+                {
+                    "id": n_id,
+                    "kind": "graph",
+                    "title": str(node.get("name") or n_id),
+                    "subtitle": f"{node.get('type') or 'Entity'} · {node.get('layer') or 'What'}",
+                    "excerpt": str(node.get("summary") or node.get("text") or "")[:360],
+                    "status": "cited" if n_id in cited_node_set else "examined",
+                    "cited": n_id in cited_node_set,
+                }
+            )
+
         return {
             "answer": structured.answer,
             "message_uuid": ai_message_uuid,
@@ -842,6 +938,7 @@ async def run_agentic_turn(
             "created_artifacts": created_artifacts,
             "chunks": chunks_out,
             "graph": graph_out,
+            "visited_resources": visited_resources_out,
             "trace_steps": trace_steps,
             "rewritten_query": clean_query,
             "mode": mode,

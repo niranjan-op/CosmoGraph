@@ -134,6 +134,27 @@ export interface MessageTraceStep {
   output?: string
 }
 
+export interface VisitedResourceItem {
+  id: string
+  kind: 'web' | 'document' | 'graph'
+  title: string
+  url?: string | null
+  doc_uuid?: string | null
+  subtitle?: string | null
+  page_label?: string | null
+  page_start?: number | null
+  page_end?: number | null
+  para_start?: number | null
+  para_end?: number | null
+  excerpt?: string | null
+  status?: string
+  cited?: boolean
+  source?: string | null
+  http_status?: number | null
+  error?: string | null
+  message_uuid?: string | null
+}
+
 export interface WorkspaceMessage {
   message_uuid: string
   convo_uuid: string
@@ -149,6 +170,7 @@ export interface WorkspaceMessage {
   output_tokens: number
   source_scope: string[]
   citations: MessageCitation[]
+  visited_resources?: VisitedResourceItem[]
   trace_steps: MessageTraceStep[]
   attachments?: { id: string; name: string; size_bytes: number }[]
   error?: string | null
@@ -1788,6 +1810,7 @@ export async function queryWorkspaceAgent(params: {
   content: string
   cancelled?: boolean
   citations: MessageCitation[]
+  visitedResources?: VisitedResourceItem[]
   traceSteps: MessageTraceStep[]
   artifacts?: ArtifactRecord[]
   conversationTitle?: string | null
@@ -2039,6 +2062,7 @@ export async function queryWorkspaceAgent(params: {
     return {
       content: data.answer || 'No response returned by the agent.',
       citations,
+      visitedResources: Array.isArray(data.visited_resources) ? data.visited_resources : [],
       traceSteps,
       artifacts: mergedArtifacts,
       conversationTitle: data.conversation_title ?? null,

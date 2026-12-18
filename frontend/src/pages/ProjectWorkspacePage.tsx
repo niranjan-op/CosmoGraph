@@ -49,7 +49,8 @@ import {
 } from '../components/workspace/WorkspaceLeftPane'
 import { WorkspaceModeNav } from '../components/workspace/WorkspaceModeNav'
 import { WorkspaceProjectHub } from '../components/workspace/WorkspaceProjectHub'
-import { WorkspaceRightPane } from '../components/workspace/WorkspaceRightPane'
+import { WorkspaceRightPane, type RightSidebarTab } from '../components/workspace/WorkspaceRightPane'
+import { collectWorkspaceVisitedResources } from '../lib/visitedResources'
 import {
   getWorkspacePaneLayoutStorageKey,
   loadWorkspacePaneLayout,
@@ -456,7 +457,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [mobileRightOpen, setMobileRightOpen] = useState(false)
   const [leftPaneMode, setLeftPaneMode] = useState<LeftPaneMode>('summary')
   const [refreshingSummary, setRefreshingSummary] = useState(false)
-  const [rightSidebarTab, setRightSidebarTab] = useState<'sources' | 'artifacts'>('sources')
+  const [rightSidebarTab, setRightSidebarTab] = useState<RightSidebarTab>('sources')
   const [graphRefreshNonce, setGraphRefreshNonce] = useState(0)
   const [graphStats, setGraphStats] = useState<{
     totalNodes: number
@@ -511,7 +512,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
   }
 
-  // Artifacts state
+  const handleOpenReferredPane = (): void => {
+    setRightSidebarTab('referred')
+    if (isDesktopLayout) {
+      const panel = rightPanelRef.current
+      if (panel && panel.isCollapsed()) {
+        panel.expand()
+      }
+      setRightSidebarOpen(true)
+    } else {
+      setMobileRightOpen(true)
+    }
+  }
   const [projectArtifacts, setProjectArtifacts] = useState<ArtifactRecord[]>([])
   const [artifactBanner, setArtifactBanner] = useState<{
     kind: 'ok' | 'err'
@@ -771,6 +783,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const [researchRunsByUuid, setResearchRunsByUuid] = useState<
     Record<string, ResearchRunLiveState>
   >({})
+  const visitedResources = useMemo(
+    () => collectWorkspaceVisitedResources(conversationMessages, researchRunsByUuid),
+    [conversationMessages, researchRunsByUuid],
+  )
   const researchStreamsRef = useRef<Map<string, AbortController>>(new Map())
   const [activeJobs, setActiveJobs] = useState<JobStatusRecord[]>([])
   const prevArtifactJobCountRef = useRef(0)
@@ -2134,6 +2150,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         content: data.answer || (data.cancelled ? 'Response stopped by user.' : 'No response returned.'),
         status: data.cancelled ? 'cancelled' : 'answered',
         citations,
+        visited_resources: Array.isArray(data.visited_resources) ? data.visited_resources : undefined,
         trace_steps:
           Array.isArray(data.trace_steps) && data.trace_steps.length > 0
             ? data.trace_steps
@@ -2830,6 +2847,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         output_tokens: response.outputTokens,
         source_scope: currentAllowedDocUuids,
         citations: response.citations,
+        visited_resources: response.visitedResources,
         trace_steps: response.traceSteps,
         created_at: new Date().toISOString(),
       }
@@ -3593,6 +3611,18 @@ export function ProjectWorkspacePage(): React.ReactElement {
       }
       promotingArtifactId={promotingArtifactId}
       exportingArtifactKey={exportingArtifactKey}
+      visitedResources={visitedResources}
+      onInspectVisitedDocument={(res) => {
+        if (!res.doc_uuid) return
+        void handleOpenPassageInspector({
+          docUuid: res.doc_uuid,
+          filename: res.title,
+          targetPage: res.page_start ?? undefined,
+          targetPara: res.para_start ?? undefined,
+          targetChunkId: res.id,
+          highlightExcerpt: res.excerpt ?? undefined,
+        })
+      }}
     />
   )
 
@@ -4961,6 +4991,16 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                                   </HoverCard>
                                                 )
                                               })}
+                                              <Button
+                                                type="button"
+                                                variant="ghost"
+                                                size="xs"
+                                                onClick={handleOpenReferredPane}
+                                                data-testid="kc-open-referred-from-citations"
+                                                className="h-6 px-2 text-[11px] font-medium text-primary"
+                                              >
+                                                View all in Referred pane
+                                              </Button>
                                             </div>
                                           )}
 

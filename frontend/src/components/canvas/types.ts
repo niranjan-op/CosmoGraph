@@ -181,10 +181,25 @@ export interface CanvasMessageRecord {
   created_at?: string | null
 }
 
+export interface CanvasVisitedResource {
+  id: string
+  kind: 'web' | 'document' | 'graph'
+  title: string
+  url?: string | null
+  doc_uuid?: string | null
+  subtitle?: string | null
+  excerpt?: string | null
+  status?: string
+  http_status?: number | null
+  error?: string | null
+  message_uuid?: string | null
+}
+
 export interface CanvasSessionState {
   features: FeatureItem[]
   cards: CanvasCard[]
   pending_questions?: DiscoveryQuestion[]
+  visited_resources?: CanvasVisitedResource[]
   pending_graph_updates?: {
     nodes?: Array<Record<string, unknown>>
     edges?: Array<Record<string, unknown>>
