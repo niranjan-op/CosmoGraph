@@ -628,6 +628,7 @@ async def test_ingestion_chunker_forwards_user_uuid_and_stores_chunks(monkeypatc
     monkeypatch.setattr(ingestion, "extract_and_sync_document_graph", fake_extract_graph)
     monkeypatch.setattr(ingestion, "_check_cancel", lambda job_id: _async_val(None))
     monkeypatch.setattr(ingestion, "set_job_stage", lambda job_id, stage: _async_val(None))
+    monkeypatch.setattr(ingestion, "set_job_stage_and_check_cancel", lambda job_id, stage: _async_val(False))
     monkeypatch.setattr(ingestion, "describe_document", lambda filename, chunks, fallback: _async_val(fallback))
 
     await ingestion.chunker({"job_id": 1, "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d1"})
@@ -635,7 +636,7 @@ async def test_ingestion_chunker_forwards_user_uuid_and_stores_chunks(monkeypatc
     assert captured_parse_kwargs["user_uuid"] == "u1"
     inserts = [p for sql, p in executed_sql if "INSERT INTO chunks" in sql]
     assert len(inserts) == 1
-    assert isinstance(inserts[0], list) and len(inserts[0]) == 2
+    assert isinstance(inserts[0], dict) and inserts[0]["chunk_ids"] == ["c1", "c2"]
     updates = [p for sql, p in executed_sql if "UPDATE documents" in sql and "status = 'ready'" in sql]
     assert len(updates) == 1
     assert updates[0]["page_count"] == 4

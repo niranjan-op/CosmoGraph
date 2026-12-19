@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+from src.kc.core.cache import invalidate_project_cache
 from src.kc.core.db import SessionLocal
 from src.kc.core.llm import call_with_retries
 from src.kc.core.models import active_managed_set, build_chat_model, resolve_model
@@ -20,6 +21,7 @@ from src.kc.modules.graph.aura import (
 )
 from src.kc.modules.graph.gateway import create_edge, create_or_merge_node
 from src.kc.modules.graph.sync import sync_project_to_aura
+from src.kc.modules.ingestion.describe import describe_document
 from src.kc.modules.usage.budget import (
     assert_not_shutdown_sync,
     reserve_managed_llm_call,
@@ -416,10 +418,36 @@ async def run_document_graph_sync_job(job: dict[str, Any]) -> dict[str, Any]:
     if not chunks:
         return {"nodes_processed": 0, "edges_processed": 0, "synced": 0}
 
-    return await extract_and_sync_document_graph(
-        project_uuid=project_uuid,
-        doc_uuid=doc_uuid,
-        user_uuid=user_uuid,
-        filename=filename or doc_uuid,
-        chunks=chunks,
+    async def _maybe_enrich_description() -> None:
+        if not payload.get("needs_description"):
+            return
+        try:
+            desc = await describe_document(filename or doc_uuid, chunks, fallback="")
+            if desc:
+                async with SessionLocal() as desc_session:
+                    await desc_session.execute(
+                        text(
+                            """
+                            UPDATE documents
+                            SET description = :desc
+                            WHERE doc_uuid = :d AND deleted_at IS NULL
+                            """
+                        ),
+                        {"desc": desc, "d": doc_uuid},
+                    )
+                    await desc_session.commit()
+                invalidate_project_cache(project_uuid)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Deferred document description skipped for %s: %s", doc_uuid, exc)
+
+    graph_result, _ = await asyncio.gather(
+        extract_and_sync_document_graph(
+            project_uuid=project_uuid,
+            doc_uuid=doc_uuid,
+            user_uuid=user_uuid,
+            filename=filename or doc_uuid,
+            chunks=chunks,
+        ),
+        _maybe_enrich_description(),
     )
+    return graph_result

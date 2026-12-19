@@ -337,3 +337,234 @@ def test_embedder_length_sorted_minibatching_preserves_order_and_splits_batches(
     assert len(vecs) == len(texts)
     assert batch_sizes == [16, 6]
     assert vecs[0][1] > vecs[1][1]
+
+
+# --- Task 4: Fast chunker (byte handoff, bulk UNNEST insert, coalesced DB, deferred describe) ---
+
+from src.kc.modules.graph import extractor as extractor_mod
+from src.kc.modules.ingestion.parsers import ingestion as ingestion_mod
+
+
+async def _async_val(v):
+    return v
+
+
+@pytest.mark.asyncio
+async def test_chunker_uses_byte_handoff_bulk_unnest_and_skips_blocking_describe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed_sql: list[tuple[str, dict]] = []
+    describe_called = False
+    download_called = False
+
+    class _FakeRes:
+        def __init__(self, row=None):
+            self._row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._row
+
+        def scalar_one_or_none(self):
+            return self._row
+
+    class _FakeSess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            executed_sql.append((sql, dict(params or {}) if isinstance(params, dict) else {}))
+            if "SELECT filename" in sql:
+                return _FakeRes(
+                    {
+                        "filename": "notes.md",
+                        "mime_type": "text/markdown",
+                        "size_bytes": 64,
+                        "storage_path": "p1/d-fast.md",
+                    }
+                )
+            return _FakeRes()
+
+        async def commit(self):
+            executed_sql.append(("COMMIT", {}))
+
+    async def _fail_download(_path: str) -> bytes:
+        nonlocal download_called
+        download_called = True
+        raise AssertionError("download_file should not be called when upload byte handoff hits")
+
+    async def _fail_describe(*_a, **_kw) -> str:
+        nonlocal describe_called
+        describe_called = True
+        raise AssertionError("describe_document must not block status='ready' when graph_sync is queued")
+
+    async def _fake_parse(data, fn, mt, doc_uuid, storage_path=None, user_uuid=None):
+        assert data == b"# Fast Doc\n\nBody text"
+        return {
+            "page_count": 1,
+            "doc_kind": "other",
+            "description": "Parsed notes.md (1 pages, 1 chunks)",
+            "chunks": [
+                {
+                    "chunk_id": "c1",
+                    "ordinal": 0,
+                    "kind": "text",
+                    "heading_path": "Fast Doc",
+                    "page_start": 1,
+                    "page_end": 1,
+                    "text": "Body text",
+                    "embed_text": "Fast Doc\n\nBody text",
+                    "text_hash": "h1",
+                    "payload": {"para_start": 1, "para_end": 1},
+                }
+            ],
+        }
+
+    queued_jobs: list[dict] = []
+
+    async def _fake_enqueue(session, **kwargs):
+        queued_jobs.append(kwargs)
+        return "graph-job-1"
+
+    async def _fake_summary(session, **kwargs):
+        return {"job_id": "sum-1", "already_queued": False}
+
+    storage.clear_upload_byte_cache()
+    storage.stash_upload_bytes("p1/d-fast.md", b"# Fast Doc\n\nBody text")
+
+    monkeypatch.setattr(ingestion_mod, "SessionLocal", lambda: _FakeSess())
+    monkeypatch.setattr(ingestion_mod, "download_file", _fail_download)
+    monkeypatch.setattr(ingestion_mod, "parse_and_chunk", _fake_parse)
+    monkeypatch.setattr(ingestion_mod, "embed_document", lambda _t: _async_val([0.1] * 768))
+    monkeypatch.setattr(ingestion_mod, "describe_document", _fail_describe)
+    monkeypatch.setattr(ingestion_mod, "enqueue_job", _fake_enqueue)
+    monkeypatch.setattr(ingestion_mod, "enqueue_project_summary_refresh", _fake_summary)
+    monkeypatch.setattr(ingestion_mod, "set_job_stage_and_check_cancel", lambda _j, _s: _async_val(False))
+    monkeypatch.setattr(ingestion_mod, "trigger_worker_background", lambda: None)
+
+    await ingestion_mod.chunker({"job_id": "j1", "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d-fast"})
+
+    assert download_called is False
+    assert describe_called is False
+    inserts = [(sql, p) for sql, p in executed_sql if "INSERT INTO chunks" in sql]
+    assert len(inserts) == 1
+    assert "unnest(" in inserts[0][0].lower()
+    assert inserts[0][1]["chunk_ids"] == ["c1"]
+    assert queued_jobs[0]["job_type"] == "graph_sync"
+    assert queued_jobs[0]["payload"]["needs_description"] is True
+
+
+@pytest.mark.asyncio
+async def test_chunker_aborts_when_stage_update_reports_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeRes:
+        def __init__(self, row=None):
+            self._row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._row
+
+    class _FakeSess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, stmt, params=None):
+            if "SELECT filename" in str(stmt):
+                return _FakeRes(
+                    {"filename": "a.txt", "mime_type": "text/plain", "size_bytes": 5, "storage_path": "p/a.txt"}
+                )
+            return _FakeRes()
+
+        async def commit(self):
+            pass
+
+    storage.clear_upload_byte_cache()
+    storage.stash_upload_bytes("p/a.txt", b"hello")
+    monkeypatch.setattr(ingestion_mod, "SessionLocal", lambda: _FakeSess())
+    monkeypatch.setattr(ingestion_mod, "set_job_stage_and_check_cancel", lambda _j, _s: _async_val(True))
+
+    with pytest.raises(parse_mod.JobCancelledError):
+        await ingestion_mod.chunker({"job_id": "j-cancel", "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d1"})
+
+
+@pytest.mark.asyncio
+async def test_graph_sync_job_enriches_description_and_tolerates_describe_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    updated_descriptions: list[str] = []
+
+    class _FakeRes:
+        def __init__(self, rows=None):
+            self._rows = rows or []
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
+
+    class _FakeSess:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, stmt, params=None):
+            sql = " ".join(str(stmt).split())
+            if "FROM chunks" in sql:
+                return _FakeRes([{"chunk_id": "c1", "heading_path": "H1", "text": "System uses Postgres."}])
+            if "UPDATE documents SET description" in sql:
+                updated_descriptions.append(params["desc"])
+            return _FakeRes()
+
+        async def commit(self):
+            pass
+
+    monkeypatch.setattr(extractor_mod, "SessionLocal", lambda: _FakeSess())
+    monkeypatch.setattr(
+        extractor_mod,
+        "extract_and_sync_document_graph",
+        lambda **_kw: _async_val({"nodes_processed": 2, "edges_processed": 1, "synced": 1}),
+    )
+    monkeypatch.setattr(
+        extractor_mod,
+        "describe_document",
+        lambda _fn, _chunks, fallback="": _async_val("Concise architecture summary."),
+    )
+
+    res = await extractor_mod.run_document_graph_sync_job(
+        {
+            "project_uuid": "p1",
+            "user_uuid": "u1",
+            "doc_uuid": "d1",
+            "payload": {"doc_uuid": "d1", "filename": "arch.md", "needs_description": True},
+        }
+    )
+    assert res["nodes_processed"] == 2
+    assert updated_descriptions == ["Concise architecture summary."]
+
+    async def _boom(*_a, **_kw):
+        raise RuntimeError("openrouter 429")
+
+    monkeypatch.setattr(extractor_mod, "describe_document", _boom)
+    res2 = await extractor_mod.run_document_graph_sync_job(
+        {
+            "project_uuid": "p1",
+            "user_uuid": "u1",
+            "doc_uuid": "d1",
+            "payload": {"doc_uuid": "d1", "filename": "arch.md", "needs_description": True},
+        }
+    )
+    assert res2["nodes_processed"] == 2
