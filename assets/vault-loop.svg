@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="224" viewBox="0 0 960 224" fill="none" role="img" aria-label="Project State Vault round-trip between CosmoGraph and coding agents">
+  <defs>
+    <pattern id="dot-grid-3" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.45" />
+    </pattern>
+    <marker id="v-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#38BDF8" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="v-arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#A78BFA" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="223" rx="16" fill="#060913" stroke="#1E293B" />
+  <rect x="1" y="1" width="958" height="222" rx="15" fill="url(#dot-grid-3)" />
+
+  <text x="28" y="32" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.4">PROJECT STATE VAULT · ROUND-TRIP HANDOFF</text>
+  <line x1="28" y1="44" x2="932" y2="44" stroke="#1E293B" />
+
+  <!-- Left: CosmoGraph Project -->
+  <rect x="24" y="60" width="212" height="136" rx="12" fill="#0B1120" stroke="#38BDF8" stroke-opacity="0.55" />
+  <text x="40" y="84" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">COSMOGRAPH PROJECT</text>
+  <text x="40" y="108" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">· Agreed decisions &amp; ADRs</text>
+  <text x="40" y="128" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">· Open questions &amp; lint</text>
+  <text x="40" y="148" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">· Canvas Mermaid boards</text>
+  <text x="40" y="168" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">· Cited source chunks</text>
+
+  <!-- Arrow Left -> Center -->
+  <line x1="236" y1="112" x2="288" y2="112" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#v-arr-cyan)" />
+  <text x="263" y="103" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">export</text>
+
+  <!-- Arrow Center -> Left (re-import) -->
+  <line x1="291" y1="152" x2="239" y2="152" stroke="#A78BFA" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#v-arr-violet)" />
+  <text x="263" y="168" text-anchor="middle" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">import</text>
+
+  <!-- Center: kc.vault.v1 zip -->
+  <rect x="292" y="60" width="376" height="136" rx="12" fill="#0B1325" stroke="#A78BFA" stroke-opacity="0.7" stroke-width="1.4" />
+  <text x="310" y="84" fill="#DDD6FE" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">kc.vault.v1  (.zip Markdown bundle)</text>
+  <line x1="310" y1="94" x2="650" y2="94" stroke="#1E293B" />
+
+  <text x="310" y="114" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">AGENTS.md</text>
+  <text x="424" y="114" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">reading order &amp; project rules</text>
+
+  <text x="310" y="133" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">INDEX.md</text>
+  <text x="424" y="133" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">node counts &amp; token budgets</text>
+
+  <text x="310" y="152" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">graph/why|what/</text>
+  <text x="424" y="152" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">decisions, modules, constraints</text>
+
+  <text x="310" y="171" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">canvas/*.md</text>
+  <text x="424" y="171" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Mermaid flows + vault.json</text>
+
+  <!-- Arrow Center -> Right -->
+  <line x1="668" y1="128" x2="720" y2="128" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#v-arr-cyan)" />
+  <text x="695" y="119" text-anchor="middle" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">drop in</text>
+
+  <!-- Right: Coding Agents -->
+  <rect x="724" y="60" width="212" height="136" rx="12" fill="#0B1120" stroke="#1E293B" />
+  <text x="740" y="84" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">CODING AGENTS &amp; NOTES</text>
+
+  <rect x="740" y="98" width="88" height="26" rx="6" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="784" y="115" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">Claude Code</text>
+
+  <rect x="836" y="98" width="84" height="26" rx="6" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="878" y="115" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">Cursor</text>
+
+  <rect x="740" y="132" width="88" height="26" rx="6" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="784" y="149" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">Codex</text>
+
+  <rect x="836" y="132" width="84" height="26" rx="6" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="878" y="149" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="500">Antigravity</text>
+
+  <text x="740" y="180" fill="#64748B" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">+ Obsidian / plain Git repos</text>
+</svg>

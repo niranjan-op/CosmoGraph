@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="392" viewBox="0 0 960 392" fill="none" role="img" aria-label="How CosmoGraph works: ingest, index and search, workspace GUI, and agent vault export">
+  <defs>
+    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.45" />
+    </pattern>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#38BDF8" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#A78BFA" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="391" rx="16" fill="#060913" stroke="#1E293B" />
+  <rect x="1" y="1" width="958" height="390" rx="15" fill="url(#dot-grid)" />
+
+  <!-- Top header bar -->
+  <text x="28" y="34" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.4">HOW COSMOGRAPH WORKS</text>
+  <text x="932" y="34" text-anchor="end" fill="#64748B" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11">Local-first ingest · PostgreSQL 17 · Human-gated graph</text>
+  <line x1="28" y1="46" x2="932" y2="46" stroke="#1E293B" stroke-width="1" />
+
+  <!-- COLUMN 1: INGEST -->
+  <rect x="24" y="62" width="206" height="306" rx="12" fill="#0B1120" stroke="#1E293B" />
+  <text x="40" y="86" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">01 · INGEST</text>
+  <text x="214" y="86" text-anchor="end" fill="#64748B" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">&lt;= 5 MB</text>
+
+  <rect x="38" y="98" width="178" height="28" rx="6" fill="#0F172A" stroke="#1E293B" />
+  <text x="127" y="116" text-anchor="middle" fill="#CBD5E1" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">pdf docx xlsx csv md png</text>
+
+  <rect x="38" y="136" width="178" height="58" rx="8" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="156" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Text-only PDFs</text>
+  <text x="50" y="173" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">pdfplumber locally</text>
+  <rect x="150" y="143" width="56" height="18" rx="9" fill="#064E3B" stroke="#34D399" stroke-opacity="0.5" />
+  <text x="178" y="155" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">0 credits</text>
+
+  <rect x="38" y="204" width="178" height="70" rx="8" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="224" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Complex PDF cascade</text>
+  <text x="50" y="242" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">1. LlamaParse</text>
+  <text x="50" y="258" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">2. Reducto  3. Vision</text>
+
+  <rect x="38" y="284" width="178" height="70" rx="8" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="304" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Local INT8 ONNX</text>
+  <text x="50" y="322" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">bge-base-en-v1.5</text>
+  <text x="50" y="339" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">768-dim · no PyTorch</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="230" y1="215" x2="251" y2="215" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arrow-cyan)" />
+
+  <!-- COLUMN 2: INDEX & SEARCH -->
+  <rect x="254" y="62" width="206" height="306" rx="12" fill="#0B1120" stroke="#1E293B" />
+  <text x="270" y="86" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">02 · STORE &amp; SEARCH</text>
+
+  <rect x="268" y="98" width="178" height="90" rx="8" fill="#0F172A" stroke="#1E293B" />
+  <text x="280" y="119" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">PostgreSQL 17</text>
+  <text x="280" y="137" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Per-project chunk partitions</text>
+  <rect x="280" y="150" width="72" height="22" rx="5" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.45" />
+  <text x="316" y="165" text-anchor="middle" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">pgvector</text>
+  <rect x="358" y="150" width="76" height="22" rx="5" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.45" />
+  <text x="396" y="165" text-anchor="middle" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">BM25 / FTS</text>
+
+  <rect x="268" y="198" width="178" height="76" rx="8" fill="#0F172A" stroke="#1E293B" />
+  <text x="280" y="219" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Hybrid Retrieval</text>
+  <text x="280" y="237" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Vector + keyword merged</text>
+  <text x="280" y="254" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">with Reciprocal Rank Fusion</text>
+
+  <rect x="268" y="284" width="178" height="70" rx="8" fill="#0F172A" stroke="#1E293B" stroke-dasharray="4 3" />
+  <text x="280" y="305" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Optional Graph Mirror</text>
+  <text x="280" y="323" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Neo4j AuraDB (off by default)</text>
+  <text x="280" y="340" fill="#64748B" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Postgres handles reads natively</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="460" y1="215" x2="481" y2="215" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arrow-cyan)" />
+
+  <!-- COLUMN 3: WORKSPACE GUI (PRIMARY) -->
+  <rect x="484" y="62" width="230" height="306" rx="12" fill="#0B1325" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.5" />
+  <text x="500" y="86" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">03 · WORKSPACE GUI</text>
+
+  <rect x="498" y="98" width="202" height="58" rx="8" fill="#0F1A30" stroke="#1E3A5F" />
+  <circle cx="514" cy="117" r="4" fill="#38BDF8" />
+  <text x="526" y="121" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Scoped Cited Chat</text>
+  <text x="510" y="141" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Per-thread doc ticks · page/para refs</text>
+
+  <rect x="498" y="164" width="202" height="58" rx="8" fill="#0F1A30" stroke="#1E3A5F" />
+  <circle cx="514" cy="183" r="4" fill="#34D399" />
+  <text x="526" y="187" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">2D / 3D Decision Graph</text>
+  <text x="510" y="207" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Conflict flags · human approval gate</text>
+
+  <rect x="498" y="230" width="202" height="58" rx="8" fill="#0F1A30" stroke="#1E3A5F" />
+  <circle cx="514" cy="249" r="4" fill="#BAE6FD" />
+  <text x="526" y="253" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Discovery Canvas</text>
+  <text x="510" y="273" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Excalidraw boards + ELK auto-layout</text>
+
+  <rect x="498" y="296" width="202" height="58" rx="8" fill="#0F1A30" stroke="#1E3A5F" />
+  <circle cx="514" cy="315" r="4" fill="#A78BFA" />
+  <text x="526" y="319" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Deep Research</text>
+  <text x="510" y="339" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">LangGraph waves · caps &amp; resume</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="714" y1="215" x2="735" y2="215" stroke="#A78BFA" stroke-width="1.5" marker-end="url(#arrow-violet)" />
+
+  <!-- COLUMN 4: AGENT VAULT -->
+  <rect x="738" y="62" width="198" height="306" rx="12" fill="#0B1120" stroke="#A78BFA" stroke-opacity="0.55" />
+  <text x="754" y="86" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">04 · AGENT VAULT</text>
+
+  <rect x="752" y="98" width="170" height="148" rx="8" fill="#0F172A" stroke="#2E2650" />
+  <text x="764" y="118" fill="#DDD6FE" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">kc.vault.v1.zip</text>
+  <line x1="764" y1="126" x2="910" y2="126" stroke="#1E293B" />
+  <text x="764" y="144" fill="#CBD5E1" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">AGENTS.md</text>
+  <text x="764" y="162" fill="#CBD5E1" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">INDEX.md</text>
+  <text x="764" y="180" fill="#CBD5E1" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">IMPLEMENTATION_BRIEF</text>
+  <text x="764" y="198" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">graph/why/ &amp; what/</text>
+  <text x="764" y="216" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">canvas/*.md</text>
+  <text x="764" y="234" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10.5">vault.json</text>
+
+  <rect x="752" y="256" width="170" height="98" rx="8" fill="#0F172A" stroke="#2E2650" />
+  <text x="764" y="277" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">Coding Agents</text>
+  <text x="764" y="296" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Claude Code · Cursor</text>
+  <text x="764" y="313" fill="#CBD5E1" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11">Codex · Antigravity</text>
+  <text x="764" y="336" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">Re-import zip anytime</text>
+</svg>

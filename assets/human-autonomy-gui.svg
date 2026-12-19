@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="444" viewBox="0 0 960 444" fill="none" role="img" aria-label="Partial autonomy GUI between human and LLM: human controls scope and approvals while model proposes changes inside caps">
+  <defs>
+    <pattern id="dot-grid-2" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#334155" opacity="0.45" />
+    </pattern>
+    <linearGradient id="slider-grad" x1="64" y1="0" x2="896" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD" />
+      <stop offset="50%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#A78BFA" />
+    </linearGradient>
+    <marker id="arr-ice" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#BAE6FD" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#38BDF8" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 1.5L8.5 5L1 8.5" stroke="#A78BFA" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="443" rx="16" fill="#060913" stroke="#1E293B" />
+  <rect x="1" y="1" width="958" height="442" rx="15" fill="url(#dot-grid-2)" />
+
+  <!-- Top header -->
+  <text x="28" y="34" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600" letter-spacing="1.4">THE GUI BETWEEN HUMAN AND MODEL</text>
+  <text x="932" y="34" text-anchor="end" fill="#64748B" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11">Fast verification loop · Human holds the write lock</text>
+  <line x1="28" y1="46" x2="932" y2="46" stroke="#1E293B" />
+
+  <!-- LEFT: HUMAN -->
+  <rect x="24" y="62" width="224" height="256" rx="12" fill="#0B1120" stroke="#BAE6FD" stroke-opacity="0.5" />
+  <text x="40" y="86" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">HUMAN · HIGH CONTROL</text>
+
+  <rect x="38" y="100" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="119" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Sets source scope</text>
+  <text x="50" y="135" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Tick or untick docs per thread</text>
+
+  <rect x="38" y="152" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="171" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Owns graph writes</text>
+  <text x="50" y="187" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Approve or reject every proposal</text>
+
+  <rect x="38" y="204" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="223" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Edits boards directly</text>
+  <text x="50" y="239" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Move boxes, rewind any turn</text>
+
+  <rect x="38" y="256" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="50" y="275" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Sets hard budgets</text>
+  <text x="50" y="291" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Model tier, web search, USD caps</text>
+
+  <!-- ARROWS: HUMAN <-> GUI -->
+  <line x1="248" y1="162" x2="292" y2="162" stroke="#BAE6FD" stroke-width="1.5" marker-end="url(#arr-ice)" />
+  <text x="271" y="154" text-anchor="middle" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">steers</text>
+  <line x1="295" y1="224" x2="251" y2="224" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arr-cyan)" />
+  <text x="271" y="240" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">verifies</text>
+
+  <!-- CENTER: COSMOGRAPH GUI -->
+  <rect x="296" y="62" width="368" height="256" rx="12" fill="#0B1326" stroke="#38BDF8" stroke-width="1.5" />
+  <text x="314" y="86" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">COSMOGRAPH GUI · VERIFICATION SURFACE</text>
+
+  <!-- Mini Tile 1: Source Checklist -->
+  <rect x="312" y="100" width="162" height="96" rx="8" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="324" y="118" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">SOURCE SCOPE (2/3)</text>
+  <rect x="324" y="128" width="11" height="11" rx="2.5" fill="#0284C7" />
+  <path d="M326.5 133.5L328.5 135.5L332.5 131" stroke="#F8FAFC" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="342" y="137" fill="#E2E8F0" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">architecture.pdf</text>
+  <rect x="324" y="147" width="11" height="11" rx="2.5" fill="#0284C7" />
+  <path d="M326.5 152.5L328.5 154.5L332.5 150" stroke="#F8FAFC" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="342" y="156" fill="#E2E8F0" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">adr-storage.md</text>
+  <rect x="324" y="166" width="11" height="11" rx="2.5" fill="#0F172A" stroke="#475569" />
+  <text x="342" y="175" fill="#64748B" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">old-notes.docx</text>
+
+  <!-- Mini Tile 2: Proposal Approval Gate -->
+  <rect x="486" y="100" width="162" height="96" rx="8" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="498" y="118" fill="#FBBF24" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">PROPOSAL GATE</text>
+  <text x="498" y="137" fill="#E2E8F0" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10">D016 -&gt; Postgres 17</text>
+  <text x="498" y="152" fill="#94A3B8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">supersedes D015</text>
+  <rect x="498" y="164" width="64" height="20" rx="5" fill="#064E3B" stroke="#34D399" stroke-opacity="0.7" />
+  <text x="530" y="177" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5" font-weight="600">Approve</text>
+  <rect x="570" y="164" width="64" height="20" rx="5" fill="#3B1219" stroke="#FB7185" stroke-opacity="0.6" />
+  <text x="602" y="177" text-anchor="middle" fill="#FDA4AF" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">Reject</text>
+
+  <!-- Mini Tile 3: Page-level Citations -->
+  <rect x="312" y="206" width="162" height="96" rx="8" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="324" y="224" fill="#7DD3FC" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">VERIFIED CITATIONS</text>
+  <rect x="324" y="234" width="132" height="6" rx="3" fill="#334155" />
+  <rect x="324" y="246" width="104" height="6" rx="3" fill="#334155" />
+  <rect x="324" y="262" width="136" height="22" rx="5" fill="#082F49" stroke="#38BDF8" stroke-opacity="0.5" />
+  <text x="392" y="276" text-anchor="middle" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">[1] spec.pdf · p.12 ¶4</text>
+
+  <!-- Mini Tile 4: Live Graph + Canvas -->
+  <rect x="486" y="206" width="162" height="96" rx="8" fill="#0F172A" stroke="#1E3A5F" />
+  <text x="498" y="224" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">GRAPH + CANVAS</text>
+  <line x1="518" y1="274" x2="554" y2="244" stroke="#38BDF8" stroke-width="1.3" stroke-opacity="0.7" />
+  <line x1="554" y1="244" x2="612" y2="248" stroke="#38BDF8" stroke-width="1.3" stroke-opacity="0.7" />
+  <line x1="554" y1="244" x2="594" y2="282" stroke="#A78BFA" stroke-width="1.3" stroke-dasharray="3 2" />
+  <line x1="518" y1="274" x2="594" y2="282" stroke="#A78BFA" stroke-width="1.3" stroke-opacity="0.6" />
+  <circle cx="518" cy="274" r="5" fill="#38BDF8" />
+  <circle cx="554" cy="244" r="7" fill="#0B1120" stroke="#BAE6FD" stroke-width="1.8" />
+  <circle cx="612" cy="248" r="5.5" fill="#0B1120" stroke="#38BDF8" stroke-width="1.8" />
+  <circle cx="594" cy="282" r="6" fill="#0B1120" stroke="#A78BFA" stroke-width="1.8" />
+
+  <!-- ARROWS: GUI <-> MODEL -->
+  <line x1="664" y1="162" x2="708" y2="162" stroke="#38BDF8" stroke-width="1.5" marker-end="url(#arr-cyan)" />
+  <text x="688" y="154" text-anchor="middle" fill="#38BDF8" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">scoped</text>
+  <line x1="711" y1="224" x2="667" y2="224" stroke="#A78BFA" stroke-width="1.5" marker-end="url(#arr-violet)" />
+  <text x="688" y="240" text-anchor="middle" fill="#A78BFA" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="9.5">drafts</text>
+
+  <!-- RIGHT: LLM / AGENTS -->
+  <rect x="712" y="62" width="224" height="256" rx="12" fill="#0B1120" stroke="#A78BFA" stroke-opacity="0.5" />
+  <text x="728" y="86" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="11" font-weight="600">LLM · BOUNDED AUTONOMY</text>
+
+  <rect x="726" y="100" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="738" y="119" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Reads only allowed files</text>
+  <text x="738" y="135" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Unticked docs stay invisible</text>
+
+  <rect x="726" y="152" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="738" y="171" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Never auto-writes truth</text>
+  <text x="738" y="187" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Flags conflicts as proposals</text>
+
+  <rect x="726" y="204" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="738" y="223" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Co-draws canvas flows</text>
+  <text x="738" y="239" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Patches board via ELK layout</text>
+
+  <rect x="726" y="256" width="196" height="44" rx="7" fill="#0F172A" stroke="#1E293B" />
+  <text x="738" y="275" fill="#F1F5F9" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Capped research waves</text>
+  <text x="738" y="291" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Checkpointed &amp; stoppable</text>
+
+  <!-- BOTTOM: AUTONOMY SLIDER -->
+  <rect x="24" y="334" width="912" height="86" rx="12" fill="#0B1120" stroke="#1E293B" />
+  <text x="44" y="356" fill="#BAE6FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">AUTONOMY SLIDER · MORE HUMAN CONTROL</text>
+  <text x="916" y="356" text-anchor="end" fill="#C4B5FD" font-family="ui-monospace, 'Cascadia Code', Menlo, Consolas, monospace" font-size="10" font-weight="600">MORE AGENT WORK (CAPPED)</text>
+
+  <line x1="64" y1="378" x2="896" y2="378" stroke="url(#slider-grad)" stroke-width="3" stroke-linecap="round" />
+
+  <!-- Stop 1 -->
+  <circle cx="130" cy="378" r="6" fill="#060913" stroke="#BAE6FD" stroke-width="2.5" />
+  <text x="130" y="403" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Cited Q&amp;A</text>
+
+  <!-- Stop 2 -->
+  <circle cx="360" cy="378" r="6" fill="#060913" stroke="#7DD3FC" stroke-width="2.5" />
+  <text x="360" y="403" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Canvas Co-Sketch</text>
+
+  <!-- Stop 3 -->
+  <circle cx="590" cy="378" r="6" fill="#060913" stroke="#38BDF8" stroke-width="2.5" />
+  <text x="590" y="403" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Graph Proposals</text>
+
+  <!-- Stop 4 -->
+  <circle cx="820" cy="378" r="6" fill="#060913" stroke="#A78BFA" stroke-width="2.5" />
+  <text x="820" y="403" text-anchor="middle" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600">Deep Research</text>
+</svg>
