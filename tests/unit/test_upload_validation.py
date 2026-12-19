@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 import main
 from main import app
 from src.kc.core.auth import get_current_user
+from src.kc.core.cache import project_tag, read_response_cache
 from src.kc.core.db import get_session
 from src.kc.modules.ingestion.parsers.types import MAX_FILE_SIZE
 from src.kc.modules.usage import budget
@@ -17,6 +18,7 @@ class FakeUploadSession:
         self.calls: list[tuple[str, dict]] = []
         self.existing_doc_uuid: str | None = None
         self.usage_rows: dict[tuple[str, str, str], int] = {}
+        self.commit_count: int = 0
 
     async def __aenter__(self):
         return self
@@ -86,7 +88,7 @@ class FakeUploadSession:
         return _Res(None)
 
     async def commit(self):
-        pass
+        self.commit_count += 1
 
     async def rollback(self):
         pass
@@ -193,3 +195,50 @@ def test_upload_consumes_doc_upload_and_blocks_on_global_limit(monkeypatch, _ove
     assert second.status_code == 503
     assert second.headers.get("X-KC-Shutdown") == "daily-limit"
     assert second.json()["detail"]["code"] == "APP_DAILY_LIMIT_REACHED"
+
+
+def test_upload_invalidates_project_cache_and_coalesces_commits(_override_deps) -> None:
+    read_response_cache.set(
+        f"documents:{TEST_PROJECT_UUID}",
+        [{"doc_uuid": "stale-doc", "status": "ready"}],
+        ttl=20.0,
+        tags=(project_tag(TEST_PROJECT_UUID),),
+    )
+    resp = upload("fresh.txt", b"hello cache", "text/plain")
+    assert resp.status_code == 200
+    hit, _ = read_response_cache.get(f"documents:{TEST_PROJECT_UUID}")
+    assert hit is False
+    assert _override_deps.commit_count == 2
+
+
+def test_duplicate_upload_skips_quota_and_storage(monkeypatch, _override_deps) -> None:
+    _override_deps.existing_doc_uuid = "existing-doc-999"
+    storage_called = False
+
+    async def _fail_upload(*_a, **_kw):
+        nonlocal storage_called
+        storage_called = True
+        raise AssertionError("upload_file must not run for duplicate uploads")
+
+    monkeypatch.setattr(main, "upload_file", _fail_upload)
+    resp = upload("dup.pdf", CONTENT[".pdf"], MIME[".pdf"])
+    assert resp.status_code == 200
+    assert resp.json()["duplicate"] is True
+    assert storage_called is False
+    assert _override_deps.usage_rows == {}
+
+
+def test_storage_failure_refunds_quota_and_marks_failed(monkeypatch, _override_deps) -> None:
+    async def _boom(*_a, **_kw):
+        raise RuntimeError("s3 down")
+
+    monkeypatch.setattr(main, "upload_file", _boom)
+    resp = upload("fail.txt", b"hello", "text/plain")
+    assert resp.status_code == 502
+    assert any("UPDATE documents SET status = 'failed'" in sql for sql, _ in _override_deps.calls)
+    assert not any("INSERT INTO jobs" in sql for sql, _ in _override_deps.calls)
+
+
+def test_list_project_documents_uses_short_ttl_for_uploaded_and_pending() -> None:
+    assert "uploaded" in main._IN_PROGRESS_DOC_STATUSES
+    assert "pending" in main._IN_PROGRESS_DOC_STATUSES

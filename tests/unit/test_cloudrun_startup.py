@@ -1,6 +1,7 @@
 """Regression tests for Cloud Run port-8080 startup and Supabase DATABASE_URL handling."""
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -198,4 +199,40 @@ async def test_get_current_user_relinks_verified_email_on_users_email_key_confli
     row3 = await auth_mod.get_current_user(creds=dev_creds, session=sess3)
     assert row3["user_uuid"] == "u-123"
     assert sess3.relink_params is not None and sess3.relink_params["can_relink"] is True
+
+
+@pytest.mark.asyncio
+async def test_lifespan_spawns_ingest_workers_when_run_ingest_workers_in_api_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import main
+    from src.kc.worker import runner as runner_mod
+
+    started: list[tuple[str, tuple[str, ...] | None, bool]] = []
+
+    async def _fake_run_worker(
+        worker_id,
+        exit_when_empty=False,
+        stop=None,
+        *,
+        job_types=None,
+        wakeup_event=None,
+        warm_embedder_on_start=False,
+    ):
+        started.append((worker_id, job_types, warm_embedder_on_start))
+        await asyncio.sleep(10)
+
+    async def _noop() -> None:
+        return None
+
+    monkeypatch.setattr(main.settings, "run_local_workers", False)
+    monkeypatch.setattr(main.settings, "run_ingest_workers_in_api", True)
+    monkeypatch.setattr(main.settings, "ingest_worker_concurrency", 2)
+    monkeypatch.setattr(runner_mod, "run_worker", _fake_run_worker)
+    monkeypatch.setattr(main, "engine", SimpleNamespace(dispose=_noop))
+
+    async with main.lifespan(main.app):
+        await asyncio.sleep(0.02)
+        assert len(started) == 2
+        assert all(jt == ("ingest",) and warm for _, jt, warm in started)
 
