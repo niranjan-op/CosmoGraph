@@ -1,5 +1,8 @@
 import asyncio
 import io
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -11,6 +14,80 @@ from fastapi import UploadFile
 from src.kc.core.config import settings
 
 LOCAL_STORAGE_ROOT = Path(".local_storage")
+UPLOAD_HANDOFF_MAX_BYTES = 32 * 1024 * 1024
+UPLOAD_HANDOFF_TTL_SECONDS = 180.0
+
+
+class _UploadByteHandoff:
+    """Bounded, single-consume in-process TTL cache for freshly uploaded document bytes."""
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = UPLOAD_HANDOFF_MAX_BYTES,
+        ttl_seconds: float = UPLOAD_HANDOFF_TTL_SECONDS,
+    ) -> None:
+        self._max_bytes = max(1, int(max_bytes))
+        self._ttl_seconds = float(ttl_seconds)
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+        self._total_bytes = 0
+
+    def _evict_expired_locked(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._entries.items() if now >= exp]
+        for k in expired:
+            _, blob = self._entries.pop(k)
+            self._total_bytes -= len(blob)
+
+    def stash(self, path: str, data: bytes) -> None:
+        size = len(data)
+        if not path or size == 0 or size > self._max_bytes:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired_locked(now)
+            prev = self._entries.pop(path, None)
+            if prev is not None:
+                self._total_bytes -= len(prev[1])
+            while self._entries and (self._total_bytes + size) > self._max_bytes:
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self._total_bytes -= len(evicted)
+            self._entries[path] = (now + self._ttl_seconds, data)
+            self._total_bytes += size
+
+    def take(self, path: str) -> bytes | None:
+        if not path:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.pop(path, None)
+            if entry is None:
+                return None
+            exp, blob = entry
+            self._total_bytes -= len(blob)
+            if now >= exp:
+                return None
+            return blob
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+
+_upload_handoff = _UploadByteHandoff()
+
+
+def stash_upload_bytes(path: str, data: bytes) -> None:
+    _upload_handoff.stash(path, data)
+
+
+def take_cached_upload_bytes(path: str) -> bytes | None:
+    return _upload_handoff.take(path)
+
+
+def clear_upload_byte_cache() -> None:
+    _upload_handoff.clear()
 
 _s3_client = None
 _BUCKET_READY = False
@@ -129,9 +206,18 @@ async def download_file(path: str) -> bytes:
     return await asyncio.to_thread(_download_sync, path)
 
 
+def _upload_bytes_sync(data: bytes, content_type: str | None, path: str) -> None:
+    _upload_sync(io.BytesIO(data), content_type, path)
+
+
 async def upload_file(file: UploadFile, path: str):
-    await asyncio.to_thread(_upload_sync, file.file, file.content_type, path)
+    await file.seek(0)
+    data = await file.read()
+    await file.seek(0)
+    await asyncio.to_thread(_upload_bytes_sync, data, file.content_type, path)
+    stash_upload_bytes(path, data)
 
 
 async def upload_bytes(data: bytes, content_type: str, path: str) -> None:
-    await asyncio.to_thread(_upload_sync, io.BytesIO(data), content_type, path)
+    await asyncio.to_thread(_upload_bytes_sync, data, content_type, path)
+    stash_upload_bytes(path, data)
