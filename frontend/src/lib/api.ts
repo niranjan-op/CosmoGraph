@@ -3,6 +3,7 @@ import { getFirebaseAuth } from './firebase'
 import {
   fetchDedupedQuery,
   invalidateCachesForMutationUrl,
+  invalidateQueryTag,
 } from './queryCache'
 import type {
   CanvasBoardRecord,
@@ -1540,12 +1541,16 @@ export async function uploadDocumentApi(
     },
     body: form,
   })
-  return readApiResponse<UploadResponse>(res, 'Upload failed')
+  const payload = await readApiResponse<UploadResponse>(res, 'Upload failed')
+  invalidateQueryTag(`project:${projectUuid}`)
+  invalidateQueryTag('global:projects')
+  return payload
 }
 
 export async function fetchProjectDocumentsApi(
   idToken: string,
   projectUuid: string,
+  opts?: { forceRefresh?: boolean },
 ): Promise<ProjectDocumentRecord[]> {
   return fetchDedupedQuery(
     `q:documents:${projectUuid}`,
@@ -1553,7 +1558,12 @@ export async function fetchProjectDocumentsApi(
       const res = await apiFetch(`${API_BASE_URL}/projects/${projectUuid}/documents`, idToken)
       return readApiResponse<ProjectDocumentRecord[]>(res, 'Failed to load documents')
     },
-    { staleMs: 20_000, maxAgeMs: 3 * 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+    {
+      staleMs: 20_000,
+      maxAgeMs: 3 * 60_000,
+      allowFreshHit: !opts?.forceRefresh,
+      tags: [`project:${projectUuid}`],
+    },
   )
 }
 
@@ -1624,6 +1634,7 @@ export async function fetchProjectJobsApi(
   idToken: string,
   projectUuid: string,
   activeOnly = true,
+  opts?: { forceRefresh?: boolean },
 ): Promise<JobStatusRecord[]> {
   return fetchDedupedQuery(
     projectJobsQueryKey(projectUuid, activeOnly),
@@ -1634,7 +1645,12 @@ export async function fetchProjectJobsApi(
       )
       return readApiResponse<JobStatusRecord[]>(res, 'Failed to load project jobs')
     },
-    { staleMs: 8_000, maxAgeMs: 60_000, allowFreshHit: true, tags: [`project:${projectUuid}`] },
+    {
+      staleMs: 8_000,
+      maxAgeMs: 60_000,
+      allowFreshHit: !opts?.forceRefresh,
+      tags: [`project:${projectUuid}`],
+    },
   )
 }
 
@@ -1909,6 +1925,8 @@ async function consumeChatSseResponse(
   res: Response,
   onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
   onInit?: (init: StreamMessageInitEvent) => void,
+  onTokenDelta?: (delta: string) => void,
+  onTokenReset?: () => void,
 ): Promise<ConversationMessageTurnResponse> {
   if (!res.ok || !res.body) {
     return readApiResponse<ConversationMessageTurnResponse>(res, 'Failed to send message')
@@ -1937,6 +1955,13 @@ async function consumeChatSseResponse(
       onInit?.(parsed as StreamMessageInitEvent)
     } else if (eventName === 'trace') {
       onTraceStep?.(parsed as ConversationTraceStepApiRecord)
+    } else if (eventName === 'token') {
+      const delta = (parsed as { delta?: string } | null)?.delta
+      if (typeof delta === 'string' && delta) {
+        onTokenDelta?.(delta)
+      }
+    } else if (eventName === 'token_reset') {
+      onTokenReset?.()
     } else if (eventName === 'done') {
       finalPayload = parsed as ConversationMessageTurnResponse
     } else if (eventName === 'cancelled') {
@@ -2033,6 +2058,8 @@ export async function sendConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
+    onTokenDelta?: (delta: string) => void
+    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const captured = { messageUuid: null as string | null }
@@ -2075,7 +2102,13 @@ export async function sendConversationMessageStreamApi(
       },
     )
 
-    return await consumeChatSseResponse(res, onTraceStep, handleInit)
+    return await consumeChatSseResponse(
+      res,
+      onTraceStep,
+      handleInit,
+      options?.onTokenDelta,
+      options?.onTokenReset,
+    )
   } catch (err) {
     const resumeMsgId = captured.messageUuid
     if (!resumeMsgId || !isResumableStreamDropError(err)) {
@@ -2085,13 +2118,19 @@ export async function sendConversationMessageStreamApi(
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       await sleepWithAbort(Math.min(2000, 500 * attempt), options?.signal)
       try {
+        options?.onTokenReset?.()
         return await resumeConversationMessageStreamApi(
           idToken,
           projectUuid,
           convoUuid,
           resumeMsgId,
           onTraceStep,
-          { signal: options?.signal, onInit: handleInit },
+          {
+            signal: options?.signal,
+            onInit: handleInit,
+            onTokenDelta: options?.onTokenDelta,
+            onTokenReset: options?.onTokenReset,
+          },
         )
       } catch (resumeErr) {
         if (!isResumableStreamDropError(resumeErr)) {
@@ -2113,6 +2152,8 @@ export async function resumeConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
+    onTokenDelta?: (delta: string) => void
+    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const res = await apiFetch(
@@ -2125,7 +2166,13 @@ export async function resumeConversationMessageStreamApi(
       retryNetwork: true,
     },
   )
-  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
+  return consumeChatSseResponse(
+    res,
+    onTraceStep,
+    options?.onInit,
+    options?.onTokenDelta,
+    options?.onTokenReset,
+  )
 }
 
 export async function cancelConversationMessageApi(

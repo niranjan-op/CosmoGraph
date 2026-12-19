@@ -1071,26 +1071,43 @@ export async function enqueueWorkspaceDocuments(
     return { uploaded: [], errors: [] }
   }
 
-  // Enqueue every file onto the Postgres job queue immediately so a page refresh never drops remaining files.
+  // Enqueue every file onto the Postgres job queue concurrently (bounded) so a page refresh never drops remaining files.
   const uploadedIds = new Set<string>()
-  for (let i = 0; i < validFiles.length; i += 1) {
-    const file = validFiles[i]
-    onProgress?.(
-      validFiles.length > 1
-        ? `Uploading ${file.name} (${i + 1}/${validFiles.length}) to background queue...`
-        : `Uploading ${file.name} to background queue...`,
-    )
-    try {
-      const res = await uploadDocumentApi(token, projectUuid, file, true)
-      uploadedIds.add(res.doc_uuid)
-    } catch (err) {
-      errors.push(
-        err instanceof Error ? `${file.name}: ${err.message}` : `Failed to upload ${file.name}.`,
-      )
+  const MAX_CONCURRENT_UPLOADS = 3
+  let completedCount = 0
+  let nextIndex = 0
+
+  onProgress?.(
+    validFiles.length > 1
+      ? `Uploading ${validFiles.length} files to background queue...`
+      : `Uploading ${validFiles[0].name} to background queue...`,
+  )
+
+  const runUploadWorker = async (): Promise<void> => {
+    while (nextIndex < validFiles.length) {
+      const idx = nextIndex
+      nextIndex += 1
+      const file = validFiles[idx]
+      try {
+        const res = await uploadDocumentApi(token, projectUuid, file, true)
+        uploadedIds.add(res.doc_uuid)
+      } catch (err) {
+        errors.push(
+          err instanceof Error ? `${file.name}: ${err.message}` : `Failed to upload ${file.name}.`,
+        )
+      } finally {
+        completedCount += 1
+        if (validFiles.length > 1 && completedCount < validFiles.length) {
+          onProgress?.(`Queued ${completedCount}/${validFiles.length} files...`)
+        }
+      }
     }
   }
 
-  const docs = await fetchProjectDocumentsApi(token, projectUuid)
+  const workerCount = Math.min(MAX_CONCURRENT_UPLOADS, validFiles.length)
+  await Promise.all(Array.from({ length: workerCount }, () => runUploadWorker()))
+
+  const docs = await fetchProjectDocumentsApi(token, projectUuid, { forceRefresh: true })
   const uploaded = docs
     .filter((d) => uploadedIds.has(d.doc_uuid))
     .map(mapApiDocumentToWorkspace)
@@ -1817,6 +1834,8 @@ export async function queryWorkspaceAgent(params: {
     research_run_uuid?: string | null
   }) => void
   onTraceUpdate?: (steps: MessageTraceStep[]) => void
+  onTokenDelta?: (delta: string) => void
+  onTokenReset?: () => void
   onResearchRunUpdate?: (run: ResearchRun) => void
 }): Promise<{
   content: string
@@ -1857,6 +1876,8 @@ export async function queryWorkspaceAgent(params: {
     signal,
     onInit,
     onTraceUpdate,
+    onTokenDelta,
+    onTokenReset,
     onResearchRunUpdate,
   } = params
 
@@ -1991,6 +2012,8 @@ export async function queryWorkspaceAgent(params: {
               message_uuid: init.message_uuid,
               human_message_uuid: init.human_message_uuid,
             }),
+          onTokenDelta,
+          onTokenReset,
         },
       )
     } catch (streamErr) {

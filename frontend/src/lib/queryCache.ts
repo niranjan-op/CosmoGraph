@@ -132,17 +132,20 @@ export function clearAllQueryCaches(): void {
 
 const PROJECT_UUID_RE =
   /\/projects\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/
+const PROJECT_UUID_QUERY_RE =
+  /[?&]project_uuid=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/
 
 /**
  * Automatically invalidate relevant cached GET queries after any mutating HTTP call.
  */
 export function invalidateCachesForMutationUrl(url: string): void {
-  const m = PROJECT_UUID_RE.exec(url)
+  const m = PROJECT_UUID_RE.exec(url) ?? PROJECT_UUID_QUERY_RE.exec(url)
   if (m) {
     invalidateQueryTag(`project:${m[1]}`)
   }
   if (
     url.includes('/projects') ||
+    url.includes('/upload') ||
     url.includes('/boards') ||
     url.includes('/canvas') ||
     url.includes('/invites') ||
