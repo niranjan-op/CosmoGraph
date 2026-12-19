@@ -3,10 +3,74 @@ import json
 from typing import Any, Literal
 
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal
+
+INGEST_JOB_TYPES: tuple[str, ...] = ("ingest",)
+BACKGROUND_JOB_TYPES: tuple[str, ...] = (
+    "graph_sync",
+    "project_summary",
+    "artifact",
+    "research",
+    "vault_export",
+    "vault_import",
+    "graph_garden",
+)
+
+_LANE_WAKEUPS: dict[str, set[asyncio.Event]] = {
+    "ingest": set(),
+    "background": set(),
+}
+
+
+def lane_for_job_type(job_type: str) -> str:
+    return "ingest" if job_type in INGEST_JOB_TYPES else "background"
+
+
+def register_lane_wakeup(lane: str, event: asyncio.Event) -> None:
+    _LANE_WAKEUPS.setdefault(lane, set()).add(event)
+
+
+def unregister_lane_wakeup(lane: str, event: asyncio.Event) -> None:
+    bucket = _LANE_WAKEUPS.get(lane)
+    if bucket is not None:
+        bucket.discard(event)
+
+
+def notify_job_enqueued(job_type: str) -> None:
+    """Wake in-process worker tasks listening on the matching priority lane."""
+    lane = lane_for_job_type(job_type)
+    for ev in list(_LANE_WAKEUPS.get(lane, ())):
+        ev.set()
+
+
+def is_transaction_pooler_url(database_url: str) -> bool:
+    raw = (database_url or "").strip()
+    if not raw:
+        return False
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://") :]
+    url = make_url(raw)
+    host = (url.host or "").lower()
+    return bool(url.query.get("pgbouncer")) or host.endswith(".pooler.supabase.com") or url.port == 6543
+
+
+async def emit_pg_job_notify(session: AsyncSession, job_type: str) -> None:
+    """Best-effort Postgres NOTIFY inside the enqueue transaction for cross-process VM daemon workers."""
+    if not isinstance(session, AsyncSession):
+        return
+    if is_transaction_pooler_url(settings.database_url):
+        return
+    try:
+        await session.execute(
+            text("SELECT pg_notify('kc_jobs', :lane)"),
+            {"lane": lane_for_job_type(job_type)},
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class JobCancelledError(RuntimeError):
@@ -50,11 +114,12 @@ class TaskRegistry:
             await asyncio.gather(*active, return_exceptions=True)
 
 
-async def claim(worker_id: str):
+async def claim(worker_id: str, *, job_types: tuple[str, ...] | None = None):
     # Lease must outlast a full ingest (cloud parsing + graph extraction on large PDFs); otherwise a
     # sibling worker's reap() requeues a still-running job and it gets processed twice.
     async with SessionLocal() as session:
-        row = (await session.execute(text("""
+        if job_types:
+            sql = """
               UPDATE jobs
               SET status = 'running', locked_by = :w,
                   locked_until = now() + make_interval(secs => :lease),
@@ -63,12 +128,36 @@ async def claim(worker_id: str):
               WHERE job_id = (
                   SELECT job_id FROM jobs
                   WHERE status = 'queued' AND cancel_requested = false AND run_after <= now()
+                    AND type = ANY(:types)
                   ORDER BY run_after
                   LIMIT 1
                   FOR UPDATE SKIP LOCKED
               )
               RETURNING job_id, project_uuid, user_uuid, doc_uuid, type, payload, attempts, max_attempts
-          """), {"w": worker_id, "lease": settings.worker_lease_seconds})).mappings().first()
+            """
+            params: dict[str, Any] = {
+                "w": worker_id,
+                "lease": settings.worker_lease_seconds,
+                "types": list(job_types),
+            }
+        else:
+            sql = """
+              UPDATE jobs
+              SET status = 'running', locked_by = :w,
+                  locked_until = now() + make_interval(secs => :lease),
+                  attempts = attempts + 1,
+                  started_at = coalesce(started_at, now())
+              WHERE job_id = (
+                  SELECT job_id FROM jobs
+                  WHERE status = 'queued' AND cancel_requested = false AND run_after <= now()
+                  ORDER BY CASE WHEN type = 'ingest' THEN 0 ELSE 1 END, run_after
+                  LIMIT 1
+                  FOR UPDATE SKIP LOCKED
+              )
+              RETURNING job_id, project_uuid, user_uuid, doc_uuid, type, payload, attempts, max_attempts
+            """
+            params = {"w": worker_id, "lease": settings.worker_lease_seconds}
+        row = (await session.execute(text(sql), params)).mappings().first()
         await session.commit()
         return row          # None when the queue is empty
 
@@ -121,6 +210,28 @@ async def set_job_stage(job_id, stage: str) -> None:
             {"j": job_id, "st": stage[:120]},
         )
         await session.commit()
+
+
+async def set_job_stage_and_check_cancel(job_id, stage: str) -> bool:
+    """Update `jobs.stage` and return True if cancellation was requested, in a single DB round-trip."""
+    if not job_id:
+        return False
+    async with SessionLocal() as session:
+        flag = (
+            await session.execute(
+                text(
+                    """
+                    UPDATE jobs
+                    SET stage = :st
+                    WHERE job_id = :j
+                    RETURNING cancel_requested OR status = 'cancelled'
+                    """
+                ),
+                {"j": job_id, "st": stage[:120]},
+            )
+        ).scalar_one_or_none()
+        await session.commit()
+        return bool(flag)
 
 
 async def mark_cancelled(job_id, error: str = "Cancelled by user") -> None:
