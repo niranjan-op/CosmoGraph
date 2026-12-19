@@ -457,6 +457,10 @@ class CreateCanvasSessionRequest(BaseModel):
     carry_over_from_convo_uuid: str | None = None
 
 
+class RenameCanvasSessionRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
 class CreateCanvasThreadRequest(BaseModel):
     session_uuid: str | None = None
     board_uuid: str | None = None

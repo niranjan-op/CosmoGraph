@@ -182,7 +182,7 @@ class Settings(DbSettings):
     run_ingest_workers_in_api: bool = False
     worker_concurrency: int = 1
     ingest_worker_concurrency: int = 2
-    worker_lease_seconds: int = 900
+    worker_lease_seconds: int = 180
     # How often a running job renews its lease and checks `cancel_requested` (also the Stop latency).
     worker_heartbeat_seconds: int = 15
 

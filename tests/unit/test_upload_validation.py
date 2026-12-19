@@ -242,3 +242,13 @@ def test_storage_failure_refunds_quota_and_marks_failed(monkeypatch, _override_d
 def test_list_project_documents_uses_short_ttl_for_uploaded_and_pending() -> None:
     assert "uploaded" in main._IN_PROGRESS_DOC_STATUSES
     assert "pending" in main._IN_PROGRESS_DOC_STATUSES
+
+
+def test_upload_requeues_cancelled_or_succeeded_job_and_resets_cancel_requested(_override_deps) -> None:
+    resp = upload("reupload.txt", b"reupload body", "text/plain")
+    assert resp.status_code == 200
+    job_inserts = [sql for sql, _ in _override_deps.calls if "INSERT INTO jobs" in sql]
+    assert job_inserts
+    sql = job_inserts[-1]
+    assert "'cancelled'" in sql and "'succeeded'" in sql
+    assert "cancel_requested = false" in sql

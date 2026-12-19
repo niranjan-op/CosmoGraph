@@ -22,6 +22,10 @@ class RateLimiter:
         cutoff = now - self.window_seconds
         key = str(user_uuid)
         with self._lock:
+            if len(self._events) > 512:
+                stale_keys = [k for k, dq in self._events.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    self._events.pop(k, None)
             q = self._events.get(key)
             if q is None:
                 q = deque()

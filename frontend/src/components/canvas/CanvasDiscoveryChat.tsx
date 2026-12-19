@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react'
+import { Link } from 'react-router'
 import {
   ArrowUpIcon,
   CheckCircle2Icon,
@@ -18,6 +19,7 @@ import {
   NotebookTextIcon,
   PanelRightCloseIcon,
   PaperclipIcon,
+  PencilIcon,
   QuoteIcon,
   RefreshCwIcon,
   RotateCcwIcon,
@@ -61,6 +63,7 @@ import {
   DialogTitle,
 } from '../ui/dialog'
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '../ui/field'
+import { Input } from '../ui/input'
 import { Textarea } from '../ui/textarea'
 import {
   DropdownMenu,
@@ -123,6 +126,7 @@ import type {
 } from './types'
 
 export interface CanvasDiscoveryChatProps {
+  projectId?: string | null
   theme: 'light' | 'dark'
   phase: CanvasPhase
   messages: CanvasMessageRecord[]
@@ -189,6 +193,7 @@ export interface CanvasDiscoveryChatProps {
   creatingThread?: boolean
   onSelectThread?: (thread: CanvasThreadSummary) => void
   onCreateThread?: (opts?: { boardUuid?: string | null }) => void
+  onRenameThread?: (convoUuid: string, title: string) => Promise<void>
   onDeleteThread?: (convoUuid: string) => void
   rewinding?: boolean
   rewindNotice?: string | null
@@ -202,6 +207,7 @@ export interface CanvasDiscoveryChatProps {
 }
 
 export function CanvasDiscoveryChat({
+  projectId = null,
   theme,
   phase,
   messages,
@@ -265,6 +271,7 @@ export function CanvasDiscoveryChat({
   creatingThread = false,
   onSelectThread,
   onCreateThread,
+  onRenameThread,
   onDeleteThread,
   rewinding = false,
   rewindNotice = null,
@@ -283,6 +290,12 @@ export function CanvasDiscoveryChat({
   const [userNotesDraft, setUserNotesDraft] = useState('')
   const [boardMemoryDraft, setBoardMemoryDraft] = useState('')
   const [savingBoardMemory, setSavingBoardMemory] = useState(false)
+  const [renameThreadTarget, setRenameThreadTarget] = useState<{
+    convoUuid: string
+    title: string
+  } | null>(null)
+  const [renameThreadDraft, setRenameThreadDraft] = useState('')
+  const [renamingThread, setRenamingThread] = useState(false)
   const [rewindCandidate, setRewindCandidate] = useState<{
     messageUuid: string
     preview: string
@@ -596,6 +609,37 @@ export function CanvasDiscoveryChat({
                     </DropdownMenuGroup>
                   </>
                 )}
+                {(onRenameThread && activeConvoUuid) || projectId ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuGroup>
+                      {onRenameThread && activeConvoUuid && (
+                        <DropdownMenuItem
+                          data-testid="kc-canvas-menu-rename-thread"
+                          onClick={() => {
+                            setRenameThreadTarget({
+                              convoUuid: activeConvoUuid,
+                              title: displayedThreadTitle,
+                            })
+                            setRenameThreadDraft(displayedThreadTitle)
+                          }}
+                          className="gap-2 text-xs"
+                        >
+                          <PencilIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                          <span>Rename current chat…</span>
+                        </DropdownMenuItem>
+                      )}
+                      {projectId && (
+                        <DropdownMenuItem asChild className="gap-2 text-xs">
+                          <Link to={`/projects/${projectId}/boards?tab=chats`}>
+                            <MessageSquareIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
+                            <span>View all canvas chats</span>
+                          </Link>
+                        </DropdownMenuItem>
+                      )}
+                    </DropdownMenuGroup>
+                  </>
+                ) : null}
                 {onDeleteThread && activeConvoUuid && threads.length > 1 && (
                   <>
                     <DropdownMenuSeparator />
@@ -615,6 +659,27 @@ export function CanvasDiscoveryChat({
             </DropdownMenu>
 
             <div className="flex shrink-0 items-center gap-0.5">
+              {onRenameThread && activeConvoUuid && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  disabled={sending || creatingThread}
+                  onClick={() => {
+                    setRenameThreadTarget({
+                      convoUuid: activeConvoUuid,
+                      title: displayedThreadTitle,
+                    })
+                    setRenameThreadDraft(displayedThreadTitle)
+                  }}
+                  data-testid="kc-canvas-rename-thread-btn"
+                  aria-label={`Rename chat "${displayedThreadTitle}"`}
+                  title="Rename chat"
+                  className="size-7 text-muted-foreground hover:text-foreground"
+                >
+                  <PencilIcon className="size-3.5" aria-hidden="true" />
+                </Button>
+              )}
               {onSaveBoardMemory && activeBoardUuid && (
                 <Button
                   type="button"
@@ -771,6 +836,70 @@ export function CanvasDiscoveryChat({
                     </>
                   ) : (
                     <span>Save Board Memory</span>
+                  )}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog
+          open={Boolean(renameThreadTarget)}
+          onOpenChange={(open) => !open && setRenameThreadTarget(null)}
+        >
+          <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>Rename Canvas Chat</DialogTitle>
+              <DialogDescription>
+                Give this chat thread a clear title. Your Canvas and board names stay unchanged.
+              </DialogDescription>
+            </DialogHeader>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (!onRenameThread || !renameThreadTarget) return
+                const clean = renameThreadDraft.trim()
+                if (!clean) return
+                setRenamingThread(true)
+                void onRenameThread(renameThreadTarget.convoUuid, clean)
+                  .then(() => setRenameThreadTarget(null))
+                  .finally(() => setRenamingThread(false))
+              }}
+              className="flex flex-col gap-4"
+            >
+              <Field>
+                <FieldLabel htmlFor="kc-rename-canvas-thread-input">Chat Title</FieldLabel>
+                <Input
+                  id="kc-rename-canvas-thread-input"
+                  value={renameThreadDraft}
+                  onChange={(e) => setRenameThreadDraft(e.target.value)}
+                  placeholder="e.g. Offline Sync Conflict Resolution"
+                  autoFocus
+                  required
+                  maxLength={120}
+                />
+              </Field>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setRenameThreadTarget(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={renamingThread || !renameThreadDraft.trim()}
+                >
+                  {renamingThread ? (
+                    <>
+                      <Spinner data-icon="inline-start" />
+                      <span>Saving…</span>
+                    </>
+                  ) : (
+                    <span>Save Title</span>
                   )}
                 </Button>
               </DialogFooter>

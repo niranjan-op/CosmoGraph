@@ -1366,7 +1366,7 @@ async def run_single_pass_discovery_llm(
 
         emitted_any_reply = False
 
-        async def _stream_once(target_model: Any) -> tuple[str, int, int, bool]:
+        async def _stream_once(target_model: Any, target_messages: list[Any]) -> tuple[str, int, int, bool]:
             nonlocal emitted_any_reply
             local_parts: list[str] = []
             local_in = 0
@@ -1376,7 +1376,7 @@ async def run_single_pass_discovery_llm(
             sem = _get_llm_semaphore()
             async with sem:
                 try:
-                    stream_iter = target_model.astream(messages).__aiter__()
+                    stream_iter = target_model.astream(target_messages).__aiter__()
                     while True:
                         try:
                             chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=90.0)
@@ -1439,9 +1439,13 @@ async def run_single_pass_discovery_llm(
         last_stream_exc: Exception | None = None
         raw_text, in_tok, out_tok, streamed_live = "", 0, 0, False
         current_stream_model = active_model
+        current_stream_messages: list[Any] = list(messages)
         for stream_attempt in range(1, 4):
             try:
-                raw_text, in_tok, out_tok, streamed_live = await _stream_once(current_stream_model)
+                raw_text, in_tok, out_tok, streamed_live = await _stream_once(
+                    current_stream_model,
+                    current_stream_messages,
+                )
                 last_stream_exc = None
                 break
             except Exception as exc:
@@ -1451,22 +1455,89 @@ async def run_single_pass_discovery_llm(
                 ):
                     logger.warning("Provider rejected json_object response_format; retrying unbound: %s", exc)
                     current_stream_model = chat_model
-                    raw_text, in_tok, out_tok, streamed_live = await _stream_once(chat_model)
+                    raw_text, in_tok, out_tok, streamed_live = await _stream_once(
+                        chat_model,
+                        current_stream_messages,
+                    )
                     last_stream_exc = None
                     break
                 is_retryable = isinstance(exc, _transient_stream_errors) or _is_transient_llm_error(exc)
                 if emitted_any_reply or not is_retryable or stream_attempt >= 3:
                     raise
-                # Some OpenRouter :free backends return 503 when json_object + streaming is requested;
-                # drop json_object binding on retry so any healthy fallback provider can answer cleanly.
+                # Some OpenRouter :free backends return 503 when json_object + streaming is requested,
+                # when upstream vision safety screening is down on multimodal inputs, or when a heavier
+                # tier is overloaded. Drop json_object on retry, strip image_url parts if vision fails
+                # with 502/503/529, and fail over to the lighter text model.
                 if json_mode_bound and current_stream_model is active_model:
                     current_stream_model = chat_model
+                err_status = getattr(exc, "status_code", None)
+                has_image_input = any(
+                    isinstance(getattr(m, "content", None), list)
+                    and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m.content)
+                    for m in current_stream_messages
+                )
+                stripped_images = False
+                failed_over_model: str | None = None
+                if err_status in (502, 503, 529) and has_image_input:
+                    text_only_messages: list[Any] = []
+                    for m in current_stream_messages:
+                        m_content = getattr(m, "content", None)
+                        if isinstance(m_content, list) and any(
+                            isinstance(p, dict) and p.get("type") == "image_url" for p in m_content
+                        ):
+                            text_parts = [
+                                str(p.get("text") or "")
+                                for p in m_content
+                                if isinstance(p, dict) and p.get("type") == "text"
+                            ]
+                            merged_txt = "\n".join(t for t in text_parts if t).strip()
+                            merged_txt = (
+                                f"{merged_txt}\n\n"
+                                "[Note: Canvas image snapshot omitted on retry because upstream vision "
+                                "screening returned HTTP 503; use the structured diagram digest above.]"
+                            ).strip()
+                            text_only_messages.append(HumanMessage(content=merged_txt))
+                            stripped_images = True
+                        else:
+                            text_only_messages.append(m)
+                    current_stream_messages = text_only_messages
+                    has_image_input = False
+
+                if (
+                    isinstance(chat_model, ChatOpenAI)
+                    and err_status in (502, 503, 529)
+                    and not has_image_input
+                ):
+                    light_fallback = (settings.model_sets.get("nvidia") or {}).get("light", "").strip()
+                    cur_model_name = str(getattr(current_stream_model, "model_name", "") or "")
+                    if light_fallback and cur_model_name and cur_model_name != light_fallback:
+                        fallback_extra = dict(getattr(chat_model, "extra_body", None) or {})
+                        fallback_extra.pop("models", None)
+                        current_stream_model = chat_model.model_copy(
+                            update={"model_name": light_fallback, "extra_body": fallback_extra or None}
+                        )
+                        failed_over_model = light_fallback
+                        logger.warning(
+                            "Canvas LLM primary model %s returned HTTP %s; failing over to %s%s",
+                            cur_model_name,
+                            err_status,
+                            light_fallback,
+                            " (text-only fallback)" if stripped_images else "",
+                        )
                 delay_s = 0.8 * stream_attempt
+                retry_notes: list[str] = []
+                if json_mode_bound and current_stream_model is chat_model:
+                    retry_notes.append("without json_object binding")
+                if stripped_images:
+                    retry_notes.append("without image payload")
+                if failed_over_model:
+                    retry_notes.append(f"on {failed_over_model}")
+                note_suffix = f" ({', '.join(retry_notes)})" if retry_notes else ""
                 logger.warning(
                     "Canvas LLM stream transient failure on attempt %d/3 (%s); retrying%s in %.1fs",
                     stream_attempt,
                     exc,
-                    " without json_object binding" if (json_mode_bound and current_stream_model is chat_model) else "",
+                    note_suffix,
                     delay_s,
                 )
                 await asyncio.sleep(delay_s)

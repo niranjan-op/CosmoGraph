@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
@@ -42,6 +43,26 @@ from src.kc.modules.websearch.fetch import (
 from src.kc.modules.websearch.service import is_web_search_available
 
 logger = logging.getLogger(__name__)
+
+_NON_RESEARCH_TURN_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hello|hey|thanks|thank you|ok|okay|got it|cool|sounds good|great|nice)[\s!.,?]*"
+    r"|(?:please\s+)?(?:update me|catch me up|bring me up to speed|recap|summarize|status|where are we|what are we doing|what have we (?:done|decided|built|covered)|walk me through (?:this|our|the current|what we))"
+    r"(?:\b.*)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_non_research_canvas_turn(query: str) -> bool:
+    """Fast-skip web research for greetings and status/recap prompts about the current board/session."""
+    cleaned = " ".join((query or "").split()).strip()
+    if not cleaned or len(cleaned) > 140:
+        return False
+    # Never fast-skip if the user explicitly asks to search/research/compare external tools or papers.
+    if re.search(r"\b(search|web|google|research|benchmark|paper|arxiv|competitor|compare|alternatives|docs|documentation|library|framework)\b", cleaned, re.IGNORECASE):
+        return False
+    return bool(_NON_RESEARCH_TURN_RE.match(cleaned))
 
 
 def _format_failed_urls_note(failed_urls: list[dict[str, Any]]) -> str:
@@ -93,8 +114,9 @@ Rules:
   most authoritative URLs so conclusions come from real fetched pages, not search snippets alone.
 - NEVER echo conversational phrasing like "I want to create..." in objectives—write sharp research briefs
   naming concrete technical questions, candidate open-source/product implementations, or paper topics.
-- Set `"should_research": false` and `"tasks": []` ONLY when the user is making a purely local diagram edit
-  (renaming, moving, deleting, recoloring nodes) or sending a casual greeting with no idea or technical topic.
+- Set `"should_research": false` and `"tasks": []` when the user is making a purely local diagram edit
+  (renaming, moving, deleting, recoloring nodes), sending a casual greeting, or asking for a status update,
+  recap, summary, or explanation of what is already on the current board/conversation/project files.
 """
 
 
@@ -251,9 +273,9 @@ async def run_canvas_mini_research(
     if planner_model is None or subagent_model_factory is None:
         return {"tasks": [], "sources": [], "llm_calls": 0}
 
-    max_tasks = 3 if effort == "high" else (2 if effort == "medium" else 1)
-    max_tool_calls = 5 if effort == "high" else (4 if effort == "medium" else 3)
-    wave_timeout_s = 50.0 if effort == "high" else (20.0 if effort == "low" else 35.0)
+    max_tasks = 2 if effort == "high" else 1
+    max_tool_calls = 4 if effort == "high" else (3 if effort == "medium" else 2)
+    wave_timeout_s = 35.0 if effort == "high" else (15.0 if effort == "low" else 22.0)
 
     is_real_db_session = isinstance(session, AsyncSession)
     if source_scope is None or docs_meta is None or excluded_docs is None:
@@ -281,10 +303,21 @@ async def run_canvas_mini_research(
         base_url=base_url,
     )
     explicit_urls = extract_explicit_urls(query, limit=2)
+    if not explicit_urls and _is_non_research_canvas_turn(query):
+        if on_trace is not None:
+            await on_trace(
+                {
+                    "id": "canvas-research-plan",
+                    "kind": "step",
+                    "status": "done",
+                    "title": "Using current board & workspace context (no web search needed)",
+                }
+            )
+        return {"tasks": [], "sources": [], "failed_urls": [], "llm_calls": 0}
     direct_fetched_sources: dict[str, dict[str, Any]] = {}
     failed_urls_by_url: dict[str, dict[str, Any]] = {}
     if explicit_urls:
-        for idx_u, target_url in enumerate(explicit_urls, 1):
+        async def _fetch_explicit_url(idx_u: int, target_url: str) -> None:
             if on_trace is not None:
                 await on_trace(
                     {
@@ -333,6 +366,10 @@ async def run_canvas_mini_research(
                             "detail": str(failure["error"])[:180],
                         }
                     )
+
+        await asyncio.gather(
+            *(_fetch_explicit_url(idx_u, target_url) for idx_u, target_url in enumerate(explicit_urls, 1))
+        )
 
     if not has_live_web and not source_scope:
         if on_trace is not None and not direct_fetched_sources:

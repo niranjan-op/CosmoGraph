@@ -17,7 +17,7 @@ from src.kc.core.config import settings
 
 EMBED_DIMS = 768
 EMBED_MAX_LENGTH = 512
-EMBED_MINIBATCH_SIZE = 16
+EMBED_MINIBATCH_SIZE = 8
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 _MODEL_LOCK = threading.Lock()
@@ -77,6 +77,8 @@ def _get_local_embedder(model_name: str) -> tuple[Any, Any, set[str]]:
         threads = max(1, int(settings.embed_onnx_threads))
         sess_options.intra_op_num_threads = threads
         sess_options.inter_op_num_threads = 1
+        # Release temporary CPU buffers between minibatches instead of hoarding peak arena RAM on low-memory workers.
+        sess_options.enable_cpu_mem_arena = False
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         session = ort.InferenceSession(

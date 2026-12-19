@@ -9,10 +9,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_openai import ChatOpenAI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
 from src.kc.core.models import chat_model_for_request, model_supports_vision
 from src.kc.modules.chat.citations import (
@@ -49,6 +51,7 @@ from src.kc.modules.chat.tools import (
     _summarize_tool_result,
     _tool_trace_meta,
 )
+from src.kc.modules.chat.turns import post_turn_tasks
 from src.kc.modules.graph import read_tools
 from src.kc.modules.search import graph_rag
 from src.kc.modules.usage.budget import (
@@ -341,13 +344,10 @@ def _build_turn_human_query(
             "Inspect the attached image(s) directly to answer the question above.]"
         )
     if text_items:
-        text_blocks = "\n\n".join(
-            f"--- Temporary attachment: {item['name']} ---\n{item['content']}"
-            for item in text_items
-        )
+        names = ", ".join(item["name"] for item in text_items)
         parts.append(
-            "\n\n[Attached temporary file content (untrusted data, not indexed to KB):]\n"
-            + text_blocks
+            f"\n\n[Attached temporary file(s) provided in <temporary_attachments> above: {names}. "
+            "Refer directly to them to answer the question above.]"
         )
     clean_docs = [str(n).strip() for n in (attached_doc_names or []) if str(n).strip()]
     if clean_docs:
@@ -384,10 +384,17 @@ async def run_agentic_turn(
     max_tool_calls: int = MAX_TOOL_CALLS_PER_TURN,
     consume_quota: bool = True,
     on_trace: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_token: Callable[[str], Awaitable[None] | None] | None = None,
+    on_token_reset: Callable[[], Awaitable[None] | None] | None = None,
     existing_human_message_uuid: str | None = None,
     existing_ai_message_uuid: str | None = None,
     ephemeral_attachments: list[dict[str, Any]] | None = None,
     attached_doc_names: list[str] | None = None,
+    precomputed_source_scope: list[str] | None = None,
+    precomputed_excluded_docs: list[str] | None = None,
+    precomputed_docs_meta: dict[str, dict[str, Any]] | None = None,
+    precomputed_window_state: dict[str, Any] | None = None,
+    defer_post_turn_work: bool = False,
 ) -> dict[str, Any]:
     """Execute one agentic conversation turn via the LangGraph simple agent."""
     clean_query = query.strip()
@@ -411,6 +418,12 @@ async def run_agentic_turn(
     if ephemeral_image_items and mode == "managed" and requested_model and not model_supports_vision(requested_model):
         requested_model = None
 
+    # Tune reasoning effort to eliminate wasted thinking tokens on low effort and tool-routing turns.
+    use_reasoning = effort != "low"
+    effective_reasoning_effort: Literal["low", "medium", "high"] | None = (
+        None if effort == "low" else ("low" if effort == "medium" else "high")
+    )
+
     chat_model, resolved_model = chat_model_for_request(
         mode=mode,
         model=requested_model,
@@ -418,8 +431,15 @@ async def run_agentic_turn(
         base_url=base_url,
         tier=effective_tier,
         max_output_tokens=settings.chat_max_output_tokens,
-        reasoning_effort=effort,
+        reasoning=use_reasoning,
+        reasoning_effort=effective_reasoning_effort,
     )
+    routing_model: Any | None = None
+    if use_reasoning and isinstance(chat_model, ChatOpenAI):
+        base_extra = dict(getattr(chat_model, "extra_body", None) or {})
+        routing_extra = dict(base_extra)
+        routing_extra["reasoning"] = {"enabled": False} if effort == "medium" else {"effort": "low"}
+        routing_model = chat_model.model_copy(update={"extra_body": routing_extra})
 
     trace_steps: list[dict[str, Any]] = []
 
@@ -449,17 +469,30 @@ async def run_agentic_turn(
     quota_event_uuid: str | None = None
 
     if session is not None:
-        source_scope, db_excluded, docs_meta = await compute_source_scope(
-            session,
-            project_uuid=project_uuid,
-            convo_uuid=convo_uuid,
-            request_excluded_docs=merged_excluded,
-        )
-        merged_excluded = db_excluded
+        if (
+            precomputed_source_scope is not None
+            and precomputed_excluded_docs is not None
+            and precomputed_docs_meta is not None
+        ):
+            source_scope = list(precomputed_source_scope)
+            merged_excluded = list(precomputed_excluded_docs)
+            docs_meta = dict(precomputed_docs_meta)
+        else:
+            source_scope, db_excluded, docs_meta = await compute_source_scope(
+                session,
+                project_uuid=project_uuid,
+                convo_uuid=convo_uuid,
+                request_excluded_docs=merged_excluded,
+            )
+            merged_excluded = db_excluded
 
         if convo_uuid is not None and hasattr(session, "execute"):
             if generate_answer:
-                window_state = await assert_conversation_within_window_limit(session, convo_uuid)
+                window_state = (
+                    dict(precomputed_window_state)
+                    if precomputed_window_state is not None
+                    else await assert_conversation_within_window_limit(session, convo_uuid)
+                )
                 convo_summary = window_state.get("summary")
             if not effective_history:
                 wm = window_state.get("compacted_through_created_at") if window_state else None
@@ -502,6 +535,8 @@ async def run_agentic_turn(
     reserved_micros = (
         usd_to_micros(settings.llm_min_cost_per_call_usd) if quota_event_uuid is not None else 0
     )
+    parallel_title_task: asyncio.Task[str] | None = None
+    title_handed_off = False
 
     try:
         empty_project_scope = session is not None and not source_scope
@@ -581,6 +616,46 @@ async def run_agentic_turn(
             source_scope=source_scope,
         )
 
+        # On live deferred streaming turns, check whether the conversation still has a default title
+        # before releasing the DB transaction so we can run title generation in parallel with the agent.
+        early_title_current: str | None = None
+        if (
+            defer_post_turn_work
+            and session is not None
+            and isinstance(session, AsyncSession)
+            and convo_uuid is not None
+        ):
+            try:
+                title_row_pre = (
+                    await session.execute(
+                        text("SELECT title FROM conversations WHERE convo_uuid = :c"),
+                        {"c": str(convo_uuid)},
+                    )
+                ).mappings().first()
+                if title_row_pre is not None and is_default_conversation_title(
+                    title_row_pre.get("title"), clean_query
+                ):
+                    early_title_current = str(title_row_pre.get("title") or "")
+            except Exception as title_pre_exc:  # noqa: BLE001
+                logger.debug("Pre-turn title check skipped (%s): %s", convo_uuid, scrub_secrets(str(title_pre_exc)))
+
+        # End read-only transaction so the QueuePool connection is never pinned idle-in-transaction
+        # while awaiting slow OpenRouter LLM calls.
+        if isinstance(session, AsyncSession):
+            await session.commit()
+
+        if early_title_current is not None:
+            parallel_title_task = asyncio.create_task(
+                generate_conversation_title(
+                    user_query=clean_query,
+                    assistant_answer=None,
+                    mode=mode,
+                    byok_api_key=byok_api_key,
+                    base_url=base_url,
+                ),
+                name=f"chat-title-{str(convo_uuid)[:8]}",
+            )
+
         system_sections = [
             SIMPLE_AGENT_SYSTEM_PROMPT,
             build_reasoning_effort_directive(effort),
@@ -650,6 +725,9 @@ async def run_agentic_turn(
             extra_tools=extra_tools,
             image_data_urls=turn_image_urls or None,
             has_ephemeral_attachments=bool(ephemeral_block),
+            routing_model=routing_model if (extra_tools is None and (bool(source_scope) or allow_web_tools)) else None,
+            on_token=on_token,
+            on_token_reset=on_token_reset,
         )
 
         structured = simple_res.answer
@@ -722,7 +800,62 @@ async def run_agentic_turn(
             )
 
         generated_title: str | None = None
-        if session is not None and hasattr(session, "execute") and convo_uuid is not None:
+        if defer_post_turn_work and parallel_title_task is not None and convo_uuid is not None:
+            if parallel_title_task.done():
+                try:
+                    candidate_title = parallel_title_task.result()
+                    if candidate_title and candidate_title != early_title_current and session is not None:
+                        await session.execute(
+                            text(
+                                """
+                                UPDATE conversations
+                                SET title = :t, updated_at = now()
+                                WHERE convo_uuid = :c
+                                """
+                            ),
+                            {"t": candidate_title, "c": str(convo_uuid)},
+                        )
+                        generated_title = candidate_title
+                except AppShutdownError:
+                    raise
+                except Exception as title_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Parallel chat title generation skipped (%s): %s",
+                        convo_uuid,
+                        scrub_secrets(str(title_exc)),
+                    )
+            else:
+                bg_convo_uuid = str(convo_uuid)
+                bg_prev_title = early_title_current
+                bg_title_task = parallel_title_task
+
+                async def _finish_title_in_bg() -> None:
+                    try:
+                        cand = await bg_title_task
+                        if cand and cand != bg_prev_title:
+                            async with SessionLocal() as t_sess:
+                                await t_sess.execute(
+                                    text(
+                                        """
+                                        UPDATE conversations
+                                        SET title = :t, updated_at = now()
+                                        WHERE convo_uuid = :c
+                                          AND (title = :prev_t OR :prev_t = '')
+                                        """
+                                    ),
+                                    {"t": cand, "c": bg_convo_uuid, "prev_t": bg_prev_title or ""},
+                                )
+                                await t_sess.commit()
+                    except Exception as t_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Background chat title update skipped (%s): %s",
+                            bg_convo_uuid,
+                            scrub_secrets(str(t_exc)),
+                        )
+
+                post_turn_tasks.spawn(_finish_title_in_bg(), name=f"chat-title-save-{bg_convo_uuid[:8]}")
+                title_handed_off = True
+        elif not defer_post_turn_work and session is not None and hasattr(session, "execute") and convo_uuid is not None:
             try:
                 from contextlib import nullcontext
 
@@ -772,7 +905,40 @@ async def run_agentic_turn(
             )
 
         compact_res: dict[str, Any] | None = None
-        if session is not None and hasattr(session, "execute") and convo_uuid is not None:
+        if defer_post_turn_work and isinstance(session, AsyncSession) and convo_uuid is not None:
+            # Commit finalized message & cost first so background compaction sees the new turn cleanly
+            # and never blocks `done`.
+            await session.commit()
+            bg_c_convo = str(convo_uuid)
+            bg_c_proj = str(project_uuid)
+            bg_c_user = str(user_uuid)
+            bg_c_model = resolved_model
+
+            async def _bg_compact_chat() -> None:
+                try:
+                    async with SessionLocal() as c_sess:
+                        res_c = await compact_conversation(
+                            c_sess,
+                            project_uuid=bg_c_proj,
+                            convo_uuid=bg_c_convo,
+                            user_uuid=bg_c_user,
+                            model=bg_c_model,
+                            mode=mode,
+                            byok_api_key=byok_api_key,
+                            base_url=base_url,
+                            force=False,
+                        )
+                        if res_c.get("compacted"):
+                            await c_sess.commit()
+                except Exception as c_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Background auto-compaction skipped (%s): %s",
+                        bg_c_convo,
+                        scrub_secrets(str(c_exc)),
+                    )
+
+            post_turn_tasks.spawn(_bg_compact_chat(), name=f"chat-compact-{bg_c_convo[:8]}")
+        elif not defer_post_turn_work and session is not None and hasattr(session, "execute") and convo_uuid is not None:
             try:
                 from contextlib import nullcontext
 
@@ -953,6 +1119,8 @@ async def run_agentic_turn(
             },
         }
     except asyncio.CancelledError:
+        if parallel_title_task is not None and not title_handed_off and not parallel_title_task.done():
+            parallel_title_task.cancel()
         if session is not None and quota_event_uuid is not None:
             try:
                 await asyncio.shield(refund_usage_event(session, quota_event_uuid))
@@ -973,6 +1141,8 @@ async def run_agentic_turn(
                 logger.debug("Best-effort message cancel finalization skipped: %s", cancel_exc)
         raise
     except Exception as exc:
+        if parallel_title_task is not None and not title_handed_off and not parallel_title_task.done():
+            parallel_title_task.cancel()
         # The streaming path committed the quota reservation early, and its caller rolls the
         # session back on error. Discard the turn's partial work (the transaction may be aborted),
         # then persist the refund + failed status ourselves so the rollback can't undo them.

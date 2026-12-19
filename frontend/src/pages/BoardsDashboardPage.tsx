@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import {
   ArrowUpRightIcon,
   CopyIcon,
@@ -25,9 +25,13 @@ import type {
   BoardDashboardItem,
   BoardTemplateId,
   CanvasBoardLimits,
+  CanvasConversationHubItem,
+  CanvasConversationSessionGroup,
+  CanvasConversationsHubResponse,
   CanvasPhase,
   DiagramKind,
 } from '../components/canvas/types'
+import { CanvasConversationsHub } from '../components/canvas/CanvasConversationsHub'
 import { BrandGlyph, PatternDotGrid } from '../components/patterns/GraphPatterns'
 import { ConfirmDialog } from '../components/shared/ConfirmDialog'
 import { GraphLoader } from '../components/shared/GraphLoader'
@@ -76,17 +80,22 @@ import {
 } from '../components/ui/select'
 import { Separator } from '../components/ui/separator'
 import { Skeleton } from '../components/ui/skeleton'
+import { ToggleGroup, ToggleGroupItem } from '../components/ui/toggle-group'
 import { WorkspaceModeNav } from '../components/workspace/WorkspaceModeNav'
 import { formatRelativeChatTime } from '../components/workspace/workspaceHelpers'
 import {
   boardsDashboardQueryKey,
+  canvasConversationsHubQueryKey,
   createCanvasSessionApi,
-  createCanvasThreadApi,
   deleteCanvasBoardApi,
+  deleteCanvasThreadApi,
   duplicateCanvasBoardApi,
   getEffectiveIdToken,
+  listAllCanvasConversationsApi,
   listBoardsDashboardApi,
+  renameCanvasSessionApi,
   saveCanvasBoardApi,
+  updateConversationApi,
 } from '../lib/api'
 import { getCachedQuery, invalidateQueryTag } from '../lib/queryCache'
 import { useAuth } from '../lib/auth'
@@ -179,8 +188,30 @@ function svgToDataUri(svg: string): string {
 
 export function BoardsDashboardPage(): React.ReactElement {
   const { projectId } = useParams<{ projectId?: string }>()
+  const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
   const { user, loading: authLoading } = useAuth()
+
+  const activeTab: 'boards' | 'chats' =
+    searchParams.get('tab') === 'chats' ? 'chats' : 'boards'
+
+  const setActiveTab = useCallback(
+    (next: 'boards' | 'chats') => {
+      setSearchParams(
+        (prev) => {
+          const copy = new URLSearchParams(prev)
+          if (next === 'chats') {
+            copy.set('tab', 'chats')
+          } else {
+            copy.delete('tab')
+          }
+          return copy
+        },
+        { replace: true },
+      )
+    },
+    [setSearchParams],
+  )
 
   const initialCachedDash = useMemo(
     () =>
@@ -194,10 +225,28 @@ export function BoardsDashboardPage(): React.ReactElement {
       ),
     [projectId],
   )
+  const initialCachedChats = useMemo(
+    () =>
+      getCachedQuery<CanvasConversationsHubResponse>(
+        canvasConversationsHubQueryKey({
+          projectUuid: projectId || null,
+          search: '',
+        }),
+      ),
+    [projectId],
+  )
   const [store, setStore] = useState(() => loadWorkspaceState())
   const [theme, setTheme] = useState<'light' | 'dark'>(store.theme)
   const [projects, setProjects] = useState<WorkspaceProject[]>(store.projects)
   const [boards, setBoards] = useState<BoardDashboardItem[]>(() => initialCachedDash?.boards || [])
+  const [canvasConversations, setCanvasConversations] = useState<CanvasConversationHubItem[]>(
+    () => initialCachedChats?.conversations || [],
+  )
+  const [canvasSessionGroups, setCanvasSessionGroups] = useState<CanvasConversationSessionGroup[]>(
+    () => initialCachedChats?.sessions || [],
+  )
+  const [loadingChats, setLoadingChats] = useState(() => initialCachedChats === null)
+  const [chatSearchQuery, setChatSearchQuery] = useState('')
   const [limits, setLimits] = useState<CanvasBoardLimits>(
     () =>
       initialCachedDash?.limits || {
@@ -226,6 +275,18 @@ export function BoardsDashboardPage(): React.ReactElement {
   const [renaming, setRenaming] = useState(false)
   const [boardToDelete, setBoardToDelete] = useState<BoardDashboardItem | null>(null)
   const [deleting, setDeleting] = useState(false)
+  const [sessionToRename, setSessionToRename] = useState<{
+    sessionUuid: string
+    projectUuid: string
+    title: string
+  } | null>(null)
+  const [sessionRenameDraft, setSessionRenameDraft] = useState('')
+  const [renamingSession, setRenamingSession] = useState(false)
+  const [chatToRename, setChatToRename] = useState<CanvasConversationHubItem | null>(null)
+  const [chatRenameDraft, setChatRenameDraft] = useState('')
+  const [renamingChat, setRenamingChat] = useState(false)
+  const [chatToDelete, setChatToDelete] = useState<CanvasConversationHubItem | null>(null)
+  const [deletingChat, setDeletingChat] = useState(false)
 
   useEffect(() => {
     return subscribeAppTheme((next) => setTheme(next))
@@ -272,17 +333,23 @@ export function BoardsDashboardPage(): React.ReactElement {
       try {
         const token = getEffectiveIdToken(user.idToken)
         const activeProjFilter = projectId || (selectedProjectFilter !== 'all' ? selectedProjectFilter : null)
-        const [dashRes, syncedProjects] = await Promise.all([
+        const [dashRes, chatsRes, syncedProjects] = await Promise.all([
           listBoardsDashboardApi(token, {
             projectUuid: activeProjFilter,
             diagramKind: selectedKind,
             search: searchQuery,
             sort: sortBy,
           }),
+          listAllCanvasConversationsApi(token, {
+            projectUuid: activeProjFilter,
+            search: chatSearchQuery,
+          }),
           syncProjectsWithBackend(user.idToken, store).catch(() => store.projects),
         ])
         setBoards(dashRes.boards)
         setLimits(dashRes.limits)
+        setCanvasConversations(chatsRes.conversations)
+        setCanvasSessionGroups(chatsRes.sessions)
         if (syncedProjects.length > 0) {
           setProjects(syncedProjects)
           const nextStore = { ...store, projects: syncedProjects }
@@ -293,20 +360,21 @@ export function BoardsDashboardPage(): React.ReactElement {
         setError(err instanceof Error ? err.message : 'Unable to load boards dashboard.')
       } finally {
         setLoading(false)
+        setLoadingChats(false)
         setRefreshing(false)
       }
     },
-    [projectId, searchQuery, selectedKind, selectedProjectFilter, sortBy, store, user],
+    [chatSearchQuery, projectId, searchQuery, selectedKind, selectedProjectFilter, sortBy, store, user],
   )
 
   useEffect(() => {
     if (authLoading || !user) return
     const timer = window.setTimeout(() => {
-      void loadDashboard(boards.length > 0)
-    }, searchQuery ? 180 : 0)
+      void loadDashboard(boards.length > 0 || canvasConversations.length > 0)
+    }, searchQuery || chatSearchQuery ? 180 : 0)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authLoading, user, projectId, selectedProjectFilter, selectedKind, sortBy, searchQuery])
+  }, [authLoading, user, projectId, selectedProjectFilter, selectedKind, sortBy, searchQuery, chatSearchQuery])
 
   const handleToggleTheme = (event: React.MouseEvent<HTMLElement>): void => {
     const next = theme === 'dark' ? 'light' : 'dark'
@@ -365,25 +433,10 @@ export function BoardsDashboardPage(): React.ReactElement {
     }
   }
 
-  const handleStartNewChatOnBoard = async (board: BoardDashboardItem): Promise<void> => {
-    if (!user) return
-    setBusyActionId(`chat-${board.board_uuid}`)
-    setError(null)
-    try {
-      const token = getEffectiveIdToken(user.idToken)
-      const created = await createCanvasThreadApi(token, board.project_uuid, {
-        session_uuid: board.session_uuid,
-        board_uuid: board.board_uuid,
-        visibility: 'shared',
-      })
-      navigate(
-        `/projects/${board.project_uuid}/canvas?convo=${encodeURIComponent(created.convo_uuid)}&board=${encodeURIComponent(board.board_uuid)}`,
-      )
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start a new chat on this board.')
-    } finally {
-      setBusyActionId(null)
-    }
+  const handleStartNewChatOnBoard = (board: BoardDashboardItem): void => {
+    navigate(
+      `/projects/${board.project_uuid}/canvas?session=${encodeURIComponent(board.session_uuid)}&board=${encodeURIComponent(board.board_uuid)}&newChat=1`,
+    )
   }
 
   const handleDuplicateBoard = async (board: BoardDashboardItem): Promise<void> => {
@@ -440,6 +493,109 @@ export function BoardsDashboardPage(): React.ReactElement {
       setError(err instanceof Error ? err.message : 'Unable to delete board.')
     } finally {
       setDeleting(false)
+    }
+  }
+
+  const handleOpenCanvasConversation = (item: CanvasConversationHubItem): void => {
+    const boardParam = item.board_uuid ? `&board=${encodeURIComponent(item.board_uuid)}` : ''
+    navigate(
+      `/projects/${item.project_uuid}/canvas?convo=${encodeURIComponent(item.convo_uuid)}${boardParam}`,
+    )
+  }
+
+  const handleOpenCanvasSessionGroup = (sess: CanvasConversationSessionGroup): void => {
+    navigate(
+      `/projects/${sess.project_uuid}/canvas?convo=${encodeURIComponent(sess.primary_convo_uuid)}`,
+    )
+  }
+
+  const handleCreateChatInSessionGroup = (sess: CanvasConversationSessionGroup): void => {
+    navigate(
+      `/projects/${sess.project_uuid}/canvas?session=${encodeURIComponent(sess.session_uuid)}&newChat=1`,
+    )
+  }
+
+  const handleRenameSessionSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!sessionToRename || !user || !sessionRenameDraft.trim()) return
+    const clean = sessionRenameDraft.trim()
+    setRenamingSession(true)
+    setError(null)
+    try {
+      const token = getEffectiveIdToken(user.idToken)
+      await renameCanvasSessionApi(token, sessionToRename.projectUuid, sessionToRename.sessionUuid, clean)
+      setCanvasSessionGroups((prev) =>
+        prev.map((s) =>
+          s.session_uuid === sessionToRename.sessionUuid ? { ...s, title: clean } : s,
+        ),
+      )
+      setCanvasConversations((prev) =>
+        prev.map((c) =>
+          c.session_uuid === sessionToRename.sessionUuid ? { ...c, session_title: clean } : c,
+        ),
+      )
+      setBoards((prev) =>
+        prev.map((b) =>
+          b.session_uuid === sessionToRename.sessionUuid
+            ? { ...b, session_title: clean, conversation_title: clean }
+            : b,
+        ),
+      )
+      setSessionToRename(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rename canvas.')
+    } finally {
+      setRenamingSession(false)
+    }
+  }
+
+  const handleRenameChatSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!chatToRename || !user || !chatRenameDraft.trim()) return
+    const clean = chatRenameDraft.trim()
+    setRenamingChat(true)
+    setError(null)
+    try {
+      const token = getEffectiveIdToken(user.idToken)
+      const updated = await updateConversationApi(token, chatToRename.project_uuid, chatToRename.convo_uuid, {
+        title: clean,
+      })
+      const nextTitle = updated.title || clean
+      setCanvasConversations((prev) =>
+        prev.map((c) =>
+          c.convo_uuid === chatToRename.convo_uuid ? { ...c, title: nextTitle } : c,
+        ),
+      )
+      setChatToRename(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to rename canvas chat.')
+    } finally {
+      setRenamingChat(false)
+    }
+  }
+
+  const handleConfirmDeleteChat = async (): Promise<void> => {
+    if (!chatToDelete || !user) return
+    setDeletingChat(true)
+    setError(null)
+    try {
+      const token = getEffectiveIdToken(user.idToken)
+      await deleteCanvasThreadApi(token, chatToDelete.project_uuid, chatToDelete.convo_uuid)
+      setCanvasConversations((prev) =>
+        prev.filter((c) => c.convo_uuid !== chatToDelete.convo_uuid),
+      )
+      setCanvasSessionGroups((prev) =>
+        prev.map((s) =>
+          s.session_uuid === chatToDelete.session_uuid
+            ? { ...s, thread_count: Math.max(1, s.thread_count - 1) }
+            : s,
+        ),
+      )
+      setChatToDelete(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete canvas chat.')
+    } finally {
+      setDeletingChat(false)
     }
   }
 
@@ -514,6 +670,7 @@ export function BoardsDashboardPage(): React.ReactElement {
               size="icon-sm"
               onClick={() => {
                 invalidateQueryTag('global:boards')
+                invalidateQueryTag('canvas:conversations')
                 if (projectId) invalidateQueryTag(`project:${projectId}`)
                 void loadDashboard(true)
               }}
@@ -554,42 +711,95 @@ export function BoardsDashboardPage(): React.ReactElement {
         <section className="flex flex-col gap-5">
           <div className="flex flex-wrap items-end justify-between gap-4 border-b border-border/80 pb-5">
             <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <h1 className="text-2xl font-semibold tracking-tight text-foreground sm:text-3xl">
-                  {projectId ? `${currentProject?.name || 'Workspace'} Boards` : 'Boards Studio'}
+                  {activeTab === 'chats'
+                    ? projectId
+                      ? `${currentProject?.name || 'Workspace'} Canvas Chats`
+                      : 'All Canvas Conversations'
+                    : projectId
+                      ? `${currentProject?.name || 'Workspace'} Boards`
+                      : 'Boards Studio'}
                 </h1>
                 <Badge variant="secondary" className="font-mono text-xs tabular-nums">
-                  {boards.length} {boards.length === 1 ? 'board' : 'boards'}
+                  {activeTab === 'chats'
+                    ? `${canvasConversations.length} ${canvasConversations.length === 1 ? 'chat' : 'chats'}`
+                    : `${boards.length} ${boards.length === 1 ? 'board' : 'boards'}`}
                 </Badge>
               </div>
               <p className="max-w-2xl text-[15px] leading-relaxed text-foreground/80">
-                Visual architecture, user flows, and data models synced to your Canvas conversations. Up to{' '}
-                <span className="font-mono text-foreground">{limits.max_per_session}</span> boards per session ·{' '}
-                <span className="font-mono text-foreground">{limits.max_per_project}</span> per workspace.
+                {activeTab === 'chats' ? (
+                  <>
+                    Every conversation across all your Canvases in one place—organized by Canvas and board so you can switch, rename, or pick up any thread without losing track.
+                  </>
+                ) : (
+                  <>
+                    Visual architecture, user flows, and data models synced to your Canvas conversations. Up to{' '}
+                    <span className="font-mono text-foreground">{limits.max_per_session}</span> boards per session ·{' '}
+                    <span className="font-mono text-foreground">{limits.max_per_project}</span> per workspace.
+                  </>
+                )}
               </p>
             </div>
 
-            {!projectId && editableProjects.length > 0 && (
-              <div className="flex items-center gap-2.5">
-                <span className="text-sm text-muted-foreground">Create in:</span>
-                <Select value={targetProjectUuid} onValueChange={setTargetProjectUuid}>
-                  <SelectTrigger className="h-9 w-56 text-sm" aria-label="Target workspace for new boards">
-                    <SelectValue placeholder="Choose workspace" />
-                  </SelectTrigger>
-                  <SelectContent data-workspace-theme={theme}>
-                    <SelectGroup>
-                      {editableProjects.map((p) => (
-                        <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-sm">
-                          {p.name}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                spacing={0}
+                value={activeTab}
+                onValueChange={(val) => {
+                  if (val === 'boards' || val === 'chats') setActiveTab(val)
+                }}
+                aria-label="Boards studio view"
+                className="h-9"
+              >
+                <ToggleGroupItem
+                  value="boards"
+                  data-testid="kc-boards-tab-boards"
+                  className="h-full gap-1.5 px-3 text-xs font-medium"
+                >
+                  <LayoutGridIcon className="size-3.5" aria-hidden="true" />
+                  <span>Boards</span>
+                  <span className="font-mono text-[11px] opacity-75 tabular-nums">{boards.length}</span>
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="chats"
+                  data-testid="kc-boards-tab-chats"
+                  className="h-full gap-1.5 px-3 text-xs font-medium"
+                >
+                  <MessageSquareIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
+                  <span>Canvas Chats</span>
+                  <span className="font-mono text-[11px] opacity-75 tabular-nums">
+                    {canvasConversations.length}
+                  </span>
+                </ToggleGroupItem>
+              </ToggleGroup>
+
+              {activeTab === 'boards' && !projectId && editableProjects.length > 0 && (
+                <div className="flex items-center gap-2.5">
+                  <span className="text-sm text-muted-foreground">Create in:</span>
+                  <Select value={targetProjectUuid} onValueChange={setTargetProjectUuid}>
+                    <SelectTrigger className="h-9 w-56 text-sm" aria-label="Target workspace for new boards">
+                      <SelectValue placeholder="Choose workspace" />
+                    </SelectTrigger>
+                    <SelectContent data-workspace-theme={theme}>
+                      <SelectGroup>
+                        {editableProjects.map((p) => (
+                          <SelectItem key={p.project_uuid} value={p.project_uuid} className="text-sm">
+                            {p.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </div>
           </div>
 
+          {activeTab === 'boards' && (
           <div
             data-testid="kc-boards-template-strip"
             className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5"
@@ -632,6 +842,7 @@ export function BoardsDashboardPage(): React.ReactElement {
               )
             })}
           </div>
+          )}
         </section>
 
         {error && (
@@ -646,6 +857,38 @@ export function BoardsDashboardPage(): React.ReactElement {
           </div>
         )}
 
+        {activeTab === 'chats' ? (
+          <CanvasConversationsHub
+            theme={theme}
+            projectScoped={Boolean(projectId)}
+            loading={loadingChats}
+            conversations={canvasConversations}
+            sessions={canvasSessionGroups}
+            searchQuery={chatSearchQuery}
+            onSearchQueryChange={setChatSearchQuery}
+            projects={projects}
+            selectedProjectFilter={selectedProjectFilter}
+            onSelectedProjectFilterChange={setSelectedProjectFilter}
+            busyActionId={busyActionId}
+            onOpenConversation={handleOpenCanvasConversation}
+            onOpenSession={handleOpenCanvasSessionGroup}
+            onCreateChatInSession={(sess) => handleCreateChatInSessionGroup(sess)}
+            onRequestRenameSession={(sess) => {
+              setSessionToRename({
+                sessionUuid: sess.session_uuid,
+                projectUuid: sess.project_uuid,
+                title: sess.title,
+              })
+              setSessionRenameDraft(sess.title)
+            }}
+            onRequestRenameChat={(item) => {
+              setChatToRename(item)
+              setChatRenameDraft(item.title)
+            }}
+            onRequestDeleteChat={(item) => setChatToDelete(item)}
+          />
+        ) : (
+        <>
         {/* Filter & Search Bar */}
         <section className="flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -841,8 +1084,8 @@ export function BoardsDashboardPage(): React.ReactElement {
                             {board.title}
                           </h2>
                           <p className="mt-0.5 flex items-center gap-1.5 truncate text-[13px] text-muted-foreground">
-                            <MessageSquareIcon className="size-3.5 shrink-0 text-cyan-500" aria-hidden="true" />
-                            <span className="truncate">{board.conversation_title}</span>
+                            <PenToolIcon className="size-3.5 shrink-0 text-cyan-500" aria-hidden="true" />
+                            <span className="truncate">{board.session_title || board.conversation_title}</span>
                           </p>
                         </button>
 
@@ -866,8 +1109,7 @@ export function BoardsDashboardPage(): React.ReactElement {
                               </DropdownMenuItem>
                               {canWrite && (
                                 <DropdownMenuItem
-                                  onClick={() => void handleStartNewChatOnBoard(board)}
-                                  disabled={busyActionId === `chat-${board.board_uuid}`}
+                                  onClick={() => handleStartNewChatOnBoard(board)}
                                   className="gap-2 text-sm font-medium text-primary"
                                 >
                                   <MessageSquarePlusIcon className="size-4" aria-hidden="true" />
@@ -895,7 +1137,22 @@ export function BoardsDashboardPage(): React.ReactElement {
                                     className="gap-2 text-sm"
                                   >
                                     <PencilIcon className="size-4" aria-hidden="true" />
-                                    <span>Rename</span>
+                                    <span>Rename Board</span>
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem
+                                    onClick={() => {
+                                      const curName = board.session_title || board.conversation_title
+                                      setSessionToRename({
+                                        sessionUuid: board.session_uuid,
+                                        projectUuid: board.project_uuid,
+                                        title: curName,
+                                      })
+                                      setSessionRenameDraft(curName)
+                                    }}
+                                    className="gap-2 text-sm"
+                                  >
+                                    <PenToolIcon className="size-4" aria-hidden="true" />
+                                    <span>Rename Canvas</span>
                                   </DropdownMenuItem>
                                 </DropdownMenuGroup>
                                 <DropdownMenuSeparator />
@@ -931,6 +1188,8 @@ export function BoardsDashboardPage(): React.ReactElement {
             </div>
           )}
         </section>
+        </>
+        )}
       </main>
 
       {/* Rename Board Dialog */}
@@ -979,6 +1238,93 @@ export function BoardsDashboardPage(): React.ReactElement {
         loading={deleting}
         theme={theme}
         onConfirm={() => void handleConfirmDelete()}
+      />
+
+      {/* Rename Canvas Session Dialog */}
+      <Dialog
+        open={Boolean(sessionToRename)}
+        onOpenChange={(open) => !open && setSessionToRename(null)}
+      >
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename Canvas</DialogTitle>
+            <DialogDescription>
+              Update this Canvas name without changing its individual chat thread titles.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleRenameSessionSubmit(e)} className="flex flex-col gap-4">
+            <Field>
+              <FieldLabel htmlFor="kc-hub-rename-session-input">Canvas Name</FieldLabel>
+              <Input
+                id="kc-hub-rename-session-input"
+                value={sessionRenameDraft}
+                onChange={(e) => setSessionRenameDraft(e.target.value)}
+                autoFocus
+                required
+                maxLength={120}
+              />
+            </Field>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setSessionToRename(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={renamingSession || !sessionRenameDraft.trim()}>
+                {renamingSession ? 'Saving…' : 'Save Name'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rename Canvas Chat Dialog */}
+      <Dialog
+        open={Boolean(chatToRename)}
+        onOpenChange={(open) => !open && setChatToRename(null)}
+      >
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename Canvas Chat</DialogTitle>
+            <DialogDescription>Give this Canvas conversation thread a clear title.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleRenameChatSubmit(e)} className="flex flex-col gap-4">
+            <Field>
+              <FieldLabel htmlFor="kc-hub-rename-chat-input">Chat Title</FieldLabel>
+              <Input
+                id="kc-hub-rename-chat-input"
+                value={chatRenameDraft}
+                onChange={(e) => setChatRenameDraft(e.target.value)}
+                autoFocus
+                required
+                maxLength={120}
+              />
+            </Field>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setChatToRename(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={renamingChat || !chatRenameDraft.trim()}>
+                {renamingChat ? 'Saving…' : 'Save Title'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Canvas Chat Confirmation */}
+      <ConfirmDialog
+        open={Boolean(chatToDelete)}
+        onOpenChange={(open) => !open && setChatToDelete(null)}
+        title="Delete Canvas Chat"
+        description={
+          chatToDelete
+            ? `Delete "${chatToDelete.title}" from "${chatToDelete.session_title}"? Your boards and other threads stay intact.`
+            : ''
+        }
+        confirmLabel={deletingChat ? 'Deleting…' : 'Delete Chat'}
+        variant="destructive"
+        loading={deletingChat}
+        theme={theme}
+        onConfirm={() => void handleConfirmDeleteChat()}
       />
     </div>
   )

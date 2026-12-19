@@ -1,9 +1,11 @@
 """Tiered model sets, allowlisted catalog, LangChain chat-model factory, and metered invocation (D029)."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.runnables import Runnable
@@ -24,6 +26,37 @@ from src.kc.modules.usage.budget import (
 Tier = Literal["light", "medium", "reasoning"]
 SetName = Literal["nvidia", "gemini"]
 ProviderName = Literal["openrouter", "vertex", "gemini_api"]
+
+_SHARED_LLM_HTTP_CLIENTS: dict[int, httpx.AsyncClient] = {}
+
+
+def _get_shared_llm_http_client() -> httpx.AsyncClient | None:
+    """Return a loop-scoped pooled `httpx.AsyncClient` so `ChatOpenAI` reuses TLS/TCP connections
+    across turns instead of leaking a fresh client and paying handshake latency per call."""
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return None
+    client = _SHARED_LLM_HTTP_CLIENTS.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(120.0, connect=15.0),
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0),
+        )
+        _SHARED_LLM_HTTP_CLIENTS[loop_id] = client
+    return client
+
+
+async def close_shared_llm_http_clients() -> None:
+    """Close all pooled LLM `httpx.AsyncClient` instances cleanly during server shutdown."""
+    clients = list(_SHARED_LLM_HTTP_CLIENTS.values())
+    _SHARED_LLM_HTTP_CLIENTS.clear()
+    for client in clients:
+        if not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001, S110
+                pass
 
 
 @dataclass(frozen=True)
@@ -131,6 +164,9 @@ def build_chat_model(
             "timeout": 120.0,
             "max_retries": 0,
         }
+        shared_http = _get_shared_llm_http_client()
+        if shared_http is not None:
+            kwargs["http_async_client"] = shared_http
         if max_output_tokens is not None:
             kwargs["max_tokens"] = int(max_output_tokens)
         extra_body: dict[str, Any] = {}

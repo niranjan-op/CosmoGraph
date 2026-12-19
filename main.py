@@ -76,6 +76,7 @@ from src.kc.modules.canvas.schemas import (
     CreateCanvasSessionRequest,
     CreateCanvasThreadRequest,
     DuplicateBoardRequest,
+    RenameCanvasSessionRequest,
     SaveBoardRequest,
     UpdateGraphNodeRequest,
 )
@@ -88,9 +89,11 @@ from src.kc.modules.canvas.service import (
     create_canvas_thread,
     delete_canvas_thread,
     get_or_create_canvas_session,
+    list_all_canvas_conversations,
     list_boards_dashboard,
     list_canvas_sessions,
     list_canvas_threads,
+    rename_canvas_session,
     rewind_canvas_turn,
     save_board_scene,
     strip_internal_canvas_state,
@@ -141,7 +144,11 @@ from src.kc.modules.chat.project_summary import (
     enqueue_project_summary_refresh,
     get_project_summary,
 )
-from src.kc.modules.chat.turns import canvas_turn_manager, chat_turn_manager
+from src.kc.modules.chat.turns import (
+    canvas_turn_manager,
+    chat_turn_manager,
+    post_turn_tasks,
+)
 from src.kc.modules.exports import (
     MEDIA_TYPES,
     ArtifactExportFormat,
@@ -394,17 +401,24 @@ async def global_daily_limit_middleware(request: Request, call_next):
         assert_not_shutdown_sync()
         # Only meter mutating API requests in Postgres; read-only GET polling (/jobs, /documents, etc.)
         # still respects the circuit breaker above without burning DB connections or tripping the daily cap.
+        # Run the low-cost `api_request` increment asynchronously so mutating UI actions (e.g. New Chat,
+        # scene saves) never block on 4+ remote DB round-trips before entering the route handler.
         if request.method != "GET" and get_session not in app.dependency_overrides:
-            try:
-                await consume_global_resource(
-                    None,
-                    kind="api_request",
-                    amount=1,
-                    cap=settings.global_daily_api_requests,
-                    cost_micros=usd_to_micros(settings.cost_per_api_request_usd),
-                )
-            except (OSError, TimeoutError, SQLAlchemyError, RuntimeError, AttributeError) as db_exc:
-                logging.getLogger(__name__).debug("Skipping global api_request DB meter (DB unavailable): %s", db_exc)
+            async def _meter_api_request_bg() -> None:
+                try:
+                    await consume_global_resource(
+                        None,
+                        kind="api_request",
+                        amount=1,
+                        cap=settings.global_daily_api_requests,
+                        cost_micros=usd_to_micros(settings.cost_per_api_request_usd),
+                    )
+                except AppShutdownError:
+                    pass
+                except (OSError, TimeoutError, SQLAlchemyError, RuntimeError, AttributeError) as db_exc:
+                    logging.getLogger(__name__).debug("Skipping global api_request DB meter (DB unavailable): %s", db_exc)
+
+            post_turn_tasks.spawn(_meter_api_request_bg(), name="meter-api-request")
     except AppShutdownError as exc:
         return _shutdown_json_response(exc)
     response = await call_next(request)
@@ -531,6 +545,17 @@ def _http_error_for_domain_exc(exc: Exception) -> HTTPException | None:
                     "code": "UPSTREAM_TIMEOUT",
                     "message": (
                         "The selected model took too long to respond. Try switching to a faster model or setting Reasoning Effort to Low."
+                    ),
+                },
+            )
+        if exc.status_code in (502, 503, 529):
+            return HTTPException(
+                status_code=503,
+                detail={
+                    "code": "UPSTREAM_LLM_ERROR",
+                    "message": (
+                        f"The selected AI model is temporarily unavailable upstream (HTTP {exc.status_code}). "
+                        "Please retry in a moment or switch to a faster model."
                     ),
                 },
             )
@@ -1578,8 +1603,16 @@ async def upload(project_uuid: uuid.UUID, user: CurrentUser, session: DBSession,
                 INSERT INTO jobs (project_uuid, user_uuid, doc_uuid, type, idempotency_key)
                 VALUES (:pid, :uid, :docid, 'ingest', :key)
                 ON CONFLICT (idempotency_key) DO UPDATE
-                SET status = 'queued', attempts = 0, run_after = now(), error = NULL, finished_at = NULL
-                WHERE jobs.status IN ('failed', 'dead')
+                SET status = 'queued',
+                    attempts = 0,
+                    run_after = now(),
+                    error = NULL,
+                    stage = NULL,
+                    cancel_requested = false,
+                    locked_by = NULL,
+                    locked_until = NULL,
+                    finished_at = NULL
+                WHERE jobs.status IN ('failed', 'dead', 'cancelled', 'succeeded')
                 RETURNING job_id
                 """
             ),
@@ -4553,6 +4586,74 @@ async def create_project_canvas_session_route(
         _raise_domain_http_error(exc)
 
 
+@app.patch("/projects/{project_uuid}/canvas/sessions/{session_uuid}")
+async def rename_project_canvas_session_route(
+    project_uuid: uuid.UUID,
+    session_uuid: uuid.UUID,
+    body: RenameCanvasSessionRequest,
+    user: CurrentUser,
+    session: DBSession,
+):
+    await _ensure_member(
+        session, project_uuid=project_uuid, user_uuid=str(user["user_uuid"]), require_write=True
+    )
+    try:
+        return await rename_canvas_session(
+            session,
+            project_uuid=str(project_uuid),
+            session_uuid=str(session_uuid),
+            user_uuid=str(user["user_uuid"]),
+            title=body.title,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
+@app.get("/canvas/conversations")
+async def list_all_canvas_conversations_route(
+    user: CurrentUser,
+    session: DBSession,
+    project_uuid: uuid.UUID | None = None,
+    session_uuid: uuid.UUID | None = None,
+    search: str | None = None,
+    limit: int = 250,
+):
+    u_str = str(user["user_uuid"])
+    p_str = str(project_uuid) if project_uuid else None
+    if project_uuid is not None:
+        await _ensure_member(session, project_uuid=project_uuid, user_uuid=u_str)
+    use_cache = isinstance(session, AsyncSession)
+    cache_key = f"canvas_convos:{u_str}:{p_str or ''}:{session_uuid or ''}:{(search or '').strip().lower()}:{limit}"
+    if use_cache:
+        hit, cached = read_response_cache.get(cache_key)
+        if hit:
+            return cached
+    try:
+        res = await list_all_canvas_conversations(
+            session,
+            user_uuid=u_str,
+            project_uuid=p_str,
+            session_uuid=str(session_uuid) if session_uuid else None,
+            search=search,
+            limit=limit,
+        )
+        if use_cache:
+            tags = {user_tag(u_str), "global:canvas_conversations"}
+            if p_str:
+                tags.add(project_tag(p_str))
+            for item in res.get("conversations", []):
+                if item.get("project_uuid"):
+                    tags.add(project_tag(str(item["project_uuid"])))
+            read_response_cache.set(cache_key, res, ttl=15.0, tags=tuple(tags))
+        return res
+    except Exception as exc:  # noqa: BLE001
+        if hasattr(session, "rollback"):
+            await session.rollback()
+        _raise_domain_http_error(exc)
+
+
 @app.get("/projects/{project_uuid}/canvas/threads")
 async def list_project_canvas_threads_route(
     project_uuid: uuid.UUID,
@@ -4582,6 +4683,7 @@ async def create_project_canvas_thread_route(
     body: CreateCanvasThreadRequest,
     user: CurrentUser,
     session: DBSession,
+    lightweight: bool = False,
     x_llm_api_key: str | None = Header(default=None),
 ):
     await _ensure_member(
@@ -4631,6 +4733,7 @@ async def create_project_canvas_thread_route(
             initial_summary=initial_summary,
             compacted_message_count=compacted_cnt,
             commit=True,
+            lightweight=lightweight,
         )
     except Exception as exc:  # noqa: BLE001
         if hasattr(session, "rollback"):
@@ -5120,10 +5223,38 @@ async def resume_canvas_turn_stream_route(
             },
         )
 
-    # DB fallback if turn already finished, is running on another replica, or container restarted
+    # DB fallback if turn already finished, is running on another replica, or container restarted.
+    # Resolve the turn's actual `convo_uuid` first so non-default canvas threads (Chat 2/3/4...)
+    # are loaded accurately instead of defaulting to the first canvas session.
     use_detached_poll = get_session not in app.dependency_overrides and hasattr(session, "execute")
+    turn_convo_uuid: str | None = None
+    if hasattr(session, "execute"):
+        try:
+            convo_row = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT m.convo_uuid
+                        FROM messages m
+                        JOIN conversations c ON c.convo_uuid = m.convo_uuid
+                        WHERE m.message_uuid = CAST(:m AS uuid)
+                          AND c.project_uuid = CAST(:p AS uuid)
+                        LIMIT 1
+                        """
+                    ),
+                    {"m": str(turn_id), "p": str(project_uuid)},
+                )
+            ).mappings().first()
+            if convo_row and convo_row.get("convo_uuid"):
+                turn_convo_uuid = str(convo_row["convo_uuid"])
+        except Exception:  # noqa: BLE001, S110
+            pass
+
     sess_payload = await get_or_create_canvas_session(
-        session, project_uuid=str(project_uuid), user_uuid=str(user["user_uuid"])
+        session,
+        project_uuid=str(project_uuid),
+        user_uuid=str(user["user_uuid"]),
+        convo_uuid=turn_convo_uuid,
     )
     if use_detached_poll and hasattr(session, "close"):
         await session.close()

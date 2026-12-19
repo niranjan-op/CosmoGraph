@@ -1,6 +1,7 @@
 """Per-turn server-scoped, capped, deduplicated LangChain tools for the simple agent (D029 §6.2)."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -194,7 +195,7 @@ class _SearchArgs(BaseModel):
         default=None,
         description="Optional list of ticked filenames or document UUIDs to restrict search to; omit to search all ticked files",
     )
-    k: int = Field(default=12, description="Number of passages to retrieve (1-15)")
+    k: int = Field(default=8, description="Number of passages to retrieve (1-15)")
 
     @field_validator("files", mode="before")
     @classmethod
@@ -344,6 +345,26 @@ def _enrich_chunk_for_model(chunk: dict[str, Any], docs_meta: dict[str, dict[str
     return enriched
 
 
+def _compact_chunk_for_llm(chunk: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal ranking/payload metadata from search JSON sent to the LLM to cut per-round tokens."""
+    out: dict[str, Any] = {
+        "chunk_id": chunk.get("chunk_id"),
+        "doc_uuid": chunk.get("doc_uuid"),
+        "filename": chunk.get("filename"),
+        "cite_as": chunk.get("cite_as"),
+        "text": chunk.get("text"),
+    }
+    if chunk.get("heading_path"):
+        out["heading_path"] = chunk["heading_path"]
+    if chunk.get("page_start") is not None:
+        out["page_start"] = chunk["page_start"]
+    if chunk.get("page_end") is not None and chunk.get("page_end") != chunk.get("page_start"):
+        out["page_end"] = chunk["page_end"]
+    if chunk.get("node_uuid"):
+        out["node_uuid"] = chunk["node_uuid"]
+    return out
+
+
 def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
     """Construct the request-scoped, capped, deduplicated LangChain tool list for one turn."""
     tools: list[BaseTool] = []
@@ -352,10 +373,10 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
         query: str,
         mode: Literal["hybrid", "keyword", "semantic"] = "hybrid",
         files: list[str] | None = None,
-        k: int = 12,
+        k: int = 8,
     ) -> str:
         clean_q = (query or "").strip()
-        clamped_k = max(1, min(int(k or 12), 15))
+        clamped_k = max(1, min(int(k or 8), 15))
         norm_args: dict[str, Any] = {
             "query": clean_q,
             "mode": mode,
@@ -437,7 +458,8 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
         enriched_rows = [_enrich_chunk_for_model(r, ctx.docs_meta) for r in rows]
         _index_tool_shown_objects(enriched_rows, ctx.shown_chunks, ctx.shown_nodes, ctx.relationships)
         ctx.tool_outputs.append({"tool": "search", "args": norm_args, "result": enriched_rows})
-        out_str = json.dumps(enriched_rows, default=str)
+        llm_rows = [_compact_chunk_for_llm(r) for r in enriched_rows]
+        out_str = json.dumps(llm_rows, ensure_ascii=False, separators=(",", ":"), default=str)
         ctx.seen.add(key)
         ctx._seen_results[key] = out_str
         return out_str
@@ -524,7 +546,9 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                 return out_str
 
             try:
-                if ctx.session is not None:
+                # On live AsyncSession instances, open a short-lived SessionLocal() so parallel
+                # tool calls never share one asyncpg connection across asyncio.gather.
+                if ctx.session is not None and not isinstance(ctx.session, AsyncSession):
                     t_result = await route_and_execute_web_search(
                         ctx.session,
                         user_uuid=ctx.user_uuid,
@@ -549,6 +573,7 @@ def build_turn_tools(ctx: TurnToolContext) -> list[BaseTool]:
                             base_url=ctx.base_url,
                             search_limits_override=ctx.search_limits_override,
                         )
+                        await web_sess.commit()
                 for item in t_result.get("results") or []:
                     u = str(item.get("url") or "").strip()
                     if u:
@@ -850,6 +875,9 @@ def coerce_tool_args(raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
     return None, f"unsupported tool arguments type: {type(raw_args).__name__}"
 
 
+_SEQUENTIAL_TOOLS = frozenset({"create_document", "propose_graph_update"})
+
+
 async def execute_tool_calls(
     calls: list[dict[str, Any]],
     *,
@@ -860,6 +888,8 @@ async def execute_tool_calls(
 ) -> tuple[list[ToolMessage], list[tuple[str, str, dict[str, Any]]]]:
     """Run tool calls, returning ToolMessages (errors as `TOOL_ERROR`) plus `(call_id, name, coerced_args)` for terminal calls.
 
+    Independent read-only tool calls in the same turn run concurrently via `asyncio.gather` while
+    preserving original call order for the returned `ToolMessage` list.
     Terminal tools are never executed and get no ToolMessage on success: the caller validates their
     args and answers every terminal call id. Calls with uncoercible args get a `TOOL_ERROR` message
     and no entry in the returned terminal list.
@@ -869,8 +899,10 @@ async def execute_tool_calls(
         if emit_trace is not None:
             await emit_trace(step)
 
-    tool_messages: list[ToolMessage] = []
     terminal_calls: list[tuple[str, str, dict[str, Any]]] = []
+    # Ordered slots matching non-terminal calls; filled either immediately (errors) or by tool execution.
+    result_slots: list[ToolMessage | None] = []
+    pending_exec: list[tuple[int, str, str, dict[str, Any], BaseTool]] = []
 
     for call in calls:
         call_id = call["id"]
@@ -878,7 +910,7 @@ async def execute_tool_calls(
         coerced_args, coerce_err = coerce_tool_args(call.get("args"))
 
         if coerce_err is not None or coerced_args is None:
-            tool_messages.append(
+            result_slots.append(
                 ToolMessage(
                     content=f"TOOL_ERROR: {coerce_err}",
                     tool_call_id=call_id,
@@ -894,7 +926,7 @@ async def execute_tool_calls(
 
         tool_obj = tools_by_name.get(t_name)
         if tool_obj is None:
-            tool_messages.append(
+            result_slots.append(
                 ToolMessage(
                     content=f"TOOL_ERROR: unknown tool {t_name!r}",
                     tool_call_id=call_id,
@@ -904,7 +936,18 @@ async def execute_tool_calls(
             )
             continue
 
-        step_id = f"tr-tool-{step_counter()}"
+        slot_idx = len(result_slots)
+        result_slots.append(None)
+        pending_exec.append((slot_idx, call_id, t_name, coerced_args, tool_obj))
+
+    async def _run_one_tool(
+        slot_idx: int,
+        call_id: str,
+        t_name: str,
+        coerced_args: dict[str, Any],
+        tool_obj: BaseTool,
+        step_id: str,
+    ) -> None:
         trace_kind, running_title, done_title, arg_hint = _tool_trace_meta(t_name, coerced_args)
         await trace(
             {
@@ -961,13 +1004,35 @@ async def execute_tool_calls(
             done_step["output"] = res_preview
         await trace(done_step)
 
-        tool_messages.append(
-            ToolMessage(
-                content=output_text,
-                tool_call_id=call_id,
-                name=t_name,
-                status="error" if effective_error else "success",
-            )
+        result_slots[slot_idx] = ToolMessage(
+            content=output_text,
+            tool_call_id=call_id,
+            name=t_name,
+            status="error" if effective_error else "success",
         )
 
+    can_parallelize = (
+        len(pending_exec) > 1
+        and all(t_name not in _SEQUENTIAL_TOOLS for _, _, t_name, _, _ in pending_exec)
+        and len({(t_name, json.dumps(c_args, sort_keys=True, default=str)) for _, _, t_name, c_args, _ in pending_exec})
+        == len(pending_exec)
+    )
+
+    if can_parallelize:
+        step_ids = [f"tr-tool-{step_counter()}" for _ in pending_exec]
+        await asyncio.gather(
+            *(
+                _run_one_tool(slot_idx, call_id, t_name, coerced_args, tool_obj, step_id)
+                for (slot_idx, call_id, t_name, coerced_args, tool_obj), step_id in zip(
+                    pending_exec, step_ids, strict=True
+                )
+            )
+        )
+    else:
+        for slot_idx, call_id, t_name, coerced_args, tool_obj in pending_exec:
+            await _run_one_tool(
+                slot_idx, call_id, t_name, coerced_args, tool_obj, f"tr-tool-{step_counter()}"
+            )
+
+    tool_messages = [m for m in result_slots if m is not None]
     return tool_messages, terminal_calls

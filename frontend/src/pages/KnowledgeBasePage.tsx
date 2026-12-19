@@ -116,8 +116,8 @@ export function KnowledgeBasePage(): React.ReactElement {
   )
   const hasWarmKbCache = Boolean(
     projectId &&
-      store.projects.some((p) => p.project_uuid === projectId) &&
-      (initialCachedKbStats !== null || initialCachedArtifacts !== null),
+    store.projects.some((p) => p.project_uuid === projectId) &&
+    (initialCachedKbStats !== null || initialCachedArtifacts !== null),
   )
   const [loading, setLoading] = useState(() => !hasWarmKbCache)
   const [pageError, setPageError] = useState<string | null>(null)
@@ -400,7 +400,7 @@ export function KnowledgeBasePage(): React.ReactElement {
     setUploading(true)
     setStatusBanner(null)
     try {
-      const { uploaded, errors } = await enqueueWorkspaceDocuments(
+      const { uploaded, duplicates, errors } = await enqueueWorkspaceDocuments(
         user?.idToken,
         project.project_uuid,
         Array.from(files),
@@ -446,15 +446,24 @@ export function KnowledgeBasePage(): React.ReactElement {
           kind: 'err',
           text: errors.join(' '),
         })
+      } else if (duplicates.length > 0 && uploaded.length === 0) {
+        setStatusBanner({
+          kind: 'err',
+          text: `Already in this project (skipped duplicate): ${duplicates.join(', ')}.`,
+        })
       } else if (errors.length > 0) {
         setStatusBanner({
           kind: 'err',
           text: `Queued ${uploaded.map((d) => d.filename).join(', ')}. Some files could not be uploaded: ${errors.join(' ')}`,
         })
       } else if (uploaded.length > 0) {
+        const dupSuffix =
+          duplicates.length > 0
+            ? ` Skipped duplicate${duplicates.length === 1 ? '' : 's'}: ${duplicates.join(', ')}.`
+            : ''
         setStatusBanner({
           kind: 'ok',
-          text: `Queued ${uploaded.map((d) => d.filename).join(', ')} for background indexing. Processing continues even if you refresh or leave this page.`,
+          text: `Queued ${uploaded.map((d) => d.filename).join(', ')} for background indexing. Processing continues even if you refresh or leave this page.${dupSuffix}`,
         })
       }
     } catch (err) {

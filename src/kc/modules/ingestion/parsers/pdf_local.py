@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import re
 import statistics
 from collections import Counter
 from typing import Any
@@ -40,6 +41,173 @@ VECTOR_CURVE_DIAGRAM_THRESHOLD = 10
 VECTOR_PRIMITIVE_DIAGRAM_THRESHOLD = 35
 MULTI_COLUMN_MIN_WORDS = 45
 PDF_RENDER_SCALE = 2  # ~144 DPI for vision LLM readability without oversized PNGs
+LARGE_PDF_FAST_THRESHOLD = 40  # Switch to C-speed pypdfium2 text extraction at >= 40 pages
+_PDFIUM_OBJ_PATH = 2
+_PDFIUM_OBJ_IMAGE = 3
+_HEADING_PREFIX_RE = re.compile(
+    r"^(?:part|chapter|book|section|appendix|epilogue|prologue|preface|introduction)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_pdfium_page_markdown(raw_text: str) -> str:
+    """Normalize pypdfium2 page text into clean Markdown paragraphs and obvious chapter headings."""
+    cleaned = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return ""
+    blocks: list[str] = []
+    para_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal para_lines
+        if para_lines:
+            merged = " ".join(para_lines).strip()
+            if merged:
+                blocks.append(merged)
+            para_lines = []
+
+    for raw_line in cleaned.split("\n"):
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            _flush()
+            continue
+        is_short_heading = (
+            3 <= len(line) <= 90
+            and not line.endswith((".", ",", ";", ":"))
+            and (
+                bool(_HEADING_PREFIX_RE.match(line))
+                or (line.isupper() and sum(c.isalpha() for c in line) >= 3)
+            )
+        )
+        if is_short_heading:
+            _flush()
+            blocks.append(f"## {line}")
+            continue
+        para_lines.append(line)
+    _flush()
+    return "\n\n".join(blocks)
+
+
+def _inspect_and_parse_large_pdf_pdfium(
+    data: bytes,
+    filename: str,
+    *,
+    allow_smart_skip: bool = True,
+    always_build_doc: bool = False,
+    parser_tier: str = "local_smart_skip",
+) -> tuple[PdfComplexityReport, ParsedDocument | None]:
+    """C-speed `pypdfium2` inspection + text extraction for large PDFs (>= 40 pages).
+
+    Avoids pure-Python `pdfplumber` taking 15-30+ minutes and hundreds of MB of RAM on
+    book-length PDFs while still detecting scanned PDFs and diagram-heavy decks.
+    """
+    import pypdfium2
+
+    scanned_pages: list[int] = []
+    diagram_pages: list[int] = []
+    raster_image_pages: list[int] = []
+    rich_text_pages = 0
+    page_texts: list[str] = []
+
+    pdf = pypdfium2.PdfDocument(data)
+    try:
+        page_count = max(1, len(pdf))
+        for page_no in range(1, page_count + 1):
+            page = pdf[page_no - 1]
+            try:
+                tp = page.get_textpage()
+                try:
+                    raw_txt = tp.get_text_range() or ""
+                finally:
+                    tp.close()
+                stripped = raw_txt.strip()
+                char_count = len(stripped)
+                if char_count >= 120:
+                    rich_text_pages += 1
+
+                img_count = 0
+                path_count = 0
+                try:
+                    for _ in page.get_objects(filter=[_PDFIUM_OBJ_IMAGE]):
+                        img_count += 1
+                        if img_count >= 2:
+                            break
+                    for _ in page.get_objects(filter=[_PDFIUM_OBJ_PATH]):
+                        path_count += 1
+                        if path_count >= 80:
+                            break
+                except Exception:  # noqa: BLE001
+                    img_count = 0
+                    path_count = 0
+
+                if img_count > 0:
+                    raster_image_pages.append(page_no)
+                if path_count >= 80:
+                    diagram_pages.append(page_no)
+                if char_count < SCANNED_PAGE_MAX_CHARS and (img_count > 0 or path_count >= 10):
+                    scanned_pages.append(page_no)
+
+                if allow_smart_skip or always_build_doc:
+                    page_texts.append(raw_txt)
+            finally:
+                page.close()
+    finally:
+        pdf.close()
+
+    # Book / long-prose heuristic: if >= 85% of pages carry rich extractable text and almost
+    # none are scanned or vector diagrams, scattered decorative chapter ornaments should NOT
+    # force expensive cloud parsing or slow pure-Python pdfplumber re-parsing.
+    prose_ratio = rich_text_pages / max(1, page_count)
+    scanned_ratio = len(scanned_pages) / max(1, page_count)
+    is_large_prose_book = (
+        prose_ratio >= 0.85
+        and scanned_ratio <= 0.05
+        and len(diagram_pages) <= max(2, int(page_count * 0.03))
+    )
+
+    effective_raster_pages = [] if is_large_prose_book else raster_image_pages
+    effective_scanned_pages = [] if is_large_prose_book else scanned_pages
+    effective_diagram_pages = [] if is_large_prose_book else diagram_pages
+
+    reasons: list[str] = []
+    if effective_scanned_pages:
+        reasons.append(f"scanned_or_low_text_pages={effective_scanned_pages[:5]}")
+    if effective_raster_pages:
+        reasons.append(f"embedded_image_pages={effective_raster_pages[:5]}")
+    if effective_diagram_pages:
+        reasons.append(f"vector_diagram_pages={effective_diagram_pages[:5]}")
+
+    report = PdfComplexityReport(
+        page_count=page_count,
+        is_simple_text_only=len(reasons) == 0,
+        reasons=reasons,
+        scanned_pages=effective_scanned_pages,
+        diagram_pages=effective_diagram_pages,
+        raster_image_pages=effective_raster_pages,
+        table_pages=[],
+        multi_column_pages=[],
+    )
+
+    parsed_doc: ParsedDocument | None = None
+    if (allow_smart_skip and report.is_simple_text_only) or always_build_doc:
+        pages = [
+            ParsedPage(
+                page_no=idx,
+                markdown=_format_pdfium_page_markdown(txt),
+                tables=[],
+                figures=[],
+            )
+            for idx, txt in enumerate(page_texts, start=1)
+        ]
+        parsed_doc = ParsedDocument(
+            filename=filename,
+            page_count=max(1, len(pages), page_count),
+            pages=pages or [ParsedPage(page_no=1, markdown="")],
+            doc_kind="other",
+            parser_tier=parser_tier,
+        )
+
+    return report, parsed_doc
 
 
 def count_pdf_pages(data: bytes) -> int:
@@ -133,9 +301,18 @@ def inspect_and_maybe_parse_simple_pdf(
     allow_smart_skip: bool = True,
 ) -> tuple[PdfComplexityReport, ParsedDocument | None]:
     """Single-pass PDF pre-flight; immediately builds ParsedDocument on Smart Skip without re-opening pdfplumber."""
+    page_count = count_pdf_pages(data)
+    if page_count >= LARGE_PDF_FAST_THRESHOLD:
+        return _inspect_and_parse_large_pdf_pdfium(
+            data,
+            filename,
+            allow_smart_skip=allow_smart_skip,
+            always_build_doc=False,
+            parser_tier="local_smart_skip",
+        )
+
     import pdfplumber
 
-    page_count = count_pdf_pages(data)
     scanned_pages: list[int] = []
     diagram_pages: list[int] = []
     table_pages: list[int] = []
@@ -215,6 +392,9 @@ def inspect_and_maybe_parse_simple_pdf(
                 words = page.extract_words(keep_blank_chars=False, use_text_flow=False) or []
                 if _is_multi_column_page(words, page_w):
                     multi_column_pages.append(page_no)
+
+            if hasattr(page, "flush_cache"):
+                page.flush_cache()
 
         meaningful_imgs = _filter_non_decorative_pdf_images(raw_page_images, page_count)
         raster_image_pages = sorted(meaningful_imgs.keys())
@@ -376,15 +556,25 @@ def _page_lines_with_headings(
     return "\n\n".join(paragraphs)
 
 
-def _extract_pdf_raster_figures(data: bytes, page_count: int) -> dict[int, list[ParsedFigure]]:
+def _extract_pdf_raster_figures(
+    data: bytes,
+    page_count: int,
+    *,
+    max_figures: int | None = None,
+) -> dict[int, list[ParsedFigure]]:
     """Extract non-decorative embedded raster images per page using `pypdf` (BSD-3-Clause)."""
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(data))
     raw_by_page: list[list[tuple[str, bytes]]] = []
     hash_page_counts: Counter[str] = Counter()
+    total_extracted = 0
+    hard_cap = max(1, int(max_figures)) if max_figures is not None else None
 
     for page in reader.pages:
+        if hard_cap is not None and total_extracted >= hard_cap:
+            raw_by_page.append([])
+            continue
         page_imgs: list[tuple[str, bytes]] = []
         seen_on_page: set[str] = set()
         try:
@@ -393,6 +583,8 @@ def _extract_pdf_raster_figures(data: bytes, page_count: int) -> dict[int, list[
             logger.warning("Failed listing embedded images on PDF page: %s", exc)
             images_iter = []
         for img_file in images_iter:
+            if hard_cap is not None and total_extracted >= hard_cap:
+                break
             try:
                 blob = img_file.data
             except Exception as exc:  # noqa: BLE001
@@ -408,6 +600,7 @@ def _extract_pdf_raster_figures(data: bytes, page_count: int) -> dict[int, list[
                 continue
             seen_on_page.add(h)
             page_imgs.append((h, png_bytes))
+            total_extracted += 1
         for h in seen_on_page:
             hash_page_counts[h] += 1
         raw_by_page.append(page_imgs)
@@ -478,8 +671,13 @@ def parse_pdf_local(
     if include_vision_crops:
         from src.kc.core.config import settings
 
+        max_render = max(1, int(getattr(settings, "pdf_max_rendered_pages", 25)))
         try:
-            raster_by_page = _extract_pdf_raster_figures(data, report.page_count)
+            raster_by_page = _extract_pdf_raster_figures(
+                data,
+                report.page_count,
+                max_figures=max_render if report.page_count >= LARGE_PDF_FAST_THRESHOLD else None,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("PDF raster figure extraction failed for %s: %s", filename, exc)
             raster_by_page = {}
@@ -487,7 +685,6 @@ def parse_pdf_local(
         # Render pages that contain vector diagrams or scanned content (which `pypdf.images` misses)
         pages_to_render = sorted(set(report.diagram_pages) | set(report.scanned_pages))
         if pages_to_render:
-            max_render = max(1, int(getattr(settings, "pdf_max_rendered_pages", 25)))
             if len(pages_to_render) > max_render:
                 logger.warning(
                     "PDF %s has %d visual/scanned pages; rendering first %d (pdf_max_rendered_pages)",
@@ -500,6 +697,32 @@ def parse_pdf_local(
             except Exception as exc:  # noqa: BLE001
                 logger.warning("PDF page rendering failed for %s: %s", filename, exc)
                 rendered_pages = {}
+
+    # Fast C-speed text extraction for large PDFs (>= 40 pages) so Tier-3 fallback never takes 20+ min
+    if report.page_count >= LARGE_PDF_FAST_THRESHOLD:
+        _, fast_doc = _inspect_and_parse_large_pdf_pdfium(
+            data,
+            filename,
+            allow_smart_skip=False,
+            always_build_doc=True,
+            parser_tier=parser_tier,
+        )
+        if fast_doc is not None:
+            if include_vision_crops and (rendered_pages or raster_by_page):
+                for p in fast_doc.pages:
+                    if p.page_no in rendered_pages:
+                        p.figures.append(
+                            ParsedFigure(
+                                picture_id=f"#/page_render/{p.page_no}",
+                                page_no=p.page_no,
+                                caption=f"Page {p.page_no} visual content",
+                                png_bytes=rendered_pages[p.page_no],
+                                source="page_render",
+                            )
+                        )
+                    elif p.page_no in raster_by_page:
+                        p.figures.extend(raster_by_page[p.page_no])
+            return fast_doc
 
     pages: list[ParsedPage] = []
     table_idx = 0
@@ -558,6 +781,8 @@ def parse_pdf_local(
                     figures=page_figures,
                 )
             )
+            if hasattr(page, "flush_cache"):
+                page.flush_cache()
 
     return ParsedDocument(
         filename=filename,

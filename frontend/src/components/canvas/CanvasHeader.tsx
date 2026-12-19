@@ -11,6 +11,7 @@ import {
   MoonIcon,
   MoreHorizontalIcon,
   PenToolIcon,
+  PencilIcon,
   PlusIcon,
   Redo2Icon,
   RefreshCwIcon,
@@ -341,6 +342,7 @@ export interface CanvasBoardBarProps {
   activeSessionUuid?: string | null
   activeSessionTitle?: string
   onSelectSession?: (session: CanvasSessionSummary) => void
+  onRenameSession?: (sessionUuid: string, title: string) => Promise<void>
   onCreateSession?: (payload: {
     title: string
     template_id: BoardTemplateId
@@ -350,6 +352,7 @@ export interface CanvasBoardBarProps {
   onCreateThread?: (opts?: { boardUuid?: string | null }) => void
   onSwitchPhase: (phase: CanvasPhase) => void
   onSelectBoard: (boardUuid: string) => void
+  onRenameBoard?: (boardUuid: string, title: string) => Promise<void>
   onCreateBoard: (payload: {
     phase: CanvasPhase
     title: string
@@ -383,10 +386,12 @@ export function CanvasBoardBar({
   activeSessionUuid,
   activeSessionTitle,
   onSelectSession,
+  onRenameSession,
   onCreateSession,
   onCreateThread,
   onSwitchPhase,
   onSelectBoard,
+  onRenameBoard,
   onCreateBoard,
   onCreateBoardPack,
   onDeleteBoard,
@@ -414,6 +419,18 @@ export function CanvasBoardBar({
   const [newSessionBoardKind, setNewSessionBoardKind] = useState<DiagramKind>('flowchart')
   const [newSessionTemplate, setNewSessionTemplate] = useState<BoardTemplateId>('blank')
   const [creatingSession, setCreatingSession] = useState(false)
+  const [renameSessionTarget, setRenameSessionTarget] = useState<{
+    sessionUuid: string
+    title: string
+  } | null>(null)
+  const [renameSessionDraft, setRenameSessionDraft] = useState('')
+  const [renamingSession, setRenamingSession] = useState(false)
+  const [renameBoardTarget, setRenameBoardTarget] = useState<{
+    boardUuid: string
+    title: string
+  } | null>(null)
+  const [renameBoardDraft, setRenameBoardDraft] = useState('')
+  const [renamingBoard, setRenamingBoard] = useState(false)
 
   const maxPerSession = boardLimits?.max_per_session ?? 15
   const maxPerProject = boardLimits?.max_per_project ?? 45
@@ -472,10 +489,38 @@ export function CanvasBoardBar({
     }
   }
 
+  const handleRenameSessionSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!onRenameSession || !renameSessionTarget) return
+    const clean = renameSessionDraft.trim()
+    if (!clean) return
+    setRenamingSession(true)
+    try {
+      await onRenameSession(renameSessionTarget.sessionUuid, clean)
+      setRenameSessionTarget(null)
+    } finally {
+      setRenamingSession(false)
+    }
+  }
+
+  const handleRenameBoardSubmit = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!onRenameBoard || !renameBoardTarget) return
+    const clean = renameBoardDraft.trim()
+    if (!clean) return
+    setRenamingBoard(true)
+    try {
+      await onRenameBoard(renameBoardTarget.boardUuid, clean)
+      setRenameBoardTarget(null)
+    } finally {
+      setRenamingBoard(false)
+    }
+  }
+
   return (
     <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background/80 px-3">
       <div className="flex min-w-0 flex-1 items-center gap-2">
-        {onSelectSession && sessions.length > 1 && (
+        {(onSelectSession || onRenameSession) && activeSessionUuid && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
@@ -483,41 +528,62 @@ export function CanvasBoardBar({
                 variant="ghost"
                 size="xs"
                 data-testid="kc-canvas-session-switcher"
-                className="h-7 max-w-40 shrink-0 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
-                title="Switch Canvas session or start a new idea"
+                className="h-7 max-w-44 shrink-0 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+                title={activeSessionTitle ? `Canvas: ${activeSessionTitle} — switch or rename` : 'Switch or rename Canvas'}
               >
-                <MessageSquareIcon className="size-3 shrink-0 text-cyan-500" aria-hidden="true" />
-                <span className="truncate">{activeSessionTitle || 'Canvas Session'}</span>
+                <PenToolIcon className="size-3 shrink-0 text-cyan-500" aria-hidden="true" />
+                <span className="truncate">{activeSessionTitle || 'Discovery Canvas'}</span>
                 <ChevronDownIcon className="size-3 shrink-0 opacity-70" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-64">
+            <DropdownMenuContent data-workspace-theme={theme} align="start" className="w-68">
               <DropdownMenuLabel className="text-[11px] font-medium text-muted-foreground">
-                Canvas Sessions ({sessions.length})
+                Canvases ({Math.max(1, sessions.length)})
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
-              <DropdownMenuGroup className="max-h-60 overflow-y-auto">
-                {sessions.map((s) => (
-                  <DropdownMenuItem
-                    key={s.session_uuid}
-                    onClick={() => onSelectSession(s)}
-                    className="flex items-center justify-between gap-2 text-xs"
-                  >
-                    <span
-                      className={
-                        s.session_uuid === activeSessionUuid
-                          ? 'truncate font-semibold text-primary'
-                          : 'truncate'
-                      }
+              {sessions.length > 0 && onSelectSession && (
+                <DropdownMenuGroup className="max-h-60 overflow-y-auto">
+                  {sessions.map((s) => (
+                    <DropdownMenuItem
+                      key={s.session_uuid}
+                      onClick={() => onSelectSession(s)}
+                      className="flex items-center justify-between gap-2 text-xs"
                     >
-                      {s.title}
-                    </span>
-                    <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
-                      {s.board_count}b{(s.thread_count ?? 1) > 1 ? ` · ${s.thread_count}c` : ''}
-                    </Badge>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuGroup>
+                      <span
+                        className={
+                          s.session_uuid === activeSessionUuid
+                            ? 'truncate font-semibold text-primary'
+                            : 'truncate'
+                        }
+                      >
+                        {s.title}
+                      </span>
+                      <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums">
+                        {s.board_count}b{(s.thread_count ?? 1) > 1 ? ` · ${s.thread_count}c` : ''}
+                      </Badge>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+              )}
+              {canEdit && onRenameSession && activeSessionUuid && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem
+                      data-testid="kc-canvas-rename-session-item"
+                      onClick={() => {
+                        const cur = activeSessionTitle || 'Discovery Canvas'
+                        setRenameSessionTarget({ sessionUuid: activeSessionUuid, title: cur })
+                        setRenameSessionDraft(cur)
+                      }}
+                      className="gap-2 text-xs"
+                    >
+                      <PencilIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                      <span>Rename this canvas…</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </>
+              )}
               {canEdit && onCreateSession && (
                 <>
                   <DropdownMenuSeparator />
@@ -528,20 +594,29 @@ export function CanvasBoardBar({
                       className="gap-2 text-xs font-medium text-primary"
                     >
                       <PlusIcon className="size-3.5" aria-hidden="true" />
-                      <span>New board &amp; chat…</span>
+                      <span>New canvas &amp; chat…</span>
                     </DropdownMenuItem>
                   </DropdownMenuGroup>
                 </>
               )}
               {projectId && (
-                <DropdownMenuGroup>
-                  <DropdownMenuItem asChild className="gap-2 text-xs">
-                    <Link to={`/projects/${projectId}/boards`}>
-                      <LayoutGridIcon className="size-3.5" aria-hidden="true" />
-                      <span>All Boards Dashboard</span>
-                    </Link>
-                  </DropdownMenuItem>
-                </DropdownMenuGroup>
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuGroup>
+                    <DropdownMenuItem asChild className="gap-2 text-xs">
+                      <Link to={`/projects/${projectId}/boards?tab=chats`}>
+                        <MessageSquareIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
+                        <span>All Canvas Chats</span>
+                      </Link>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild className="gap-2 text-xs">
+                      <Link to={`/projects/${projectId}/boards`}>
+                        <LayoutGridIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                        <span>All Boards Studio</span>
+                      </Link>
+                    </DropdownMenuItem>
+                  </DropdownMenuGroup>
+                </>
               )}
             </DropdownMenuContent>
           </DropdownMenu>
@@ -598,7 +673,12 @@ export function CanvasBoardBar({
               <TabsTrigger
                 key={board.board_uuid}
                 value={board.board_uuid}
-                title={`${board.title} (${DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind})`}
+                onDoubleClick={() => {
+                  if (!canEdit || !onRenameBoard) return
+                  setRenameBoardTarget({ boardUuid: board.board_uuid, title: board.title })
+                  setRenameBoardDraft(board.title)
+                }}
+                title={`${board.title} (${DIAGRAM_KIND_LABELS[board.diagram_kind] || board.diagram_kind})${canEdit && onRenameBoard ? ' — double-click to rename' : ''}`}
                 className="shrink-0 grow-0 gap-1.5 px-2.5 text-xs"
               >
                 <span>{board.title}</span>
@@ -761,6 +841,33 @@ export function CanvasBoardBar({
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
+                {onRenameBoard && activeBoard && (
+                  <DropdownMenuItem
+                    data-testid="kc-canvas-rename-board-btn"
+                    onClick={() => {
+                      setRenameBoardTarget({ boardUuid: activeBoard.board_uuid, title: activeBoard.title })
+                      setRenameBoardDraft(activeBoard.title)
+                    }}
+                    className="gap-2 text-xs"
+                  >
+                    <PencilIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Rename board…</span>
+                  </DropdownMenuItem>
+                )}
+                {onRenameSession && activeSessionUuid && (
+                  <DropdownMenuItem
+                    data-testid="kc-canvas-more-rename-session-btn"
+                    onClick={() => {
+                      const cur = activeSessionTitle || 'Discovery Canvas'
+                      setRenameSessionTarget({ sessionUuid: activeSessionUuid, title: cur })
+                      setRenameSessionDraft(cur)
+                    }}
+                    className="gap-2 text-xs"
+                  >
+                    <PenToolIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                    <span>Rename canvas…</span>
+                  </DropdownMenuItem>
+                )}
                 {onVisualCheck && (
                   <DropdownMenuItem
                     disabled={agentBusy || visualChecking}
@@ -773,12 +880,20 @@ export function CanvasBoardBar({
                   </DropdownMenuItem>
                 )}
                 {projectId && (
-                  <DropdownMenuItem asChild className="gap-2 text-xs">
-                    <Link to={`/projects/${projectId}/boards`}>
-                      <LayoutGridIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                      <span>All Boards Studio</span>
-                    </Link>
-                  </DropdownMenuItem>
+                  <>
+                    <DropdownMenuItem asChild className="gap-2 text-xs">
+                      <Link to={`/projects/${projectId}/boards?tab=chats`}>
+                        <MessageSquareIcon className="size-3.5 text-cyan-500" aria-hidden="true" />
+                        <span>All Canvas Chats</span>
+                      </Link>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild className="gap-2 text-xs">
+                      <Link to={`/projects/${projectId}/boards`}>
+                        <LayoutGridIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                        <span>All Boards Studio</span>
+                      </Link>
+                    </DropdownMenuItem>
+                  </>
                 )}
               </DropdownMenuGroup>
               {activeBoard && boards.length > 1 && (
@@ -972,6 +1087,76 @@ export function CanvasBoardBar({
               </Button>
               <Button type="submit" disabled={creatingSession || projectBoardCount >= maxPerProject}>
                 {creatingSession ? 'Creating…' : 'Create Board & Chat'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(renameSessionTarget)}
+        onOpenChange={(open) => !open && setRenameSessionTarget(null)}
+      >
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename Canvas</DialogTitle>
+            <DialogDescription>
+              Update this Canvas name without changing individual chat thread titles.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleRenameSessionSubmit(e)} className="flex flex-col gap-4">
+            <Field>
+              <FieldLabel htmlFor="kc-rename-canvas-session-input">Canvas Name</FieldLabel>
+              <Input
+                id="kc-rename-canvas-session-input"
+                value={renameSessionDraft}
+                onChange={(e) => setRenameSessionDraft(e.target.value)}
+                placeholder="e.g. Notes App Architecture"
+                autoFocus
+                required
+                maxLength={120}
+              />
+            </Field>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setRenameSessionTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={renamingSession || !renameSessionDraft.trim()}>
+                {renamingSession ? 'Saving…' : 'Save Name'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(renameBoardTarget)}
+        onOpenChange={(open) => !open && setRenameBoardTarget(null)}
+      >
+        <DialogContent data-workspace-theme={theme} className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Rename Board</DialogTitle>
+            <DialogDescription>Give this diagram board tab a clear, memorable title.</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={(e) => void handleRenameBoardSubmit(e)} className="flex flex-col gap-4">
+            <Field>
+              <FieldLabel htmlFor="kc-rename-canvas-board-input">Board Title</FieldLabel>
+              <Input
+                id="kc-rename-canvas-board-input"
+                value={renameBoardDraft}
+                onChange={(e) => setRenameBoardDraft(e.target.value)}
+                placeholder="e.g. User Journey"
+                autoFocus
+                required
+                maxLength={100}
+              />
+            </Field>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setRenameBoardTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={renamingBoard || !renameBoardDraft.trim()}>
+                {renamingBoard ? 'Saving…' : 'Save Title'}
               </Button>
             </DialogFooter>
           </form>

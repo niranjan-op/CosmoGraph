@@ -193,6 +193,9 @@ export interface WorkspaceConversation {
   visibility: ConversationVisibility
   kind?: ConversationKind
   session_uuid?: string | null
+  session_title?: string | null
+  board_uuid?: string | null
+  board_title?: string | null
   board_count?: number
   excluded_doc_uuids: string[]
   summary?: string | null
@@ -354,7 +357,7 @@ export function toggleAppTheme(): 'dark' | 'light' {
 export function subscribeAppTheme(
   listener: (theme: 'dark' | 'light') => void,
 ): () => void {
-  if (typeof window === 'undefined') return () => {}
+  if (typeof window === 'undefined') return () => { }
 
   const onCustom = (event: Event): void => {
     const detail = (event as CustomEvent<'dark' | 'light'>).detail
@@ -1050,7 +1053,7 @@ export async function enqueueWorkspaceDocuments(
   projectUuid: string,
   files: File[],
   onProgress?: (statusText: string) => void,
-): Promise<{ uploaded: WorkspaceDocument[]; errors: string[] }> {
+): Promise<{ uploaded: WorkspaceDocument[]; duplicates: string[]; errors: string[] }> {
   const token = getEffectiveIdToken(idToken)
   if (!token) {
     throw new Error('Sign in required to upload source documents.')
@@ -1068,11 +1071,12 @@ export async function enqueueWorkspaceDocuments(
   }
   if (validFiles.length === 0) {
     if (errors.length > 0) throw new Error(errors.join(' '))
-    return { uploaded: [], errors: [] }
+    return { uploaded: [], duplicates: [], errors: [] }
   }
 
   // Enqueue every file onto the Postgres job queue concurrently (bounded) so a page refresh never drops remaining files.
   const uploadedIds = new Set<string>()
+  const duplicates: string[] = []
   const MAX_CONCURRENT_UPLOADS = 3
   let completedCount = 0
   let nextIndex = 0
@@ -1090,7 +1094,11 @@ export async function enqueueWorkspaceDocuments(
       const file = validFiles[idx]
       try {
         const res = await uploadDocumentApi(token, projectUuid, file, true)
-        uploadedIds.add(res.doc_uuid)
+        if (res.duplicate) {
+          duplicates.push(file.name)
+        } else {
+          uploadedIds.add(res.doc_uuid)
+        }
       } catch (err) {
         errors.push(
           err instanceof Error ? `${file.name}: ${err.message}` : `Failed to upload ${file.name}.`,
@@ -1111,7 +1119,7 @@ export async function enqueueWorkspaceDocuments(
   const uploaded = docs
     .filter((d) => uploadedIds.has(d.doc_uuid))
     .map(mapApiDocumentToWorkspace)
-  return { uploaded, errors }
+  return { uploaded, duplicates, errors }
 }
 
 export interface ResearchTaskProgress {

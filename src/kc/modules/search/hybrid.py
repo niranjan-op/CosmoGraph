@@ -2,6 +2,7 @@
 and Reciprocal Rank Fusion (RRF, D007, D012, D022)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Any, Literal
@@ -62,7 +63,10 @@ async def keyword_chunk_search(
             raise
         if bind_key is not None:
             _BM25_UNAVAILABLE_BINDS.add(bind_key)
-        logger.warning("BM25 extension/operator unavailable (%s); falling back to tsvector", exc)
+        logger.info(
+            "BM25 (pg_textsearch) unavailable on this database; using Postgres tsvector for keyword search "
+            "(set KEYWORD_ENGINE=tsvector to skip the initial check)."
+        )
         rows = await tsvector_search(session, project_uuid, query, k, excluded_docs=excluded_docs)
         return rows, "tsvector"
 
@@ -187,24 +191,44 @@ async def search_chunks(
     kw_hits: list[tuple[str, float]] = []
     kw_engine_used = settings.keyword_engine
 
-    if search_mode in ("hybrid", "vector"):
-        q_emb = query_embedding if query_embedding is not None else await embed_query(clean_q)
+    if search_mode == "hybrid" and query_embedding is None:
+        # Overlap local CPU ONNX query embedding with the Postgres keyword search I/O.
+        q_emb, (kw_hits, kw_engine_used) = await asyncio.gather(
+            embed_query(clean_q),
+            keyword_chunk_search(
+                session,
+                p_str,
+                clean_q,
+                candidate_pool,
+                excluded_docs=excluded_docs,
+            ),
+        )
         vec_hits = await vector_chunk_search(
             session,
             p_str,
             q_emb,
-            candidate_pool if search_mode == "hybrid" else k,
+            candidate_pool,
             excluded_docs=excluded_docs,
         )
+    else:
+        if search_mode in ("hybrid", "vector"):
+            q_emb = query_embedding if query_embedding is not None else await embed_query(clean_q)
+            vec_hits = await vector_chunk_search(
+                session,
+                p_str,
+                q_emb,
+                candidate_pool if search_mode == "hybrid" else k,
+                excluded_docs=excluded_docs,
+            )
 
-    if search_mode in ("hybrid", "keyword"):
-        kw_hits, kw_engine_used = await keyword_chunk_search(
-            session,
-            p_str,
-            clean_q,
-            candidate_pool if search_mode == "hybrid" else k,
-            excluded_docs=excluded_docs,
-        )
+        if search_mode in ("hybrid", "keyword"):
+            kw_hits, kw_engine_used = await keyword_chunk_search(
+                session,
+                p_str,
+                clean_q,
+                candidate_pool if search_mode == "hybrid" else k,
+                excluded_docs=excluded_docs,
+            )
 
     vec_rank_map = {cid: idx + 1 for idx, (cid, _) in enumerate(vec_hits)}
     kw_rank_map = {cid: idx + 1 for idx, (cid, _) in enumerate(kw_hits)}

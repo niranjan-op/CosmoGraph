@@ -223,6 +223,7 @@ export interface BoardDashboardItem {
   project_name: string
   convo_uuid: string
   conversation_title: string
+  session_title?: string
   project_role: 'owner' | 'edit' | 'view'
   phase: CanvasPhase
   title: string
@@ -242,6 +243,46 @@ export interface BoardsDashboardResponse {
   boards: BoardDashboardItem[]
   total: number
   limits: CanvasBoardLimits
+}
+
+export interface CanvasConversationHubItem {
+  convo_uuid: string
+  project_uuid: string
+  project_name: string
+  project_role: 'owner' | 'edit' | 'view'
+  session_uuid: string
+  session_title: string
+  board_uuid: string | null
+  board_title: string | null
+  board_diagram_kind?: DiagramKind | null
+  board_count: number
+  title: string
+  visibility: 'shared' | 'private'
+  is_primary: boolean
+  message_count: number
+  has_active_turn: boolean
+  last_message_preview?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface CanvasConversationSessionGroup {
+  session_uuid: string
+  project_uuid: string
+  project_name: string
+  project_role: 'owner' | 'edit' | 'view'
+  primary_convo_uuid: string
+  title: string
+  board_count: number
+  thread_count: number
+  message_count: number
+  updated_at?: string | null
+}
+
+export interface CanvasConversationsHubResponse {
+  conversations: CanvasConversationHubItem[]
+  sessions: CanvasConversationSessionGroup[]
+  total: number
 }
 
 export interface CanvasMessageRecord {
@@ -312,6 +353,7 @@ export interface CanvasSessionPayload {
   project_uuid: string
   project_name: string
   convo_uuid: string
+  session_title?: string
   conversation_title?: string
   thread_board_uuid?: string | null
   threads?: CanvasThreadSummary[]

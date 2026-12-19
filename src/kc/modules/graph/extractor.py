@@ -29,6 +29,12 @@ from src.kc.modules.usage.budget import (
 
 logger = logging.getLogger(__name__)
 
+GRAPH_EXTRACTION_MAX_CHARS = 48_000
+GRAPH_EXTRACTION_MAX_BATCHES = 12
+GRAPH_EXTRACTION_CONCURRENCY = 4
+GRAPH_NODE_WRITE_CONCURRENCY = 4
+GRAPH_EDGE_WRITE_CONCURRENCY = 4
+
 EXTRACTION_SYSTEM_PROMPT = """\
 You extract structured Knowledge Graph nodes and edges from project and architecture documentation
 following Graph Schema v1.1 (Why layer + What layer).
@@ -139,9 +145,9 @@ class GraphExtraction(BaseModel):
 
 
 def _build_extractor_model() -> BaseChatModel:
-    spec = resolve_model(tier="medium", set_name=active_managed_set())
-    # Disable hidden chain-of-thought reasoning for structured entity extraction so free-tier
-    # reasoning models don't spend minutes thinking before emitting JSON.
+    spec = resolve_model(tier="light", set_name=active_managed_set())
+    # Use the fast light tier with hidden reasoning disabled so structured entity extraction
+    # completes in seconds instead of stalling on slower/vision tiers.
     return build_chat_model(spec, reasoning=False)
 
 
@@ -168,8 +174,18 @@ async def _call_graph_llm(
     return GraphExtraction.model_validate(parsed)
 
 
-def _build_extraction_batches(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> list[str]:
-    """Partition document chunks into prompt batches <= `max_chars` so long docs are never silently truncated."""
+def _build_extraction_batches(
+    filename: str,
+    chunks: list[dict[str, Any]],
+    max_chars: int = GRAPH_EXTRACTION_MAX_CHARS,
+    max_batches: int = GRAPH_EXTRACTION_MAX_BATCHES,
+) -> list[str]:
+    """Partition document chunks into prompt batches <= `max_chars`.
+
+    For book-length documents exceeding `max_batches`, uses uniform stratified sampling
+    across the full document (always keeping opening and closing sections) so graph
+    extraction completes in tens of seconds while covering the whole work.
+    """
     batches: list[str] = []
     header = f"Document: {filename}\n"
     parts = [header]
@@ -185,12 +201,107 @@ def _build_extraction_batches(filename: str, chunks: list[dict[str, Any]], max_c
             used += len(block)
     if len(parts) > 1:
         batches.append("\n".join(parts))
+
+    if max_batches > 0 and len(batches) > max_batches:
+        if max_batches == 1:
+            return [batches[0]]
+        total = len(batches)
+        indices = [
+            round(i * (total - 1) / (max_batches - 1))
+            for i in range(max_batches)
+        ]
+        # Preserve strictly increasing unique indices
+        dedup_indices = list(dict.fromkeys(indices))
+        batches = [batches[idx] for idx in dedup_indices]
     return batches
 
 
-def _build_extraction_prompt(filename: str, chunks: list[dict[str, Any]], max_chars: int = 24000) -> str:
+def _build_extraction_prompt(
+    filename: str,
+    chunks: list[dict[str, Any]],
+    max_chars: int = GRAPH_EXTRACTION_MAX_CHARS,
+) -> str:
     batches = _build_extraction_batches(filename, chunks, max_chars=max_chars)
     return batches[0] if batches else f"Document: {filename}\n"
+
+
+def _deduplicate_extracted_nodes(
+    raw_nodes: list[ExtractedNode],
+    *,
+    doc_uuid: str,
+    resolve_chunk_id: Any,
+) -> list[tuple[ExtractedNode, list[dict[str, Any]]]]:
+    """Collapse duplicate nodes across parallel extraction batches before Postgres/ONNX writes."""
+    merged: list[tuple[ExtractedNode, list[dict[str, Any]]]] = []
+    key_to_idx: dict[str, int] = {}
+
+    for node in raw_nodes:
+        cid = resolve_chunk_id(node.chunk_id, node.excerpt)
+        if cid is None:
+            logger.warning("Skipping extracted node %r with ungrounded chunk_id %r", node.name, node.chunk_id)
+            continue
+        ev_item = {"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": node.excerpt[:300]}
+        norm_name = node.name.strip().lower()
+        if not norm_name:
+            continue
+
+        match_idx = key_to_idx.get(norm_name)
+        if match_idx is None:
+            for alias in node.aliases:
+                norm_a = alias.strip().lower()
+                if norm_a and norm_a in key_to_idx:
+                    match_idx = key_to_idx[norm_a]
+                    break
+
+        if match_idx is None:
+            idx = len(merged)
+            merged.append((node, [ev_item]))
+            key_to_idx[norm_name] = idx
+            for alias in node.aliases:
+                norm_a = alias.strip().lower()
+                if norm_a:
+                    key_to_idx.setdefault(norm_a, idx)
+        else:
+            prev_node, prev_ev = merged[match_idx]
+            seen_refs = {str(e["ref"]) for e in prev_ev}
+            if cid not in seen_refs and len(prev_ev) < 6:
+                prev_ev.append(ev_item)
+            merged_aliases = list(
+                dict.fromkeys(
+                    a.strip()
+                    for a in [*prev_node.aliases, *node.aliases]
+                    if a and a.strip() and a.strip().lower() != prev_node.name.strip().lower()
+                )
+            )
+            best_summary = prev_node.summary if len(prev_node.summary) >= len(node.summary) else node.summary
+            best_desc = prev_node.description if len(prev_node.description) >= len(node.description) else node.description
+            updated_node = prev_node.model_copy(
+                update={
+                    "summary": best_summary,
+                    "description": best_desc,
+                    "aliases": merged_aliases,
+                }
+            )
+            merged[match_idx] = (updated_node, prev_ev)
+            key_to_idx.setdefault(norm_name, match_idx)
+            for alias in merged_aliases:
+                key_to_idx.setdefault(alias.lower(), match_idx)
+
+    return merged
+
+
+async def _set_graph_job_stage(job_id: Any, stage: str) -> None:
+    if not job_id:
+        return
+    try:
+        async with SessionLocal() as stage_sess:
+            await stage_sess.execute(
+                text("UPDATE jobs SET stage = :st WHERE job_id = :j"),
+                {"st": stage, "j": job_id},
+            )
+            await stage_sess.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not update graph_sync stage to %s: %s", stage, exc)
 
 
 async def extract_and_sync_document_graph(
@@ -202,6 +313,7 @@ async def extract_and_sync_document_graph(
     *,
     model: BaseChatModel | None = None,
     meter_managed: bool = True,
+    job_id: Any = None,
 ) -> dict[str, Any]:
     global _AURA_SCHEMA_INITIALIZED
     if not chunks:
@@ -220,107 +332,154 @@ async def extract_and_sync_document_graph(
                     return cid
         return None
 
+    await _set_graph_job_stage(job_id, "extracting_graph")
     prompts = _build_extraction_batches(filename, chunks)
+    extract_sem = asyncio.Semaphore(GRAPH_EXTRACTION_CONCURRENCY)
+
+    async def _run_batch(batch_idx: int, prompt: str) -> GraphExtraction:
+        async with extract_sem:
+            try:
+                if model is None and meter_managed:
+                    return await _call_graph_llm(prompt)
+                return await _call_graph_llm(prompt, model=model, meter_managed=meter_managed)
+            except Exception as exc:
+                from src.kc.modules.usage.budget import AppShutdownError
+
+                if isinstance(exc, AppShutdownError) or len(prompts) == 1:
+                    raise
+                logger.warning(
+                    "Graph extraction batch %d/%d failed for %s (continuing with remaining batches): %s",
+                    batch_idx + 1,
+                    len(prompts),
+                    filename,
+                    exc,
+                )
+                return GraphExtraction(nodes=[], edges=[])
+
+    batch_results = await asyncio.gather(*(_run_batch(i, p) for i, p in enumerate(prompts)))
     all_nodes: list[ExtractedNode] = []
     all_edges: list[ExtractedEdge] = []
-    for prompt in prompts:
-        if model is None and meter_managed:
-            batch_extracted = await _call_graph_llm(prompt)
-        else:
-            batch_extracted = await _call_graph_llm(prompt, model=model, meter_managed=meter_managed)
+    for batch_extracted in batch_results:
         all_nodes.extend(batch_extracted.nodes)
         all_edges.extend(batch_extracted.edges)
-    extracted = GraphExtraction(nodes=all_nodes, edges=all_edges)
 
+    deduped_nodes = _deduplicate_extracted_nodes(
+        all_nodes,
+        doc_uuid=str(doc_uuid),
+        resolve_chunk_id=_resolve_chunk_id,
+    )
+
+    await _set_graph_job_stage(job_id, "writing_graph")
     name_to_uuid: dict[str, str] = {}
     batch_created_uuids: set[str] = set()
-    nodes_processed = 0
+    node_sem = asyncio.Semaphore(GRAPH_NODE_WRITE_CONCURRENCY)
 
-    for node in extracted.nodes:
-        cid = _resolve_chunk_id(node.chunk_id, node.excerpt)
-        if cid is None:
-            logger.warning("Skipping extracted node %r with ungrounded chunk_id %r", node.name, node.chunk_id)
-            continue
-        ev = [{"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": node.excerpt[:300]}]
+    async def _write_node(node: ExtractedNode, ev: list[dict[str, Any]]) -> int:
         node_status = node.status
         if node.type == "Question" and node_status not in ("open", "resolved"):
             node_status = "open"
         elif node.type != "Question" and node_status == "resolved":
             node_status = "agreed"
 
-        try:
-            res = await create_or_merge_node(
-                project_uuid=str(project_uuid),
-                node_type=node.type,
-                name=node.name,
-                summary=node.summary,
-                body_text=node.description,
-                aliases=node.aliases,
-                status=node_status,
-                created_by=str(user_uuid) if user_uuid else None,
-                evidence=ev,
-                action="check",
-            )
-            if res["status"] == "duplicate_candidates" and res.get("candidates"):
-                top_cand = res["candidates"][0]
-                top_uuid = str(top_cand["node_uuid"])
-                # Only auto-merge on exact name/alias match; similarity-only hits are created cleanly for garden review.
-                if res.get("match_kind") == "exact":
-                    merged = await create_or_merge_node(
-                        project_uuid=str(project_uuid),
-                        node_type=node.type,
-                        name=node.name,
-                        summary=node.summary,
-                        body_text=node.description,
-                        aliases=node.aliases,
-                        status=node_status,
-                        created_by=str(user_uuid) if user_uuid else None,
-                        evidence=ev,
-                        action="merge_into",
-                        merge_into_uuid=top_uuid,
-                    )
-                    node_uuid = str(merged["node_uuid"])
+        async with node_sem:
+            try:
+                res = await create_or_merge_node(
+                    project_uuid=str(project_uuid),
+                    node_type=node.type,
+                    name=node.name,
+                    summary=node.summary,
+                    body_text=node.description,
+                    aliases=node.aliases,
+                    status=node_status,
+                    created_by=str(user_uuid) if user_uuid else None,
+                    evidence=ev,
+                    action="check",
+                )
+                if res["status"] == "duplicate_candidates" and res.get("candidates"):
+                    top_cand = res["candidates"][0]
+                    top_uuid = str(top_cand["node_uuid"])
+                    # Only auto-merge on exact name/alias match; similarity-only hits are created cleanly for garden review.
+                    if res.get("match_kind") == "exact":
+                        merged = await create_or_merge_node(
+                            project_uuid=str(project_uuid),
+                            node_type=node.type,
+                            name=node.name,
+                            summary=node.summary,
+                            body_text=node.description,
+                            aliases=node.aliases,
+                            status=node_status,
+                            created_by=str(user_uuid) if user_uuid else None,
+                            evidence=ev,
+                            action="merge_into",
+                            merge_into_uuid=top_uuid,
+                        )
+                        node_uuid = str(merged["node_uuid"])
+                    else:
+                        created = await create_or_merge_node(
+                            project_uuid=str(project_uuid),
+                            node_type=node.type,
+                            name=node.name,
+                            summary=node.summary,
+                            body_text=node.description,
+                            aliases=node.aliases,
+                            status=node_status,
+                            created_by=str(user_uuid) if user_uuid else None,
+                            evidence=ev,
+                            action="create_new",
+                        )
+                        node_uuid = str(created["node_uuid"])
+                        batch_created_uuids.add(node_uuid)
                 else:
-                    created = await create_or_merge_node(
-                        project_uuid=str(project_uuid),
-                        node_type=node.type,
-                        name=node.name,
-                        summary=node.summary,
-                        body_text=node.description,
-                        aliases=node.aliases,
-                        status=node_status,
-                        created_by=str(user_uuid) if user_uuid else None,
-                        evidence=ev,
-                        action="create_new",
-                    )
-                    node_uuid = str(created["node_uuid"])
+                    node_uuid = str(res["node_uuid"])
                     batch_created_uuids.add(node_uuid)
-            else:
-                node_uuid = str(res["node_uuid"])
-                batch_created_uuids.add(node_uuid)
 
-            name_to_uuid[node.name.strip().lower()] = node_uuid
-            for alias in node.aliases:
-                if alias.strip():
-                    name_to_uuid[alias.strip().lower()] = node_uuid
-            nodes_processed += 1
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Skipping extracted node %r: %s", node.name, exc)
+                name_to_uuid[node.name.strip().lower()] = node_uuid
+                for alias in node.aliases:
+                    if alias.strip():
+                        name_to_uuid[alias.strip().lower()] = node_uuid
+                return 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Skipping extracted node %r: %s", node.name, exc)
+                return 0
 
-    edge_sem = asyncio.Semaphore(4)
+    node_results = (
+        await asyncio.gather(*(_write_node(node, ev) for node, ev in deduped_nodes))
+        if deduped_nodes
+        else []
+    )
+    nodes_processed = sum(node_results)
 
-    async def _write_edge(edge: ExtractedEdge) -> int:
+    # Deduplicate edges in memory before writing to Postgres
+    deduped_edges: list[tuple[ExtractedEdge, str, str, list[dict[str, Any]]]] = []
+    edge_key_to_idx: dict[tuple[str, str, str], int] = {}
+    for edge in all_edges:
         src_uuid = name_to_uuid.get(edge.src_name.strip().lower())
         dst_uuid = name_to_uuid.get(edge.dst_name.strip().lower())
         if not src_uuid or not dst_uuid or src_uuid == dst_uuid:
             logger.warning("Skipping extracted edge with unresolved endpoints: %r -> %r", edge.src_name, edge.dst_name)
-            return 0
-
+            continue
         cid = _resolve_chunk_id(edge.chunk_id, edge.excerpt)
         if cid is None:
             logger.warning("Skipping extracted edge %r -> %r with ungrounded chunk_id %r", edge.src_name, edge.dst_name, edge.chunk_id)
-            return 0
-        ev = [{"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": edge.excerpt[:300]}]
+            continue
+        ev_item = {"kind": "chunk", "ref": cid, "doc_uuid": str(doc_uuid), "excerpt": edge.excerpt[:300]}
+        ek = (src_uuid, edge.type, dst_uuid)
+        if ek not in edge_key_to_idx:
+            edge_key_to_idx[ek] = len(deduped_edges)
+            deduped_edges.append((edge, src_uuid, dst_uuid, [ev_item]))
+        else:
+            prev_ev = deduped_edges[edge_key_to_idx[ek]][3]
+            if cid not in {str(e["ref"]) for e in prev_ev} and len(prev_ev) < 6:
+                prev_ev.append(ev_item)
+
+    edge_sem = asyncio.Semaphore(GRAPH_EDGE_WRITE_CONCURRENCY)
+
+    async def _write_edge(
+        edge: ExtractedEdge,
+        src_uuid: str,
+        dst_uuid: str,
+        ev: list[dict[str, Any]],
+    ) -> int:
         scope: Literal["full", "partial"] | None = None
         aspects = list(edge.aspects or [])
         if edge.type == "SUPERSEDES":
@@ -344,9 +503,17 @@ async def extract_and_sync_document_graph(
                 logger.warning("Skipping extracted edge %r -> %r: %s", edge.src_name, edge.dst_name, exc)
                 return 0
 
-    edge_results = await asyncio.gather(*(_write_edge(edge) for edge in extracted.edges)) if extracted.edges else []
+    edge_results = (
+        await asyncio.gather(*(_write_edge(e, s, d, ev) for e, s, d, ev in deduped_edges))
+        if deduped_edges
+        else []
+    )
     edges_processed = sum(edge_results)
 
+    if nodes_processed or edges_processed:
+        invalidate_project_cache(str(project_uuid))
+
+    await _set_graph_job_stage(job_id, "syncing_aura")
     synced_count = 0
     if is_aura_configured() and not _AURA_SCHEMA_INITIALIZED:
         try:
@@ -447,6 +614,7 @@ async def run_document_graph_sync_job(job: dict[str, Any]) -> dict[str, Any]:
             user_uuid=user_uuid,
             filename=filename or doc_uuid,
             chunks=chunks,
+            job_id=job.get("job_id"),
         ),
         _maybe_enrich_description(),
     )

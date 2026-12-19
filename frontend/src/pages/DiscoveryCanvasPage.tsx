@@ -65,7 +65,7 @@ import {
   createCanvasBoardApi,
   createCanvasBoardsBatchApi,
   createCanvasSessionApi,
-  createCanvasThreadApi,
+  createCanvasThreadLightweightApi,
   deleteCanvasBoardApi,
   deleteCanvasThreadApi,
   extractTemporaryFileApi,
@@ -76,12 +76,14 @@ import {
   listCanvasSessionsApi,
   performCanvasActionApi,
   projectCanvasQueryKey,
+  renameCanvasSessionApi,
   resumeCanvasTurnStreamApi,
   rewindCanvasApi,
   fetchUsageSummaryApi,
   saveCanvasBoardApi,
   streamCanvasTurnApi,
   syncCanvasGraphApi,
+  updateConversationApi,
   updateProjectApi,
   visualReviewCanvasBoardApi,
   type CanvasStreamHandlers,
@@ -89,7 +91,7 @@ import {
 } from '../lib/api'
 import { getCachedQuery } from '../lib/queryCache'
 import { useAuth } from '../lib/auth'
-import { MODELS } from '../lib/modelCatalog'
+import { MODELS, modelSupportsVision } from '../lib/modelCatalog'
 import { collectCanvasVisitedResources } from '../lib/visitedResources'
 import {
   API_KEY_TTL_DAYS,
@@ -159,6 +161,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const requestedConvoUuid = searchParams.get('convo')
   const requestedSessionUuid = searchParams.get('session')
   const requestedBoardUuid = searchParams.get('board')
+  const requestedNewChat = searchParams.get('newChat') === '1'
   const navigate = useNavigate()
   const { user, loading: authLoading } = useAuth()
 
@@ -172,10 +175,18 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const [serpPromptDraft, setSerpPromptDraft] = useState('')
   const pendingAfterSerpRef = useRef<((useWebSearch: boolean) => Promise<void>) | null>(null)
   const [selectedModel, setSelectedModel] = useState<string>(
-    () => MODELS.find((m) => m.tier === 'medium')?.id || 'nvidia/nemotron-3.5-super-vl:free',
+    () =>
+      MODELS.find((m) => m.id === 'nvidia/nemotron-3.5-lightning:free')?.id ||
+      MODELS.find((m) => m.tier === 'light')?.id ||
+      'nvidia/nemotron-3.5-lightning:free',
   )
   const [selectedEffort, setSelectedEffort] = useState<EffortLevel>('medium')
-  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(true)
+  const [webSearchEnabled, setWebSearchEnabled] = useState<boolean>(false)
+  const [draftThread, setDraftThread] = useState<{
+    boardUuid: string | null
+    boardTitle: string | null
+    title: string
+  } | null>(null)
   const [syncingGraph, setSyncingGraph] = useState(false)
   const [pendingGraphCount, setPendingGraphCount] = useState(0)
 
@@ -410,7 +421,28 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           loadedProjectIdRef.current = loadKey
           setSessionData(hydratedData)
           setCanvasSessions(sessionsList)
-          if (hydratedData.active_turn_id) {
+          if (requestedNewChat) {
+            const targetBoard = requestedBoardUuid
+              ? hydratedData.boards.find((b) => b.board_uuid === requestedBoardUuid) || null
+              : hydratedData.boards.find((b) => b.board_uuid === hydratedData.active_board_uuid) || null
+            const bTitle = targetBoard?.title || null
+            setDraftThread({
+              boardUuid: targetBoard ? targetBoard.board_uuid : null,
+              boardTitle: bTitle,
+              title: bTitle ? `${bTitle} — New Chat` : 'New Chat',
+            })
+            setSearchParams(
+              (prev) => {
+                const next = new URLSearchParams(prev)
+                next.delete('newChat')
+                return next
+              },
+              { replace: true },
+            )
+          } else {
+            setDraftThread(null)
+          }
+          if (hydratedData.active_turn_id && !requestedNewChat) {
             pendingResumeTurnRef.current = { projectUuid: projectId, turnId: hydratedData.active_turn_id }
           }
         }
@@ -428,7 +460,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     return () => {
       cancelled = true
     }
-  }, [projectId, requestedSessionUuid, requestedConvoUuid, requestedBoardUuid, authLoading, userUid])
+  }, [projectId, requestedSessionUuid, requestedConvoUuid, requestedBoardUuid, requestedNewChat, setSearchParams, authLoading, userUid])
 
   const localBlankBoard = useMemo(() => createBlankLocalBoard(), [])
   const activeBoard: CanvasBoardRecord = useMemo(() => {
@@ -694,10 +726,24 @@ export function DiscoveryCanvasPage(): React.ReactElement {
                   null,
               }
             : prev.window
+        const nextConvoTitle =
+          (done.generated_title && done.generated_title.trim()) ||
+          (done.conversation_title && done.conversation_title.trim()) ||
+          prev.conversation_title
+        const nextThreads =
+          nextConvoTitle && prev.threads
+            ? prev.threads.map((t) =>
+                t.convo_uuid === (done.convo_uuid || prev.convo_uuid)
+                  ? { ...t, title: nextConvoTitle, message_count: Math.max(t.message_count, nextMessages.length) }
+                  : t,
+              )
+            : prev.threads
         return {
           ...prev,
           active_turn_id: null,
           project_name: done.project_name || prev.project_name,
+          conversation_title: nextConvoTitle,
+          threads: nextThreads,
           phase: done.phase,
           active_board_uuid: done.active_board_uuid,
           boards: nextBoards,
@@ -1085,16 +1131,16 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     ) => {
       if (!user || !queryText.trim()) return
       const effSession = currentSession ?? sessionData
-      const effBoardUuid = effSession?.active_board_uuid || null
+      const activeDraft = !currentSession ? draftThread : null
+      const effBoardUuid = activeDraft
+        ? activeDraft.boardUuid ?? effSession?.active_board_uuid ?? null
+        : effSession?.active_board_uuid || null
       const effPhase = effSession?.phase || 'inception'
 
       const digest = boardRef.current ? boardRef.current.getDigest(true) : null
       let freehandSnapshot: string | null = null
-      const liveBoardHasElements = Boolean(
-        boardRef.current &&
-          (boardRef.current.getCurrentScene().elements || []).some((el) => !el.isDeleted),
-      )
-      if ((digest?.has_unlabeled_freehand || liveBoardHasElements) && boardRef.current) {
+      // Only capture a PNG snapshot when unlabeled freehand strokes exist AND the chosen model supports vision.
+      if (digest?.has_unlabeled_freehand && modelSupportsVision(selectedModel) && boardRef.current) {
         freehandSnapshot = await boardRef.current.exportFreehandSnapshot()
       }
       lastTurnPromptRef.current = queryText.trim()
@@ -1105,36 +1151,6 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         quotes.length > 0
           ? `[Quoted from diagram: ${quotes.map((q) => q.label).join(' · ')}]\n${queryText}`
           : queryText
-
-      const optimisticHumanId = `temp-human-${Date.now()}`
-      const answeredIdSet = new Set(answeredQuestionIds)
-      setSessionData((prev) => {
-        if (!prev) return prev
-        const remainingQuestions =
-          answeredIdSet.size > 0
-            ? (prev.state.pending_questions || []).filter((q) => !answeredIdSet.has(q.id))
-            : prev.state.pending_questions || []
-        return {
-          ...prev,
-          state: { ...prev.state, pending_questions: remainingQuestions },
-          messages: [
-            ...prev.messages,
-            {
-              message_uuid: optimisticHumanId,
-              convo_uuid: prev.convo_uuid,
-              user_uuid: user.uid,
-              content: persistedQuery,
-              type: 'human',
-              status: 'answered',
-              mode: executionMode,
-              model: selectedModel,
-              input_tokens: 0,
-              output_tokens: 0,
-              created_at: new Date().toISOString(),
-            },
-          ],
-        }
-      })
 
       setSending(true)
       setStreamingText('')
@@ -1148,13 +1164,79 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         const token = getEffectiveIdToken(user.idToken)
         const byokKey = executionMode === 'byok' ? getLlmByokKey() : null
         const serpKey = getSerpApiKey() || null
+
+        let targetConvoUuid = effSession?.convo_uuid ?? null
+        let createdDraftResult:
+          | Awaited<ReturnType<typeof createCanvasThreadLightweightApi>>
+          | null = null
+        if (activeDraft && effSession?.session_uuid) {
+          createdDraftResult = await createCanvasThreadLightweightApi(token, targetProjectId, {
+            session_uuid: effSession.session_uuid,
+            board_uuid: activeDraft.boardUuid,
+            visibility: 'shared',
+          })
+          targetConvoUuid = createdDraftResult.convo_uuid
+          loadedProjectIdRef.current = `${targetProjectId}::${createdDraftResult.convo_uuid}`
+          setDraftThread(null)
+          setSearchParams({ convo: createdDraftResult.convo_uuid }, { replace: true })
+          void listCanvasSessionsApi(token, targetProjectId)
+            .then((updatedSessions) => setCanvasSessions(updatedSessions))
+            .catch(() => {})
+        }
+
+        const optimisticHumanId = `temp-human-${Date.now()}`
+        const answeredIdSet = new Set(answeredQuestionIds)
+        setSessionData((prev) => {
+          if (!prev) return prev
+          const remainingQuestions =
+            answeredIdSet.size > 0
+              ? (prev.state.pending_questions || []).filter((q) => !answeredIdSet.has(q.id))
+              : prev.state.pending_questions || []
+          const optimisticMsg = {
+            message_uuid: optimisticHumanId,
+            convo_uuid: targetConvoUuid || prev.convo_uuid,
+            user_uuid: user.uid,
+            content: persistedQuery,
+            type: 'human' as const,
+            status: 'answered' as const,
+            mode: executionMode,
+            model: selectedModel,
+            input_tokens: 0,
+            output_tokens: 0,
+            created_at: new Date().toISOString(),
+          }
+          if (createdDraftResult && 'lightweight' in createdDraftResult) {
+            const nextThreads = [
+              createdDraftResult.thread,
+              ...(prev.threads || []).filter((t) => t.convo_uuid !== createdDraftResult.convo_uuid),
+            ]
+            return {
+              ...prev,
+              convo_uuid: createdDraftResult.convo_uuid,
+              conversation_title: createdDraftResult.conversation_title,
+              thread_board_uuid: createdDraftResult.thread_board_uuid,
+              active_board_uuid: createdDraftResult.active_board_uuid ?? prev.active_board_uuid,
+              phase: createdDraftResult.phase,
+              threads: nextThreads,
+              window: createdDraftResult.window,
+              state: { ...prev.state, pending_questions: remainingQuestions },
+              messages: [optimisticMsg],
+            }
+          }
+          return {
+            ...prev,
+            state: { ...prev.state, pending_questions: remainingQuestions },
+            messages: [...prev.messages, optimisticMsg],
+          }
+        })
+
         const done = await streamCanvasTurnApi(
           token,
           targetProjectId,
           {
             query: persistedQuery,
             session_uuid: effSession?.session_uuid ?? null,
-            convo_uuid: effSession?.convo_uuid ?? null,
+            convo_uuid: targetConvoUuid,
             board_uuid: effBoardUuid,
             phase: effPhase,
             digest,
@@ -1216,10 +1298,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     [
       applyDonePayload,
       buildStreamHandlers,
+      draftThread,
       executionMode,
       selectedEffort,
       selectedModel,
       sessionData,
+      setSearchParams,
       user,
       webSearchEnabled,
     ],
@@ -1245,6 +1329,10 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           pending.projectUuid,
           pending.turnId,
           buildStreamHandlers(pending.projectUuid, controller.signal),
+          {
+            sessionUuid: sessionData?.session_uuid,
+            convoUuid: sessionData?.convo_uuid,
+          },
         )
         applyDonePayload(done)
       } catch (err) {
@@ -1472,7 +1560,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     setCompactingConvo(true)
     try {
       const baseTitle = sessionData.conversation_title || sessionData.project_name || 'Canvas'
-      const created = await createCanvasThreadApi(token, projectId, {
+      const created = await createCanvasThreadLightweightApi(token, projectId, {
         session_uuid: sessionData.session_uuid,
         board_uuid: sessionData.active_board_uuid ?? null,
         title: `${baseTitle} (cont.)`,
@@ -1483,6 +1571,24 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       const nextKey = `${projectId}::${created.convo_uuid}`
       loadedProjectIdRef.current = nextKey
       setSessionData((prev) => {
+        if ('lightweight' in created) {
+          if (!prev) return prev
+          const nextThreads = [
+            created.thread,
+            ...(prev.threads || []).filter((t) => t.convo_uuid !== created.convo_uuid),
+          ]
+          return {
+            ...prev,
+            convo_uuid: created.convo_uuid,
+            conversation_title: created.conversation_title,
+            thread_board_uuid: created.thread_board_uuid,
+            active_board_uuid: created.active_board_uuid ?? prev.active_board_uuid,
+            phase: created.phase,
+            messages: [],
+            threads: nextThreads,
+            window: created.window,
+          }
+        }
         if (!prev) return created
         const prevSceneById = new Map(
           prev.boards.filter((b) => b.scene_loaded !== false).map((b) => [b.board_uuid, b]),
@@ -1499,11 +1605,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         }
       })
       setSearchParams({ convo: created.convo_uuid }, { replace: true })
-      const updatedSessions = await listCanvasSessionsApi(token, projectId).catch(() => [])
-      setCanvasSessions(updatedSessions)
       setPromptInput('')
       setStagedAttachments([])
       setQuotedElements([])
+      void listCanvasSessionsApi(token, projectId)
+        .then((updatedSessions) => setCanvasSessions(updatedSessions))
+        .catch(() => {})
     } catch (err) {
       setActionError(
         err instanceof Error ? err.message : 'Unable to carry over to a new chat thread.',
@@ -1528,7 +1635,16 @@ export function DiscoveryCanvasPage(): React.ReactElement {
   const handleSelectThread = useCallback(
     async (thread: CanvasThreadSummary) => {
       if (!projectId || !user || sending || creatingThread) return
-      if (thread.convo_uuid === sessionData?.convo_uuid) return
+      if (thread.convo_uuid === sessionData?.convo_uuid) {
+        if (draftThread) {
+          setDraftThread(null)
+          setPromptInput('')
+          setStagedAttachments([])
+          setQuotedElements([])
+        }
+        return
+      }
+      setDraftThread(null)
       setActionError(null)
       setCreatingThread(true)
       try {
@@ -1566,61 +1682,49 @@ export function DiscoveryCanvasPage(): React.ReactElement {
         setCreatingThread(false)
       }
     },
-    [creatingThread, projectId, sending, sessionData?.convo_uuid, setSearchParams, user],
+    [creatingThread, draftThread, projectId, sending, sessionData?.convo_uuid, setSearchParams, user],
   )
 
   const handleCreateThread = useCallback(
     async (opts?: { boardUuid?: string | null; title?: string }) => {
       if (!projectId || !sessionData?.session_uuid || !user || sending || creatingThread) return
       setActionError(null)
-      setCreatingThread(true)
-      try {
-        const token = getEffectiveIdToken(user.idToken)
-        const targetBoardUuid =
-          opts && 'boardUuid' in opts ? (opts.boardUuid ?? null) : (sessionData.active_board_uuid ?? null)
-        const created = await createCanvasThreadApi(token, projectId, {
-          session_uuid: sessionData.session_uuid,
-          board_uuid: targetBoardUuid,
-          title: opts?.title,
-          visibility: 'shared',
-        })
-        const nextKey = `${projectId}::${created.convo_uuid}`
-        loadedProjectIdRef.current = nextKey
-        setSessionData((prev) => {
-          if (!prev) return created
-          const prevSceneById = new Map(
-            prev.boards.filter((b) => b.scene_loaded !== false).map((b) => [b.board_uuid, b]),
-          )
-          return {
-            ...created,
-            boards: created.boards.map((b) => {
-              if (b.scene_loaded === false) {
-                const cached = prevSceneById.get(b.board_uuid)
-                if (cached && cached.revision === b.revision) return cached
+      const targetBoardUuid =
+        opts && 'boardUuid' in opts ? (opts.boardUuid ?? null) : (sessionData.active_board_uuid ?? null)
+      const targetBoard = targetBoardUuid
+        ? sessionData.boards.find((b) => b.board_uuid === targetBoardUuid) || null
+        : null
+      // Switch active board locally if the user asked for a chat on a specific board tab
+      if (targetBoard && targetBoard.board_uuid !== sessionData.active_board_uuid) {
+        setSessionData((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: targetBoard.phase,
+                active_board_uuid: targetBoard.board_uuid,
               }
-              return b
-            }),
-          }
-        })
-        setSearchParams({ convo: created.convo_uuid }, { replace: true })
-        const updatedSessions = await listCanvasSessionsApi(token, projectId).catch(() => [])
-        setCanvasSessions(updatedSessions)
-        setPromptInput('')
-        setStagedAttachments([])
-        setQuotedElements([])
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Unable to create chat thread.')
-      } finally {
-        setCreatingThread(false)
+            : prev,
+        )
       }
+      // Keep the new chat as a zero-latency local draft until the user actually sends a message,
+      // so blank conversations with 0 messages are never persisted to the database.
+      const boardTitle = targetBoard?.title || null
+      setDraftThread({
+        boardUuid: targetBoardUuid,
+        boardTitle,
+        title: opts?.title?.trim() || (boardTitle ? `${boardTitle} — New Chat` : 'New Chat'),
+      })
+      setPromptInput('')
+      setStagedAttachments([])
+      setQuotedElements([])
     },
     [
       creatingThread,
       projectId,
       sending,
       sessionData?.active_board_uuid,
+      sessionData?.boards,
       sessionData?.session_uuid,
-      setSearchParams,
       user,
     ],
   )
@@ -1659,6 +1763,98 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       setSearchParams({ convo: target.convo_uuid })
     },
     [projectId, sending, sessionData?.session_uuid, setSearchParams],
+  )
+
+  const handleRenameCanvasSession = useCallback(
+    async (sessionUuid: string, title: string) => {
+      if (!projectId || !user) return
+      const clean = title.trim()
+      if (!clean) return
+      setActionError(null)
+      try {
+        const token = getEffectiveIdToken(user.idToken)
+        const updated = await renameCanvasSessionApi(token, projectId, sessionUuid, clean)
+        setSessionData((prev) =>
+          prev && prev.session_uuid === sessionUuid
+            ? { ...prev, session_title: updated.title }
+            : prev,
+        )
+        setCanvasSessions((prev) =>
+          prev.map((s) =>
+            s.session_uuid === sessionUuid ? { ...s, title: updated.title } : s,
+          ),
+        )
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Unable to rename canvas.')
+        throw err
+      }
+    },
+    [projectId, user],
+  )
+
+  const handleRenameThread = useCallback(
+    async (convoUuid: string, title: string) => {
+      if (!projectId || !user) return
+      const clean = title.trim()
+      if (!clean) return
+      setActionError(null)
+      try {
+        const token = getEffectiveIdToken(user.idToken)
+        const updated = await updateConversationApi(token, projectId, convoUuid, { title: clean })
+        const nextTitle = updated.title || clean
+        setSessionData((prev) => {
+          if (!prev) return prev
+          return {
+            ...prev,
+            conversation_title: prev.convo_uuid === convoUuid ? nextTitle : prev.conversation_title,
+            threads: (prev.threads || []).map((t) =>
+              t.convo_uuid === convoUuid ? { ...t, title: nextTitle } : t,
+            ),
+          }
+        })
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Unable to rename chat thread.')
+        throw err
+      }
+    },
+    [projectId, user],
+  )
+
+  const handleRenameBoard = useCallback(
+    async (boardUuid: string, title: string) => {
+      if (!projectId || !user) return
+      const clean = title.trim()
+      if (!clean) return
+      setActionError(null)
+      try {
+        const token = getEffectiveIdToken(user.idToken)
+        const saved = await saveCanvasBoardApi(token, projectId, boardUuid, {
+          title: clean,
+          force: true,
+        })
+        if (saved.revision !== undefined) {
+          boardRevisionsRef.current[boardUuid] = saved.revision
+        }
+        setSessionData((prev) => {
+          if (!prev) return prev
+          return {
+            ...prev,
+            boards: prev.boards.map((b) =>
+              b.board_uuid === boardUuid
+                ? { ...b, title: saved.title, revision: saved.revision ?? b.revision }
+                : b,
+            ),
+            threads: (prev.threads || []).map((t) =>
+              t.board_uuid === boardUuid ? { ...t, board_title: saved.title } : t,
+            ),
+          }
+        })
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Unable to rename board.')
+        throw err
+      }
+    },
+    [projectId, user],
   )
 
   const handleCreateCanvasSession = useCallback(
@@ -2328,6 +2524,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     !sending &&
     !bootstrapping &&
     !promptDismissed &&
+    !draftThread &&
     (!projectId ||
       (sessionData !== null &&
         sessionData.messages.length === 0 &&
@@ -2351,12 +2548,14 @@ export function DiscoveryCanvasPage(): React.ReactElement {
           activeBoardUuid={activeBoard.board_uuid}
           sessions={canvasSessions}
           activeSessionUuid={sessionData?.session_uuid ?? null}
-          activeSessionTitle={sessionData?.conversation_title}
+          activeSessionTitle={sessionData?.session_title || sessionData?.conversation_title}
           onSelectSession={handleSelectCanvasSession}
+          onRenameSession={handleRenameCanvasSession}
           onCreateSession={handleCreateCanvasSession}
           onCreateThread={(opts) => void handleCreateThread(opts)}
           onSwitchPhase={(nextPhase) => void handleSwitchPhase(nextPhase)}
           onSelectBoard={(boardUuid) => void handleSelectBoard(boardUuid)}
+          onRenameBoard={handleRenameBoard}
           onCreateBoard={handleCreateBoard}
           onCreateBoardPack={handleCreateBoardPack}
           onDeleteBoard={handleDeleteBoard}
@@ -2449,27 +2648,28 @@ export function DiscoveryCanvasPage(): React.ReactElement {
     </div>
   )
 
-  const totalConvoTokens = (sessionData?.messages || []).reduce(
+  const displayedMessages = draftThread ? [] : sessionData?.messages || []
+  const totalConvoTokens = displayedMessages.reduce(
     (sum, m) => sum + (m.input_tokens || 0) + (m.output_tokens || 0),
     0,
   )
   const contextPercent = Math.min(100, Math.max(2, Math.round((totalConvoTokens / 128000) * 100)))
   const maxConvoMessages = sessionData?.window?.max_messages || 200
-  const convoMessageCount = Math.max(
-    sessionData?.messages?.length || 0,
-    sessionData?.window?.message_count || 0,
-  )
-  const compactedMsgCount = sessionData?.window?.compacted_message_count || 0
+  const convoMessageCount = draftThread
+    ? 0
+    : Math.max(sessionData?.messages?.length || 0, sessionData?.window?.message_count || 0)
+  const compactedMsgCount = draftThread ? 0 : sessionData?.window?.compacted_message_count || 0
   const convoWindowPercent = Math.min(100, Math.round((convoMessageCount / maxConvoMessages) * 100))
-  const isConvoWindowFull = Boolean(
-    sessionData?.window?.window_full || convoMessageCount >= maxConvoMessages,
-  )
+  const isConvoWindowFull = draftThread
+    ? false
+    : Boolean(sessionData?.window?.window_full || convoMessageCount >= maxConvoMessages)
 
   const chatPane = (
     <CanvasDiscoveryChat
+      projectId={projectId ?? null}
       theme={theme}
       phase={currentPhase}
-      messages={sessionData?.messages || []}
+      messages={displayedMessages}
       cards={sessionData?.state.cards || []}
       features={sessionData?.state.features || []}
       pendingQuestions={sessionData?.state.pending_questions || []}
@@ -2522,12 +2722,12 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       totalConvoTokens={totalConvoTokens}
       compactedMsgCount={compactedMsgCount}
       compactingConvo={compactingConvo}
-      canCompactConvo={Boolean(sessionData?.convo_uuid)}
+      canCompactConvo={!draftThread && Boolean(sessionData?.convo_uuid)}
       docCount={sessionData?.doc_count || 0}
       onCompactConversation={() => void handleCompactConversation()}
       onStartFreshCanvasWithMemory={() => void handleStartFreshCanvasWithMemory()}
-      activeConvoUuid={sessionData?.convo_uuid ?? null}
-      activeThreadTitle={sessionData?.conversation_title}
+      activeConvoUuid={draftThread ? null : (sessionData?.convo_uuid ?? null)}
+      activeThreadTitle={draftThread ? draftThread.title : sessionData?.conversation_title}
       activeBoardUuid={activeBoard.board_uuid !== 'local-blank-board' ? activeBoard.board_uuid : null}
       activeBoardTitle={activeBoard.board_uuid !== 'local-blank-board' ? activeBoard.title : null}
       activeBoardMemory={activeBoard.board_uuid !== 'local-blank-board' ? (activeBoard.memory_summary || '') : ''}
@@ -2542,6 +2742,7 @@ export function DiscoveryCanvasPage(): React.ReactElement {
       creatingThread={creatingThread}
       onSelectThread={(thread) => void handleSelectThread(thread)}
       onCreateThread={(opts) => void handleCreateThread(opts)}
+      onRenameThread={handleRenameThread}
       onDeleteThread={(convoUuid) => void handleDeleteThread(convoUuid)}
       rewinding={rewinding}
       rewindNotice={rewindNotice}

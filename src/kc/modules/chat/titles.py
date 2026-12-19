@@ -40,7 +40,21 @@ _DEFAULT_TITLES = frozenset(
         "untitled conversation",
         "untitled chat",
         "new thread",
+        "new canvas idea",
+        "discovery canvas",
+        "canvas session",
+        "canvas chat",
     }
+)
+
+_CANVAS_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:"
+    r"discovery\s+canvas(?:\s*[-–—:].*)?"
+    r"|canvas\s+chat\s+\d+"
+    r"|.+\s*[-–—]\s*chat\s+\d+"
+    r"|new\s+canvas\s+idea(?:\s*\(cont\.?\))?"
+    r")$",
+    re.IGNORECASE,
 )
 
 _LABEL_PREFIX_RE = re.compile(
@@ -57,7 +71,7 @@ def is_default_conversation_title(title: str | None, first_query: str | None = N
     """Return True if `title` is still a default placeholder or a raw truncated copy of `first_query`."""
     clean_title = " ".join((title or "").strip().split())
     lowered = clean_title.lower()
-    if lowered in _DEFAULT_TITLES:
+    if lowered in _DEFAULT_TITLES or _CANVAS_PLACEHOLDER_TITLE_RE.match(clean_title):
         return True
 
     if first_query:

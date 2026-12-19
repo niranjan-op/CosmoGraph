@@ -9,6 +9,50 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 _FINISHED_TTL_SECONDS = 900.0  # Keep finished turn buffers 15 min for late reconnects
+_MAX_FINISHED_TURNS = 64  # Bound retained finished turn payloads in process RAM
+
+
+def _prune_finished_handles(turns: dict[str, Any], *, now: float) -> None:
+    expired = [
+        tid
+        for tid, handle in turns.items()
+        if handle.finished_at is not None and (now - handle.finished_at) > _FINISHED_TTL_SECONDS
+    ]
+    for tid in expired:
+        turns.pop(tid, None)
+    finished = [
+        (handle.finished_at, tid)
+        for tid, handle in turns.items()
+        if handle.finished_at is not None
+    ]
+    if len(finished) > _MAX_FINISHED_TURNS:
+        finished.sort()
+        for _, tid in finished[: len(finished) - _MAX_FINISHED_TURNS]:
+            turns.pop(tid, None)
+
+
+class BackgroundTaskTracker:
+    """Tracks detached best-effort post-turn background tasks (titles, compaction, curation) for clean shutdown."""
+
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    def spawn(self, coro: Any, *, name: str | None = None) -> asyncio.Task[Any]:
+        task: asyncio.Task[Any] = asyncio.create_task(coro, name=name)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def shutdown(self) -> None:
+        tasks = [t for t in list(self._tasks) if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+
+post_turn_tasks = BackgroundTaskTracker()
 
 
 @dataclass
@@ -20,6 +64,7 @@ class ChatTurnHandle:
     human_message_uuid: str | None = None
     status: Literal["running", "done", "error", "cancelled"] = "running"
     trace_steps: list[dict[str, Any]] = field(default_factory=list)
+    streaming_text: str = ""
     final_payload: dict[str, Any] | None = None
     error_payload: dict[str, Any] | None = None
     cancel_message: str | None = None
@@ -36,14 +81,7 @@ class ChatTurnManager:
         self._turns: dict[str, ChatTurnHandle] = {}
 
     def cleanup_expired(self) -> None:
-        now = time.monotonic()
-        expired = [
-            tid
-            for tid, handle in self._turns.items()
-            if handle.finished_at is not None and (now - handle.finished_at) > _FINISHED_TTL_SECONDS
-        ]
-        for tid in expired:
-            self._turns.pop(tid, None)
+        _prune_finished_handles(self._turns, now=time.monotonic())
 
     def register(
         self,
@@ -97,6 +135,21 @@ class ChatTurnManager:
         if not replaced:
             handle.trace_steps.append(step_copy)
         self._broadcast(handle, "trace", step_copy)
+
+    def publish_token(self, turn_id: str, delta: str) -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status != "running" or not delta:
+            return
+        handle.streaming_text += delta
+        self._broadcast(handle, "token", {"delta": delta})
+
+    def reset_tokens(self, turn_id: str) -> None:
+        handle = self._turns.get(str(turn_id))
+        if handle is None or handle.status != "running":
+            return
+        if handle.streaming_text:
+            handle.streaming_text = ""
+            self._broadcast(handle, "token_reset", {})
 
     def finish_done(self, turn_id: str, payload: dict[str, Any]) -> None:
         handle = self._turns.get(str(turn_id))
@@ -180,6 +233,8 @@ class ChatTurnManager:
             )
             for step in list(handle.trace_steps):
                 yield ("trace", step)
+            if handle.streaming_text and handle.status == "running":
+                yield ("token", {"delta": handle.streaming_text})
 
             if handle.status == "done" and handle.final_payload is not None:
                 yield ("done", handle.final_payload)
@@ -270,14 +325,7 @@ class CanvasTurnManager:
         self._turns: dict[str, CanvasTurnHandle] = {}
 
     def cleanup_expired(self) -> None:
-        now = time.monotonic()
-        expired = [
-            tid
-            for tid, handle in self._turns.items()
-            if handle.finished_at is not None and (now - handle.finished_at) > _FINISHED_TTL_SECONDS
-        ]
-        for tid in expired:
-            self._turns.pop(tid, None)
+        _prune_finished_handles(self._turns, now=time.monotonic())
 
     def register(
         self,

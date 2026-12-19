@@ -593,7 +593,14 @@ function isResumableStreamDropError(err: unknown): boolean {
       err.detail && typeof err.detail === 'object' && 'code' in err.detail
         ? String((err.detail as { code?: unknown }).code || '')
         : ''
-    if (code === 'APP_DAILY_LIMIT_REACHED' || code === 'TURN_INTERRUPTED' || code === 'INTERNAL_ERROR') {
+    if (
+      code === 'APP_DAILY_LIMIT_REACHED' ||
+      code === 'TURN_INTERRUPTED' ||
+      code === 'INTERNAL_ERROR' ||
+      code === 'UPSTREAM_LLM_ERROR' ||
+      code === 'UPSTREAM_TIMEOUT' ||
+      code === 'UPSTREAM_RATE_LIMITED'
+    ) {
       return false
     }
     if (code === 'STREAM_TRUNCATED') {
@@ -759,7 +766,7 @@ export function detectShutdownResponse(res: Response, body: unknown): DailyShutd
     reason_code: String(detailObj?.reason_code || 'DAILY_LIMIT_REACHED'),
     message: String(
       detailObj?.message ||
-        'CosmoGraph has reached its daily capacity limit and is resting until tomorrow. Please come back after the daily reset.',
+      'CosmoGraph has reached its daily capacity limit and is resting until tomorrow. Please come back after the daily reset.',
     ),
     detail: detailObj?.detail ? String(detailObj.detail) : null,
     resets_at: String(detailObj?.resets_at || nextUtcMidnightFallbackIso()),
@@ -813,6 +820,8 @@ async function readApiResponse<T>(res: Response, fallbackMsg = 'Request failed')
 export interface UploadResponse {
   doc_uuid: string
   job_uuid: string | null
+  status?: string
+  duplicate?: boolean
 }
 
 export interface ProjectDocumentRecord {
@@ -879,13 +888,13 @@ export interface ResearchTask {
 
 export interface PlanViolation {
   rule:
-    | 'completeness'
-    | 'exclusivity'
-    | 'dependency'
-    | 'budget'
-    | 'tools'
-    | 'independence'
-    | 'coverage'
+  | 'completeness'
+  | 'exclusivity'
+  | 'dependency'
+  | 'budget'
+  | 'tools'
+  | 'independence'
+  | 'coverage'
   detail: string
   task_ids: string[]
   requirement_ids: string[]
@@ -937,28 +946,28 @@ export interface ResearchExportOptions {
 
 export type PendingInterrupt =
   | {
-      type: 'clarify'
-      questions: string[]
-    }
+    type: 'clarify'
+    questions: string[]
+  }
   | {
-      type: 'approve_plan'
-      requirements: ResearchRequirement[]
-      tasks: ResearchTask[]
-      violations: PlanViolation[]
-    }
+    type: 'approve_plan'
+    requirements: ResearchRequirement[]
+    tasks: ResearchTask[]
+    violations: PlanViolation[]
+  }
   | {
-      type: 'resolve_conflicts'
-      conflicts: string[]
-    }
+    type: 'resolve_conflicts'
+    conflicts: string[]
+  }
   | {
-      type: 'cap_hit'
-      reason: 'global' | 'run_budget'
-      resets_at?: string
-      options: Array<'report_now' | 'wait'>
-    }
+    type: 'cap_hit'
+    reason: 'global' | 'run_budget'
+    resets_at?: string
+    options: Array<'report_now' | 'wait'>
+  }
   | {
-      type: 'keys_required'
-    }
+    type: 'keys_required'
+  }
 
 export interface ResearchClarification {
   question: string
@@ -1002,19 +1011,19 @@ export type ResearchRespondPayload =
   | { answers: string[]; model?: string; base_url?: string }
   | { action: 'approve'; model?: string; base_url?: string }
   | {
-      action: 'edit'
-      requirements: Array<{ id?: string; text: string; source?: string }>
-      note?: string
-      model?: string
-      base_url?: string
-    }
+    action: 'edit'
+    requirements: Array<{ id?: string; text: string; source?: string }>
+    note?: string
+    model?: string
+    base_url?: string
+  }
   | {
-      action?: 'proceed'
-      resolutions?: Array<{ conflict: string; resolution: string }>
-      source_priority?: string
-      model?: string
-      base_url?: string
-    }
+    action?: 'proceed'
+    resolutions?: Array<{ conflict: string; resolution: string }>
+    source_priority?: string
+    model?: string
+    base_url?: string
+  }
   | { action: 'report_now' | 'wait'; model?: string; base_url?: string }
 
 export type ModelTierName = 'light' | 'medium' | 'reasoning'
@@ -1925,6 +1934,8 @@ async function consumeChatSseResponse(
   res: Response,
   onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
   onInit?: (init: StreamMessageInitEvent) => void,
+  onTokenDelta?: (delta: string) => void,
+  onTokenReset?: () => void,
 ): Promise<ConversationMessageTurnResponse> {
   if (!res.ok || !res.body) {
     return readApiResponse<ConversationMessageTurnResponse>(res, 'Failed to send message')
@@ -1953,6 +1964,13 @@ async function consumeChatSseResponse(
       onInit?.(parsed as StreamMessageInitEvent)
     } else if (eventName === 'trace') {
       onTraceStep?.(parsed as ConversationTraceStepApiRecord)
+    } else if (eventName === 'token') {
+      const delta = (parsed as { delta?: string } | null)?.delta
+      if (typeof delta === 'string' && delta) {
+        onTokenDelta?.(delta)
+      }
+    } else if (eventName === 'token_reset') {
+      onTokenReset?.()
     } else if (eventName === 'done') {
       finalPayload = parsed as ConversationMessageTurnResponse
     } else if (eventName === 'cancelled') {
@@ -2049,6 +2067,8 @@ export async function sendConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
+    onTokenDelta?: (delta: string) => void
+    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const captured = { messageUuid: null as string | null }
@@ -2091,7 +2111,13 @@ export async function sendConversationMessageStreamApi(
       },
     )
 
-    return await consumeChatSseResponse(res, onTraceStep, handleInit)
+    return await consumeChatSseResponse(
+      res,
+      onTraceStep,
+      handleInit,
+      options?.onTokenDelta,
+      options?.onTokenReset,
+    )
   } catch (err) {
     const resumeMsgId = captured.messageUuid
     if (!resumeMsgId || !isResumableStreamDropError(err)) {
@@ -2101,13 +2127,19 @@ export async function sendConversationMessageStreamApi(
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       await sleepWithAbort(Math.min(2000, 500 * attempt), options?.signal)
       try {
+        options?.onTokenReset?.()
         return await resumeConversationMessageStreamApi(
           idToken,
           projectUuid,
           convoUuid,
           resumeMsgId,
           onTraceStep,
-          { signal: options?.signal, onInit: handleInit },
+          {
+            signal: options?.signal,
+            onInit: handleInit,
+            onTokenDelta: options?.onTokenDelta,
+            onTokenReset: options?.onTokenReset,
+          },
         )
       } catch (resumeErr) {
         if (!isResumableStreamDropError(resumeErr)) {
@@ -2129,6 +2161,8 @@ export async function resumeConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
+    onTokenDelta?: (delta: string) => void
+    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const res = await apiFetch(
@@ -2141,7 +2175,13 @@ export async function resumeConversationMessageStreamApi(
       retryNetwork: true,
     },
   )
-  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
+  return consumeChatSseResponse(
+    res,
+    onTraceStep,
+    options?.onInit,
+    options?.onTokenDelta,
+    options?.onTokenReset,
+  )
 }
 
 export async function cancelConversationMessageApi(
@@ -3071,6 +3111,26 @@ export async function listCanvasThreadsApi(
   )
 }
 
+export interface LightweightCanvasThreadResult {
+  lightweight: true
+  session_uuid: string
+  project_uuid: string
+  convo_uuid: string
+  conversation_title: string
+  thread_board_uuid: string | null
+  active_board_uuid: string | null
+  phase: CanvasPhase
+  thread: import('../components/canvas/types').CanvasThreadSummary
+  window: {
+    summary?: string | null
+    compacted_message_count: number
+    compacted_at?: string | null
+    message_count: number
+    max_messages: number
+    window_full: boolean
+  }
+}
+
 export async function createCanvasThreadApi(
   idToken: string,
   projectUuid: string,
@@ -3093,6 +3153,35 @@ export async function createCanvasThreadApi(
   return readApiResponse<CanvasSessionPayload>(res, 'Failed to create canvas chat thread')
 }
 
+export async function createCanvasThreadLightweightApi(
+  idToken: string,
+  projectUuid: string,
+  payload?: {
+    session_uuid?: string | null
+    board_uuid?: string | null
+    title?: string
+    visibility?: 'shared' | 'private'
+    carry_over_from_convo_uuid?: string
+    byokKey?: string | null
+  },
+): Promise<LightweightCanvasThreadResult | CanvasSessionPayload> {
+  const { byokKey, ...bodyPayload } = payload || {}
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/threads?lightweight=true`,
+    idToken,
+    {
+      method: 'POST',
+      json: true,
+      byokKey: byokKey ?? null,
+      body: JSON.stringify(bodyPayload),
+    },
+  )
+  return readApiResponse<LightweightCanvasThreadResult | CanvasSessionPayload>(
+    res,
+    'Failed to create canvas chat thread',
+  )
+}
+
 export async function deleteCanvasThreadApi(
   idToken: string,
   projectUuid: string,
@@ -3104,6 +3193,69 @@ export async function deleteCanvasThreadApi(
     { method: 'DELETE' },
   )
   return readApiResponse(res, 'Failed to delete canvas chat thread')
+}
+
+export async function renameCanvasSessionApi(
+  idToken: string,
+  projectUuid: string,
+  sessionUuid: string,
+  title: string,
+): Promise<{ session_uuid: string; project_uuid: string; title: string; updated_at?: string | null }> {
+  const res = await apiFetch(
+    `${API_BASE_URL}/projects/${projectUuid}/canvas/sessions/${sessionUuid}`,
+    idToken,
+    {
+      method: 'PATCH',
+      json: true,
+      body: JSON.stringify({ title }),
+    },
+  )
+  invalidateQueryTag(`project:${projectUuid}`)
+  invalidateQueryTag('global:boards')
+  invalidateQueryTag('canvas:conversations')
+  return readApiResponse(res, 'Failed to rename canvas session')
+}
+
+export function canvasConversationsHubQueryKey(opts?: {
+  projectUuid?: string | null
+  sessionUuid?: string | null
+  search?: string | null
+}): string {
+  return `canvas-convos:${opts?.projectUuid || 'all'}:${opts?.sessionUuid || 'all'}:${(opts?.search || '').trim().toLowerCase()}`
+}
+
+export async function listAllCanvasConversationsApi(
+  idToken: string,
+  opts?: {
+    projectUuid?: string | null
+    sessionUuid?: string | null
+    search?: string | null
+    limit?: number
+  },
+): Promise<import('../components/canvas/types').CanvasConversationsHubResponse> {
+  const params = new URLSearchParams()
+  if (opts?.projectUuid) params.set('project_uuid', opts.projectUuid)
+  if (opts?.sessionUuid) params.set('session_uuid', opts.sessionUuid)
+  if (opts?.search && opts.search.trim()) params.set('search', opts.search.trim())
+  if (opts?.limit) params.set('limit', String(opts.limit))
+  const qs = params.toString()
+  const key = canvasConversationsHubQueryKey(opts)
+  const tags = ['canvas:conversations']
+  if (opts?.projectUuid) tags.push(`project:${opts.projectUuid}`)
+  return fetchDedupedQuery(
+    key,
+    async () => {
+      const res = await apiFetch(
+        `${API_BASE_URL}/canvas/conversations${qs ? `?${qs}` : ''}`,
+        idToken,
+      )
+      return readApiResponse<import('../components/canvas/types').CanvasConversationsHubResponse>(
+        res,
+        'Failed to load canvas conversations',
+      )
+    },
+    { staleMs: 20_000, maxAgeMs: 5 * 60_000, allowFreshHit: true, tags },
+  )
 }
 
 export async function getCanvasBoardApi(
@@ -3326,12 +3478,12 @@ export async function performCanvasActionApi(
   projectUuid: string,
   payload: {
     action:
-      | 'switch_phase'
-      | 'switch_board'
-      | 'adopt_card'
-      | 'skip_card'
-      | 'update_feature_status'
-      | 'dismiss_questions'
+    | 'switch_phase'
+    | 'switch_board'
+    | 'adopt_card'
+    | 'skip_card'
+    | 'update_feature_status'
+    | 'dismiss_questions'
     phase?: CanvasPhase
     board_uuid?: string
     session_uuid?: string | null
@@ -3358,6 +3510,9 @@ export async function performCanvasActionApi(
 
 export interface CanvasTurnDonePayload {
   session_uuid: string
+  convo_uuid?: string
+  conversation_title?: string
+  generated_title?: string | null
   project_uuid: string
   project_name: string
   ai_message_uuid: string
@@ -3563,13 +3718,17 @@ async function pollCanvasTurnUntilFinished(
   projectUuid: string,
   turnId: string,
   handlers: CanvasStreamHandlers,
+  scope?: { sessionUuid?: string | null; convoUuid?: string | null },
 ): Promise<CanvasTurnDonePayload | null> {
   const maxPolls = 48 // ~2 minutes at 2.5s interval
   for (let poll = 0; poll < maxPolls; poll += 1) {
     await sleepWithAbort(2500, handlers.signal)
     let snap: CanvasSessionPayload
     try {
-      snap = await getProjectCanvasApi(idToken, projectUuid)
+      snap = await getProjectCanvasApi(idToken, projectUuid, {
+        sessionUuid: scope?.sessionUuid ?? undefined,
+        convoUuid: scope?.convoUuid ?? undefined,
+      })
     } catch (pollErr) {
       if (isAbortError(pollErr)) throw pollErr
       if (isResumableStreamDropError(pollErr)) continue
@@ -3655,12 +3814,19 @@ export async function streamCanvasTurnApi(
   handlers: CanvasStreamHandlers,
 ): Promise<CanvasTurnDonePayload | null> {
   const { byokKey, serpKey, ...bodyPayload } = payload
-  const captured = { turnId: null as string | null }
+  const captured = {
+    turnId: null as string | null,
+    sessionUuid: payload.session_uuid ?? null,
+    convoUuid: payload.convo_uuid ?? null,
+  }
   const wrappedHandlers: CanvasStreamHandlers = {
     ...handlers,
     onInit(init) {
       if (init.turn_id || init.ai_message_uuid) {
         captured.turnId = init.turn_id || init.ai_message_uuid || null
+      }
+      if (init.session_uuid) {
+        captured.sessionUuid = init.session_uuid
       }
       handlers.onInit?.(init)
     },
@@ -3692,7 +3858,10 @@ export async function streamCanvasTurnApi(
       // Stream dropped before `init` arrived: check whether the backend already accepted the turn
       await sleepWithAbort(1200, handlers.signal)
       try {
-        const snap = await getProjectCanvasApi(idToken, projectUuid)
+        const snap = await getProjectCanvasApi(idToken, projectUuid, {
+          sessionUuid: captured.sessionUuid ?? undefined,
+          convoUuid: captured.convoUuid ?? undefined,
+        })
         if (snap.active_turn_id) {
           resumeTurnId = snap.active_turn_id
         }
@@ -3703,7 +3872,10 @@ export async function streamCanvasTurnApi(
 
     if (resumeTurnId) {
       handlers.onReconnect?.(1)
-      return await resumeCanvasTurnStreamApi(idToken, projectUuid, resumeTurnId, wrappedHandlers)
+      return await resumeCanvasTurnStreamApi(idToken, projectUuid, resumeTurnId, wrappedHandlers, {
+        sessionUuid: captured.sessionUuid,
+        convoUuid: captured.convoUuid,
+      })
     }
     throw new ApiError(
       'Connection dropped before the canvas turn could start. Please try again.',
@@ -3717,6 +3889,7 @@ export async function resumeCanvasTurnStreamApi(
   projectUuid: string,
   turnId: string,
   handlers: CanvasStreamHandlers,
+  scope?: { sessionUuid?: string | null; convoUuid?: string | null },
 ): Promise<CanvasTurnDonePayload | null> {
   const maxReconnectAttempts = 6
   for (let attempt = 0; attempt < maxReconnectAttempts; attempt += 1) {
@@ -3745,7 +3918,7 @@ export async function resumeCanvasTurnStreamApi(
       }
     }
   }
-  return await pollCanvasTurnUntilFinished(idToken, projectUuid, turnId, handlers)
+  return await pollCanvasTurnUntilFinished(idToken, projectUuid, turnId, handlers, scope)
 }
 
 export async function cancelCanvasTurnApi(

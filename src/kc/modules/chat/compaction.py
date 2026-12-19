@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import scrub_secrets
 from src.kc.core.models import (
     ainvoke_metered,
@@ -18,6 +19,7 @@ from src.kc.core.models import (
     extract_message_usage_tokens,
     message_text,
 )
+from src.kc.modules.chat.turns import post_turn_tasks
 from src.kc.modules.usage.budget import (
     AppShutdownError,
     assert_not_shutdown_sync,
@@ -311,6 +313,7 @@ async def compact_conversation(
             byok_api_key=byok_api_key,
             base_url=base_url,
             tier="light",
+            reasoning=False,
         )
 
     reserved_micros = 0
@@ -399,7 +402,8 @@ async def compact_conversation(
     final_ts = updated_row.get("compacted_at") if updated_row else None
     final_ts_iso = _iso_ts(final_ts) or compacted_at_iso
 
-    # Event-driven curation trigger (D033 §1): extract pending graph proposals from aged-out turns.
+    # Event-driven curation trigger (D033 §1): extract pending graph proposals from aged-out turns
+    # in a detached background task so the second LLM call never blocks compaction or holds a savepoint.
     if isinstance(session, AsyncSession) and len(to_compact) >= 2:
         try:
             proj_row = (
@@ -409,18 +413,34 @@ async def compact_conversation(
                 )
             ).mappings().first()
             if proj_row and proj_row.get("project_uuid"):
-                from src.kc.modules.graph.curation import curate_from_compaction
+                bg_project_uuid = str(proj_row["project_uuid"])
+                bg_user_uuid = str(proj_row["created_by"]) if proj_row.get("created_by") else None
+                bg_messages = [dict(m) for m in to_compact]
+                bg_watermark = _iso_ts(new_wm) or str(final_count)
 
-                async with session.begin_nested():
-                    await curate_from_compaction(
-                        session,
-                        project_uuid=str(proj_row["project_uuid"]),
-                        convo_uuid=c_str,
-                        aged_out_messages=to_compact,
-                        watermark_iso=_iso_ts(new_wm) or str(final_count),
-                        user_uuid=str(proj_row["created_by"]) if proj_row.get("created_by") else None,
-                        model=chat_model,
-                    )
+                async def _bg_curate() -> None:
+                    try:
+                        from src.kc.modules.graph.curation import curate_from_compaction
+
+                        async with SessionLocal() as cur_sess:
+                            await curate_from_compaction(
+                                cur_sess,
+                                project_uuid=bg_project_uuid,
+                                convo_uuid=c_str,
+                                aged_out_messages=bg_messages,
+                                watermark_iso=bg_watermark,
+                                user_uuid=bg_user_uuid,
+                                model=chat_model,
+                            )
+                            await cur_sess.commit()
+                    except Exception as cur_exc:  # noqa: BLE001
+                        logger.debug(
+                            "Background compaction graph curation skipped (%s): %s",
+                            c_str,
+                            scrub_secrets(str(cur_exc)),
+                        )
+
+                post_turn_tasks.spawn(_bg_curate(), name=f"curate-compact-{c_str[:8]}")
         except Exception as cur_exc:  # noqa: BLE001
             logger.debug("Compaction graph curation skipped (%s): %s", c_str, scrub_secrets(str(cur_exc)))
 

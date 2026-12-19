@@ -11,6 +11,7 @@ import {
   fetchProjectSummaryApi,
   getEffectiveIdToken,
   getProjectCanvasApi,
+  listAllCanvasConversationsApi,
   listBoardsDashboardApi,
   listCanvasSessionsApi,
 } from '@/lib/api'
@@ -44,6 +45,7 @@ function prefetchRouteAndData(view: WorkspaceViewMode, projectId: string): void 
     void listCanvasSessionsApi(token, projectId).catch(() => {})
   } else if (view === 'boards') {
     void listBoardsDashboardApi(token, { projectUuid: projectId, sort: 'updated_desc' }).catch(() => {})
+    void listAllCanvasConversationsApi(token, { projectUuid: projectId }).catch(() => {})
   } else if (view === 'workspace') {
     void fetchProjectDocumentsApi(token, projectId).catch(() => {})
     void fetchConversationsApi(token, projectId).catch(() => {})

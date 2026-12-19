@@ -398,17 +398,18 @@ export function WorkspaceConversationList({
                           </Badge>
                         )}
                       </span>
-                      {(isWorking || isHub) && (
-                        <span className="flex items-center gap-2 text-[11px] leading-tight text-muted-foreground">
+                      {(isWorking || isHub || convo.kind === 'canvas') && (
+                        <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] leading-tight text-muted-foreground">
                           {isWorking && (
                             <span className="font-medium text-primary">
                               Generating…
                             </span>
                           )}
-                          {isHub && convo.kind === 'canvas' && (
-                            <span className="text-cyan-600 dark:text-cyan-400">
-                              Canvas · {convo.board_count || 1}{' '}
-                              {(convo.board_count || 1) === 1 ? 'board' : 'boards'}
+                          {convo.kind === 'canvas' && (
+                            <span className="truncate text-cyan-600 dark:text-cyan-400">
+                              {convo.session_title
+                                ? `Canvas: ${convo.session_title}${convo.board_title ? ` · ${convo.board_title}` : ''}`
+                                : `Canvas · ${convo.board_count || 1} ${(convo.board_count || 1) === 1 ? 'board' : 'boards'}`}
                             </span>
                           )}
                           {isHub && msgCount > 0 && (

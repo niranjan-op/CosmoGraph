@@ -334,7 +334,7 @@ def test_embedder_length_sorted_minibatching_preserves_order_and_splits_batches(
     vecs = embedder_mod._encode_texts_sync(texts, "BAAI/bge-base-en-v1.5")
 
     assert len(vecs) == len(texts)
-    assert batch_sizes == [16, 6]
+    assert batch_sizes == [8, 8, 6]
     assert vecs[0][1] > vecs[1][1]
 
 

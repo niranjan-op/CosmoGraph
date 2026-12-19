@@ -37,6 +37,33 @@ class WebSearchRestrictedError(PermissionError):
 
 
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]{1,160})\]\((https?://[^\s)]+)\)")
+_SHARED_WEBSEARCH_HTTP_CLIENTS: dict[int, httpx.AsyncClient] = {}
+
+
+def _get_shared_websearch_http_client() -> httpx.AsyncClient | None:
+    try:
+        loop_id = id(asyncio.get_running_loop())
+    except RuntimeError:
+        return None
+    client = _SHARED_WEBSEARCH_HTTP_CLIENTS.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(10.0, connect=5.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+        )
+        _SHARED_WEBSEARCH_HTTP_CLIENTS[loop_id] = client
+    return client
+
+
+async def close_shared_websearch_http_clients() -> None:
+    clients = list(_SHARED_WEBSEARCH_HTTP_CLIENTS.values())
+    _SHARED_WEBSEARCH_HTTP_CLIENTS.clear()
+    for client in clients:
+        if not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001, S110
+                pass
 
 
 def is_openrouter_base_url(base_url: str | None) -> bool:
@@ -186,11 +213,13 @@ async def _execute_serpapi_http(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> list[dict[str, Any]]:
-    async with httpx.AsyncClient(timeout=10.0, transport=transport) as http:
-        resp = await http.get(
-            "https://serpapi.com/search.json",
-            params={"q": query, "api_key": serp_api_key, "num": 5, "engine": "google"},
-        )
+    params = {"q": query, "api_key": serp_api_key, "num": 5, "engine": "google"}
+    shared_http = _get_shared_websearch_http_client() if transport is None else None
+    if shared_http is not None:
+        resp = await shared_http.get("https://serpapi.com/search.json", params=params)
+    else:
+        async with httpx.AsyncClient(timeout=10.0, transport=transport) as http:
+            resp = await http.get("https://serpapi.com/search.json", params=params)
     payload: dict[str, Any] = {}
     try:
         parsed = resp.json()

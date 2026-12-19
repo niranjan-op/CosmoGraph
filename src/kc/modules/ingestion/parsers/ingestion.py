@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import logging
 from contextlib import nullcontext
@@ -66,10 +67,12 @@ _BULK_INSERT_CHUNKS_SQL = text(
 )
 
 
-async def _embed_chunks(chunks: list[dict]) -> list[list[float]]:
+async def _embed_chunks(chunks: list[dict], *, job_id: object = None) -> list[list[float]]:
     if getattr(embed_document, "__module__", None) == "src.kc.modules.ingestion.embedder":
         vectors: list[list[float]] = []
-        for start in range(0, len(chunks), EMBED_BATCH_SIZE):
+        for batch_num, start in enumerate(range(0, len(chunks), EMBED_BATCH_SIZE)):
+            if job_id and batch_num > 0 and batch_num % 4 == 0:
+                await _check_cancel(job_id)
             batch = chunks[start : start + EMBED_BATCH_SIZE]
             vectors.extend(await embed_documents([c["embed_text"] for c in batch]))
         return vectors
@@ -191,9 +194,14 @@ async def chunker(row):
             parsed.get("description")
             or f"Parsed {doc['filename']} ({page_count} pages, {len(chunks)} chunks)"
         )
+        del parsed
+
+    # Release raw file bytes & parser intermediates before ONNX embedding allocates tensors.
+    del data
+    gc.collect()
 
     await _advance_stage(job_id, "embedding")
-    embeddings = await _embed_chunks(chunks) if chunks else []
+    embeddings = await _embed_chunks(chunks, job_id=job_id) if chunks else []
 
     await _advance_stage(job_id, "indexing")
     # One transaction: replace this doc's chunks in a single bulk UNNEST INSERT, then mark the doc ready.

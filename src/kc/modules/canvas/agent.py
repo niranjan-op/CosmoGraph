@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.kc.core.config import settings
+from src.kc.core.db import SessionLocal
 from src.kc.core.llm import register_secret_for_redaction, scrub_secrets
 from src.kc.core.models import chat_model_for_request
 from src.kc.modules.canvas.dossier import (
@@ -52,6 +53,11 @@ from src.kc.modules.chat.compaction import (
     assert_conversation_within_window_limit,
     compact_conversation,
 )
+from src.kc.modules.chat.titles import (
+    generate_conversation_title,
+    is_default_conversation_title,
+)
+from src.kc.modules.chat.turns import post_turn_tasks
 from src.kc.modules.usage.budget import (
     AppShutdownError,
     assert_not_shutdown_sync,
@@ -472,6 +478,67 @@ def _merge_canvas_visited_resources(
     state["visited_resources"] = [by_key[k] for k in ordered_keys[-60:]]
 
 
+def _stage_pending_graph_updates(
+    state: dict[str, Any],
+    *,
+    raw_nodes: list[Any],
+    raw_edges: list[Any],
+    ai_uuid: str,
+) -> None:
+    """Merge turn graph node/edge deltas into `state['pending_graph_updates']`."""
+    pending_bucket = state.get("pending_graph_updates")
+    if not isinstance(pending_bucket, dict):
+        pending_bucket = {"nodes": [], "edges": []}
+    staged_nodes: list[dict[str, Any]] = [
+        dict(n) for n in (pending_bucket.get("nodes") or []) if isinstance(n, dict)
+    ]
+    staged_edges: list[dict[str, Any]] = [
+        dict(e) for e in (pending_bucket.get("edges") or []) if isinstance(e, dict)
+    ]
+    staged_node_idx: dict[str, int] = {}
+    for i_n, existing_n in enumerate(staged_nodes):
+        ck = normalize_graph_node_key(str(existing_n.get("name") or ""))
+        if ck:
+            staged_node_idx[ck] = i_n
+    for raw_n in raw_nodes:
+        if not isinstance(raw_n, dict):
+            continue
+        ck = normalize_graph_node_key(str(raw_n.get("name") or ""))
+        if not ck:
+            continue
+        if ck in staged_node_idx:
+            staged_nodes[staged_node_idx[ck]] = {**staged_nodes[staged_node_idx[ck]], **raw_n}
+        else:
+            staged_node_idx[ck] = len(staged_nodes)
+            staged_nodes.append(dict(raw_n))
+
+    staged_edge_keys: set[tuple[str, str, str]] = {
+        (
+            normalize_graph_node_key(str(e.get("src_name") or "")),
+            str(e.get("type") or "").strip().upper(),
+            normalize_graph_node_key(str(e.get("dst_name") or "")),
+        )
+        for e in staged_edges
+    }
+    for raw_e in raw_edges:
+        if not isinstance(raw_e, dict):
+            continue
+        ek = (
+            normalize_graph_node_key(str(raw_e.get("src_name") or "")),
+            str(raw_e.get("type") or "").strip().upper(),
+            normalize_graph_node_key(str(raw_e.get("dst_name") or "")),
+        )
+        if ek[0] and ek[1] and ek[2] and ek not in staged_edge_keys:
+            staged_edge_keys.add(ek)
+            staged_edges.append(dict(raw_e))
+
+    state["pending_graph_updates"] = {
+        "nodes": staged_nodes[-60:],
+        "edges": staged_edges[-90:],
+        "last_message_uuid": ai_uuid,
+    }
+
+
 async def _persist_board_memory_if_changed(
     *,
     session: AsyncSession,
@@ -585,6 +652,129 @@ def _build_turn_checkpoint(
     }
 
 
+def _start_canvas_title_task(
+    *,
+    early_convo_title: str,
+    clean_query: str,
+    title_model_override: Any,
+    chat_model_override: Any,
+    mode: Literal["managed", "byok"],
+    byok_api_key: str | None,
+    base_url: str | None,
+) -> asyncio.Task[str] | None:
+    """Spawn the small-LLM title task in parallel when the thread still has a placeholder title."""
+    if not is_default_conversation_title(early_convo_title, clean_query):
+        return None
+    if title_model_override is None and chat_model_override is not None:
+        return None
+    return asyncio.create_task(
+        generate_conversation_title(
+            user_query=clean_query,
+            model=title_model_override,
+            mode=mode,
+            byok_api_key=byok_api_key,
+            base_url=base_url,
+        )
+    )
+
+
+def _cancel_task_if_pending(task: asyncio.Task[Any] | None, *, handed_off: bool) -> None:
+    if task is not None and not handed_off and not task.done():
+        task.cancel()
+
+
+async def _apply_or_defer_canvas_title(
+    *,
+    session: AsyncSession,
+    parallel_title_task: asyncio.Task[str] | None,
+    resolved_convo_uuid: str,
+    early_convo_title: str,
+    existing_session_title: str,
+    state: dict[str, Any],
+    defer_post_turn_work: bool,
+) -> tuple[str | None, bool]:
+    """Finalize or defer the small-LLM title task for a Canvas thread without altering the Canvas name."""
+    if parallel_title_task is None:
+        return None, False
+
+    cand_title = ""
+    if parallel_title_task.done():
+        try:
+            cand_title = (parallel_title_task.result() or "").strip()
+        except AppShutdownError:
+            raise
+        except Exception as title_exc:  # noqa: BLE001
+            logger.warning(
+                "Canvas parallel chat title generation skipped (%s): %s",
+                resolved_convo_uuid,
+                scrub_secrets(str(title_exc)),
+            )
+    elif not defer_post_turn_work:
+        try:
+            cand_title = (await asyncio.wait_for(parallel_title_task, timeout=6.0) or "").strip()
+        except AppShutdownError:
+            raise
+        except Exception as title_exc:  # noqa: BLE001
+            logger.warning(
+                "Canvas chat title generation skipped (%s): %s",
+                resolved_convo_uuid,
+                scrub_secrets(str(title_exc)),
+            )
+    else:
+        bg_convo_id = resolved_convo_uuid
+        bg_prev_title = early_convo_title
+        bg_title_task = parallel_title_task
+
+        async def _finish_canvas_title_in_bg() -> None:
+            try:
+                cand = (await bg_title_task or "").strip()
+                if cand and cand != bg_prev_title:
+                    async with SessionLocal() as t_sess:
+                        await t_sess.execute(
+                            text(
+                                """
+                                UPDATE conversations
+                                SET title = :t, updated_at = now()
+                                WHERE convo_uuid = CAST(:c AS uuid)
+                                  AND (title = :prev_t OR :prev_t = '')
+                                """
+                            ),
+                            {"t": cand, "c": bg_convo_id, "prev_t": bg_prev_title},
+                        )
+                        await t_sess.commit()
+            except Exception as t_exc:  # noqa: BLE001
+                logger.warning(
+                    "Background canvas chat title update skipped (%s): %s",
+                    bg_convo_id,
+                    scrub_secrets(str(t_exc)),
+                )
+
+        post_turn_tasks.spawn(
+            _finish_canvas_title_in_bg(),
+            name=f"canvas-title-save-{bg_convo_id[:8]}",
+        )
+        if not str(state.get("session_title") or "").strip() and existing_session_title:
+            state["session_title"] = existing_session_title
+        return None, True
+
+    if cand_title and cand_title != early_convo_title:
+        if not str(state.get("session_title") or "").strip() and existing_session_title:
+            state["session_title"] = existing_session_title
+        await session.execute(
+            text(
+                """
+                UPDATE conversations
+                SET title = :t, updated_at = now()
+                WHERE convo_uuid = CAST(:c AS uuid)
+                  AND (title = :prev_t OR :prev_t = '')
+                """
+            ),
+            {"t": cand_title, "c": resolved_convo_uuid, "prev_t": early_convo_title},
+        )
+        return cand_title, False
+    return None, False
+
+
 async def run_canvas_turn(
     *,
     session: AsyncSession,
@@ -610,8 +800,10 @@ async def run_canvas_turn(
     base_url: str | None = None,
     search_limits_override: dict[str, int] | None = None,
     chat_model_override: Any = None,
+    title_model_override: Any = None,
     consume_quota: bool = True,
     on_event: Callable[[str, dict[str, Any]], Awaitable[None] | None] | None = None,
+    defer_post_turn_work: bool = False,
 ) -> dict[str, Any]:
     """Execute one single-pass streaming Discovery Canvas turn."""
     clean_query = query.strip()
@@ -629,7 +821,11 @@ async def run_canvas_turn(
     async def _emit(kind: str, payload: dict[str, Any]) -> None:
         if on_event is None:
             return
-        safe_payload = json.loads(scrub_secrets(json.dumps(payload, default=str)))
+        if kind == "token":
+            # Hot path: avoid full JSON dump+reparse on every streamed token delta.
+            safe_payload = {"delta": scrub_secrets(str(payload.get("delta") or ""))}
+        else:
+            safe_payload = json.loads(scrub_secrets(json.dumps(payload, default=str)))
         res = on_event(kind, safe_payload)
         if inspect.isawaitable(res):
             await res
@@ -648,9 +844,21 @@ async def run_canvas_turn(
         )
     resolved_session_uuid: str = str(sess["session_uuid"])
     resolved_convo_uuid: str = str(sess["convo_uuid"])
+    early_convo_title: str = str(sess.get("conversation_title") or "").strip()
     active_phase: CanvasPhase = phase or sess["phase"]
     boards: list[dict[str, Any]] = list(sess["boards"])
     state: dict[str, Any] = dict(sess["state"])
+
+    title_handed_off = False
+    parallel_title_task = _start_canvas_title_task(
+        early_convo_title=early_convo_title,
+        clean_query=clean_query,
+        title_model_override=title_model_override,
+        chat_model_override=chat_model_override,
+        mode=mode,
+        byok_api_key=byok_api_key,
+        base_url=base_url,
+    )
 
     window_info, convo_summary, compacted_wm, window_msg_count, window_max_msgs = await _resolve_canvas_window(
         session, sess=sess, convo_uuid=resolved_convo_uuid
@@ -675,7 +883,20 @@ async def run_canvas_turn(
             active_board["semantic_index_json"] = existing_sem
 
     raw_attachments = list(ephemeral_attachments or [])
-    if freehand_snapshot_data_url and freehand_snapshot_data_url.startswith("data:image/"):
+    user_text_items, user_image_items = _extract_ephemeral_payloads(raw_attachments)
+    requested_model = model
+    # Only attach the automatic freehand PNG snapshot when the chosen model actually supports vision
+    # (or when the user already attached an explicit image), so selecting a fast text model like
+    # Nemotron 3.5 Lightning never silently hijacks the turn onto a slower/degraded VL model.
+    include_freehand_image = bool(
+        freehand_snapshot_data_url
+        and freehand_snapshot_data_url.startswith("data:image/")
+        and (
+            bool(user_image_items)
+            or (requested_model is not None and _is_vision_model(requested_model))
+        )
+    )
+    if include_freehand_image and freehand_snapshot_data_url:
         raw_attachments.append(
             {
                 "name": "canvas-freehand-sketch.png",
@@ -683,13 +904,16 @@ async def run_canvas_turn(
                 "image_data_url": freehand_snapshot_data_url,
             }
         )
-    text_items, image_items = _extract_ephemeral_payloads(raw_attachments)
+    text_items, image_items = (
+        _extract_ephemeral_payloads(raw_attachments)
+        if include_freehand_image
+        else (user_text_items, user_image_items)
+    )
 
     effective_tier: Literal["light", "medium", "reasoning"] = (
-        "medium" if image_items else ("light" if effort == "low" else ("reasoning" if effort == "high" else "medium"))
+        "medium" if image_items else ("reasoning" if effort == "high" else "light")
     )
-    requested_model = model
-    if image_items and mode == "managed" and requested_model and not _is_vision_model(requested_model):
+    if user_image_items and mode == "managed" and requested_model and not _is_vision_model(requested_model):
         requested_model = None
 
     max_tokens = min(
@@ -1076,57 +1300,12 @@ async def run_canvas_turn(
             )
 
         # 5. Stage Knowledge Graph deltas instead of auto-writing after every turn (user clicks Update Graph manually):
-        pending_bucket = state.get("pending_graph_updates")
-        if not isinstance(pending_bucket, dict):
-            pending_bucket = {"nodes": [], "edges": []}
-        staged_nodes: list[dict[str, Any]] = [
-            dict(n) for n in (pending_bucket.get("nodes") or []) if isinstance(n, dict)
-        ]
-        staged_edges: list[dict[str, Any]] = [
-            dict(e) for e in (pending_bucket.get("edges") or []) if isinstance(e, dict)
-        ]
-        staged_node_idx: dict[str, int] = {}
-        for i_n, existing_n in enumerate(staged_nodes):
-            ck = normalize_graph_node_key(str(existing_n.get("name") or ""))
-            if ck:
-                staged_node_idx[ck] = i_n
-        for raw_n in turn_out.graph_updates.nodes:
-            if not isinstance(raw_n, dict):
-                continue
-            ck = normalize_graph_node_key(str(raw_n.get("name") or ""))
-            if not ck:
-                continue
-            if ck in staged_node_idx:
-                staged_nodes[staged_node_idx[ck]] = {**staged_nodes[staged_node_idx[ck]], **raw_n}
-            else:
-                staged_node_idx[ck] = len(staged_nodes)
-                staged_nodes.append(dict(raw_n))
-
-        staged_edge_keys: set[tuple[str, str, str]] = {
-            (
-                normalize_graph_node_key(str(e.get("src_name") or "")),
-                str(e.get("type") or "").strip().upper(),
-                normalize_graph_node_key(str(e.get("dst_name") or "")),
-            )
-            for e in staged_edges
-        }
-        for raw_e in turn_out.graph_updates.edges:
-            if not isinstance(raw_e, dict):
-                continue
-            ek = (
-                normalize_graph_node_key(str(raw_e.get("src_name") or "")),
-                str(raw_e.get("type") or "").strip().upper(),
-                normalize_graph_node_key(str(raw_e.get("dst_name") or "")),
-            )
-            if ek[0] and ek[1] and ek[2] and ek not in staged_edge_keys:
-                staged_edge_keys.add(ek)
-                staged_edges.append(dict(raw_e))
-
-        state["pending_graph_updates"] = {
-            "nodes": staged_nodes[-60:],
-            "edges": staged_edges[-90:],
-            "last_message_uuid": ai_uuid,
-        }
+        _stage_pending_graph_updates(
+            state,
+            raw_nodes=list(turn_out.graph_updates.nodes),
+            raw_edges=list(turn_out.graph_updates.edges),
+            ai_uuid=ai_uuid,
+        )
 
         turn_sources = list((research_brief or {}).get("sources") or [])
         turn_failed = list((research_brief or {}).get("failed_urls") or [])
@@ -1192,6 +1371,16 @@ async def run_canvas_turn(
                 "m": ai_uuid,
             },
         )
+        generated_title, title_handed_off = await _apply_or_defer_canvas_title(
+            session=session,
+            parallel_title_task=parallel_title_task,
+            resolved_convo_uuid=resolved_convo_uuid,
+            early_convo_title=early_convo_title,
+            existing_session_title=str(sess.get("session_title") or "").strip(),
+            state=state,
+            defer_post_turn_work=defer_post_turn_work,
+        )
+
         await session.execute(
             text(
                 """
@@ -1220,18 +1409,21 @@ async def run_canvas_turn(
         if hasattr(session, "commit"):
             await session.commit()
 
-        # Best-effort rolling auto-compaction (exact same method, thresholds & graph curation as workspace chats).
-        compact_res = await _maybe_auto_compact_canvas(
-            session=session,
-            project_uuid=str(project_uuid),
-            convo_uuid=resolved_convo_uuid,
-            user_uuid=str(user_uuid),
-            mode=mode,
-            model=resolved_model,
-            byok_api_key=byok_api_key,
-            base_url=base_url,
-            emit=_emit,
-        )
+        # Best-effort rolling auto-compaction: on live streaming turns, run in background AFTER
+        # emitting `done` so the user never waits on an extra compaction LLM call.
+        compact_res: dict[str, Any] | None = None
+        if not defer_post_turn_work:
+            compact_res = await _maybe_auto_compact_canvas(
+                session=session,
+                project_uuid=str(project_uuid),
+                convo_uuid=resolved_convo_uuid,
+                user_uuid=str(user_uuid),
+                mode=mode,
+                model=resolved_model,
+                byok_api_key=byok_api_key,
+                base_url=base_url,
+                emit=_emit,
+            )
 
         final_summary = (compact_res or {}).get("summary") or convo_summary
         final_compacted_cnt = int(
@@ -1243,6 +1435,9 @@ async def run_canvas_turn(
 
         done_payload = {
             "session_uuid": resolved_session_uuid,
+            "convo_uuid": resolved_convo_uuid,
+            "conversation_title": generated_title or early_convo_title,
+            "generated_title": generated_title,
             "project_uuid": str(project_uuid),
             "project_name": sess["project_name"],
             "ai_message_uuid": ai_uuid,
@@ -1277,9 +1472,38 @@ async def run_canvas_turn(
             },
         }
         await _emit("done", done_payload)
+
+        if defer_post_turn_work and isinstance(session, AsyncSession):
+            async def _bg_compact_canvas() -> None:
+                try:
+                    async with SessionLocal() as bg_sess:
+                        async def _noop_emit(_k: str, _p: dict[str, Any]) -> None:
+                            return None
+
+                        await _maybe_auto_compact_canvas(
+                            session=bg_sess,
+                            project_uuid=str(project_uuid),
+                            convo_uuid=resolved_convo_uuid,
+                            user_uuid=str(user_uuid),
+                            mode=mode,
+                            model=resolved_model,
+                            byok_api_key=byok_api_key,
+                            base_url=base_url,
+                            emit=_noop_emit,
+                        )
+                except Exception as bg_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Background canvas auto-compaction skipped (%s): %s",
+                        resolved_convo_uuid,
+                        scrub_secrets(str(bg_exc)),
+                    )
+
+            post_turn_tasks.spawn(_bg_compact_canvas(), name=f"canvas-compact-{resolved_convo_uuid[:8]}")
+
         return done_payload
 
     except asyncio.CancelledError:
+        _cancel_task_if_pending(parallel_title_task, handed_off=title_handed_off)
         if quota_event_uuid is not None:
             try:
                 await refund_usage_event(session, quota_event_uuid)
@@ -1302,6 +1526,7 @@ async def run_canvas_turn(
             logger.debug("Could not mark canvas message cancelled: %s", cancel_exc)
         raise
     except Exception as exc:
+        _cancel_task_if_pending(parallel_title_task, handed_off=title_handed_off)
         if hasattr(session, "rollback"):
             try:
                 await session.rollback()

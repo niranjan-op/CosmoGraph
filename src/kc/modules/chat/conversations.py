@@ -163,7 +163,10 @@ async def list_conversations(
                 SELECT c.convo_uuid, c.project_uuid, c.created_by, c.title, c.visibility,
                        COALESCE(c.kind, 'normal') AS kind,
                        cs.session_uuid,
-                       (SELECT count(*) FROM canvas_boards cb WHERE cb.session_uuid = cs.session_uuid) AS board_count,
+                       COALESCE(NULLIF(BTRIM(cs.state_json->>'session_title'), ''), cp.title) AS session_title,
+                       c.board_uuid,
+                       cb.title AS board_title,
+                       (SELECT count(*) FROM canvas_boards cb2 WHERE cb2.session_uuid = cs.session_uuid) AS board_count,
                        c.summary, c.compacted_message_count, c.compacted_at,
                        (SELECT count(*) FROM messages m2 WHERE m2.convo_uuid = c.convo_uuid) AS message_count,
                        (
@@ -185,13 +188,16 @@ async def list_conversations(
                            '{}'
                        ) AS excluded_doc_uuids
                 FROM conversations c
-                LEFT JOIN canvas_sessions cs ON cs.convo_uuid = c.convo_uuid
+                LEFT JOIN canvas_sessions cs ON cs.session_uuid = c.canvas_session_uuid OR cs.convo_uuid = c.convo_uuid
+                LEFT JOIN conversations cp ON cp.convo_uuid = cs.convo_uuid
+                LEFT JOIN canvas_boards cb ON cb.board_uuid = c.board_uuid
                 LEFT JOIN conversation_excluded_sources ces ON ces.convo_uuid = c.convo_uuid
                 WHERE c.project_uuid = :p
                   AND c.deleted_at IS NULL
                   AND (c.visibility = 'shared' OR c.created_by = :u)
+                  AND EXISTS (SELECT 1 FROM messages m_any WHERE m_any.convo_uuid = c.convo_uuid)
                   AND (CAST(:kind AS text) IS NULL OR COALESCE(c.kind, 'normal') = CAST(:kind AS text))
-                GROUP BY c.convo_uuid, cs.session_uuid
+                GROUP BY c.convo_uuid, cs.session_uuid, cp.title, cb.title
                 ORDER BY c.updated_at DESC
                 """
             ),
@@ -208,6 +214,9 @@ async def list_conversations(
             "visibility": r["visibility"],
             "kind": str(r.get("kind") or "normal"),
             "session_uuid": str(r["session_uuid"]) if r.get("session_uuid") else None,
+            "session_title": str(r["session_title"]).strip() if r.get("session_title") else None,
+            "board_uuid": str(r["board_uuid"]) if r.get("board_uuid") else None,
+            "board_title": str(r["board_title"]).strip() if r.get("board_title") else None,
             "board_count": int(r.get("board_count") or 0),
             "excluded_doc_uuids": [str(d) for d in (r["excluded_doc_uuids"] or []) if d is not None],
             "summary": r.get("summary"),
@@ -496,13 +505,34 @@ async def update_conversation(
     visibility: Literal["shared", "private"] | None = None,
 ) -> dict[str, Any]:
     """Update a conversation's title or visibility after access check."""
-    await get_accessible_conversation(
+    existing = await get_accessible_conversation(
         session,
         project_uuid=project_uuid,
         convo_uuid=convo_uuid,
         user_uuid=user_uuid,
     )
     clean_title = title.strip() if title is not None and title.strip() else None
+    # Preserve an un-migrated Canvas session's title before renaming its primary chat thread
+    # so renaming a Canvas chat never unexpectedly renames the Canvas session itself.
+    if clean_title is not None and existing.get("kind") == "canvas" and existing.get("session_uuid"):
+        prev_title = str(existing.get("title") or "").strip()
+        if prev_title:
+            await session.execute(
+                text(
+                    """
+                    UPDATE canvas_sessions
+                    SET state_json = jsonb_set(
+                        COALESCE(state_json, '{}'::jsonb),
+                        '{session_title}',
+                        to_jsonb(CAST(:prev_t AS text)),
+                        true
+                    )
+                    WHERE convo_uuid = CAST(:c AS uuid)
+                      AND NULLIF(BTRIM(COALESCE(state_json->>'session_title', '')), '') IS NULL
+                    """
+                ),
+                {"c": str(convo_uuid), "prev_t": prev_title},
+            )
     updated = (
         await session.execute(
             text(

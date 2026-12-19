@@ -21,6 +21,7 @@ T = TypeVar("T")
 _SECRET_LOCK = threading.Lock()
 _MAX_REDACTED_SECRETS = 512
 _REDACTED_SECRETS: OrderedDict[str, None] = OrderedDict()
+_REDACTED_SECRETS_SORTED: tuple[str, ...] = ()
 _FILTER_INSTALLED = False
 _SECRET_FILTER = None
 _LLM_SEMAPHORE: asyncio.Semaphore | None = None
@@ -36,9 +37,11 @@ def scrub_secrets(text: str) -> str:
     """Replace any registered secret substring and sensitive URL query params with `[REDACTED_KEY]`."""
     if not text:
         return text
-    cleaned = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED_KEY]", text)
-    with _SECRET_LOCK:
-        secrets_snapshot = tuple(sorted(_REDACTED_SECRETS, key=len, reverse=True))
+    secrets_snapshot = _REDACTED_SECRETS_SORTED
+    has_query_sep = "=" in text and ("?" in text or "&" in text)
+    if not has_query_sep and not secrets_snapshot:
+        return text
+    cleaned = _SENSITIVE_QUERY_PARAM_RE.sub(r"\1[REDACTED_KEY]", text) if has_query_sep else text
     for secret in secrets_snapshot:
         if secret and secret in cleaned:
             cleaned = cleaned.replace(secret, "[REDACTED_KEY]")
@@ -91,6 +94,7 @@ def install_secret_redaction_filter() -> None:
 
 def register_secret_for_redaction(secret: str | None) -> None:
     """Register a user-supplied secret so it is never emitted to logs or persisted error fields."""
+    global _REDACTED_SECRETS_SORTED
     if not secret:
         return
     clean = secret.strip()
@@ -101,13 +105,16 @@ def register_secret_for_redaction(secret: str | None) -> None:
         _REDACTED_SECRETS.move_to_end(clean)
         while len(_REDACTED_SECRETS) > _MAX_REDACTED_SECRETS:
             _REDACTED_SECRETS.popitem(last=False)
+        _REDACTED_SECRETS_SORTED = tuple(sorted(_REDACTED_SECRETS, key=len, reverse=True))
     install_secret_redaction_filter()
 
 
 def clear_redacted_secrets_for_tests() -> None:
     """Test helper to reset registered secrets cleanly."""
+    global _REDACTED_SECRETS_SORTED
     with _SECRET_LOCK:
         _REDACTED_SECRETS.clear()
+        _REDACTED_SECRETS_SORTED = ()
 
 
 def _get_llm_semaphore() -> asyncio.Semaphore:

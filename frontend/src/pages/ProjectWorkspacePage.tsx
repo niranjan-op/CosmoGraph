@@ -842,7 +842,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
   const managedWebSearchEnabled = Boolean(
     usageSummary?.web_search_status?.vertex_enabled ||
-      usageSummary?.web_search_status?.openrouter_enabled,
+    usageSummary?.web_search_status?.openrouter_enabled,
   )
   const webSearchConfigured =
     savedSerpKeyPresent ||
@@ -1810,7 +1810,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
     setUploadBanner(null)
 
     try {
-      const { uploaded, errors } = await enqueueWorkspaceDocuments(
+      const { uploaded, duplicates, errors } = await enqueueWorkspaceDocuments(
         user?.idToken,
         project.project_uuid,
         fileArr,
@@ -1856,13 +1856,24 @@ export function ProjectWorkspacePage(): React.ReactElement {
 
       if (errors.length > 0) {
         setUploadBanner({ kind: 'err', text: errors.join(' ') })
+      } else if (duplicates.length > 0 && uploaded.length === 0) {
+        setUploadBanner({
+          kind: 'err',
+          text: `Already in this project (skipped duplicate): ${duplicates.join(', ')}.`,
+        })
       } else if (uploaded.length > 0) {
         const allReady = uploaded.every((d) => d.status === 'ready')
+        const dupSuffix =
+          duplicates.length > 0
+            ? ` Skipped duplicate${duplicates.length === 1 ? '' : 's'}: ${duplicates.join(', ')}.`
+            : ''
         setUploadBanner({
           kind: 'ok',
-          text: allReady
-            ? `Uploaded ${uploaded.map((d) => d.filename).join(', ')}. Ready for retrieval.`
-            : `Queued ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} for background processing. Safe to refresh or navigate away.`,
+          text:
+            (allReady
+              ? `Uploaded ${uploaded.map((d) => d.filename).join(', ')}. Ready for retrieval.`
+              : `Queued ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} for background processing. Safe to refresh or navigate away.`) +
+            dupSuffix,
         })
       }
     } catch (err) {
@@ -3070,10 +3081,10 @@ export function ProjectWorkspacePage(): React.ReactElement {
           conversations: prev.conversations.map((c) =>
             c.convo_uuid === activeConvoUuid
               ? {
-                  ...c,
-                  message_count: remainingInConvo,
-                  updated_at: new Date().toISOString(),
-                }
+                ...c,
+                message_count: remainingInConvo,
+                updated_at: new Date().toISOString(),
+              }
               : c,
           ),
         }
@@ -3782,23 +3793,23 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 projects: prev.projects.map((p) =>
                   p.project_uuid === project.project_uuid
                     ? {
-                        ...p,
-                        role: accessData.caller_role,
-                        member_count: accessData.active_members_count,
-                        pending_invite_count: accessData.pending_invites_count,
-                        invites: accessData.invites.map((inv) => ({
-                          invite_uuid: inv.invite_uuid,
-                          project_uuid: inv.project_uuid,
-                          email: inv.email,
-                          role: inv.role,
-                          invited_by: inv.invited_by,
-                          expires_at:
-                            inv.expires_at ||
-                            new Date(Date.now() + 7 * 86400000).toISOString(),
-                          accepted_at: inv.accepted_at,
-                          created_at: inv.created_at || new Date().toISOString(),
-                        })),
-                      }
+                      ...p,
+                      role: accessData.caller_role,
+                      member_count: accessData.active_members_count,
+                      pending_invite_count: accessData.pending_invites_count,
+                      invites: accessData.invites.map((inv) => ({
+                        invite_uuid: inv.invite_uuid,
+                        project_uuid: inv.project_uuid,
+                        email: inv.email,
+                        role: inv.role,
+                        invited_by: inv.invited_by,
+                        expires_at:
+                          inv.expires_at ||
+                          new Date(Date.now() + 7 * 86400000).toISOString(),
+                        accepted_at: inv.accepted_at,
+                        created_at: inv.created_at || new Date().toISOString(),
+                      })),
+                    }
                     : p,
                 ),
               }))
@@ -3862,12 +3873,12 @@ export function ProjectWorkspacePage(): React.ReactElement {
                 projects: prev.projects.map((proj) =>
                   proj.project_uuid === project.project_uuid
                     ? {
-                        ...proj,
-                        name: details.name,
-                        description: details.description,
-                        memory: details.memory,
-                        memory_enabled: details.memory_enabled,
-                      }
+                      ...proj,
+                      name: details.name,
+                      description: details.description,
+                      memory: details.memory,
+                      memory_enabled: details.memory_enabled,
+                    }
                     : proj,
                 ),
               }))
@@ -5106,64 +5117,64 @@ export function ProjectWorkspacePage(): React.ReactElement {
                       You have <strong className="font-semibold text-foreground">Viewer (read-only)</strong> access to this workspace. You can read conversations, inspect sources &amp; graph, and export files. Ask the workspace Owner for Editor access to send messages or upload documents.
                     </div>
                   ) : (
-                  <ChatComposer
-                    variant="docked"
-                    theme={store.theme}
-                    composerFileInputRef={composerFileInputRef}
-                    promptInput={promptInput}
-                    onPromptInputChange={setPromptInput}
-                    stagedAttachments={stagedAttachments}
-                    onRemoveStagedAttachment={(id) =>
-                      setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
-                    }
-                    onUploadFiles={(files) => {
-                      handlePromptChatAttachments(files)
-                    }}
-                    extractingAttachment={extractingTempAttachments}
-                    onSendMessage={() => {
-                      void handleSendMessage()
-                    }}
-                    onStopResponse={() => {
-                      void handleStopResponse()
-                    }}
-                    sendingMessage={sendingMessage}
-                    stoppingMessage={stoppingMessage}
-                    includedDocsCount={includedDocuments.length}
-                    totalDocsCount={projectDocuments.length}
-                    dailyLlmCalls={project.daily_llm_calls}
-                    selectedModel={selectedModel}
-                    onSelectModel={handleSelectModel}
-                    selectedEffort={selectedEffort}
-                    onSelectEffort={setSelectedEffort}
-                    researchMode={researchMode}
-                    onChangeResearchMode={setResearchMode}
-                    selectedResearchSuite={selectedResearchSuite}
-                    onSelectResearchSuite={handleSelectResearchSuite}
-                    modelSetOverrides={modelSetOverrides}
-                    deepResearchWebEnabled={deepResearchWebEnabled}
-                    onToggleDeepResearchWeb={setDeepResearchWebEnabled}
-                    executionMode={executionMode}
-                    onChangeExecutionMode={setExecutionMode}
-                    webSearchConfigured={webSearchConfigured}
-                    onOpenKeysSettings={() => openSettingsDialog('keys')}
-                    isConvoWindowFull={isConvoWindowFull}
-                    convoMessageCount={convoMessageCount}
-                    maxConvoMessages={maxConvoMessages}
-                    contextPercent={contextPercent}
-                    convoWindowPercent={convoWindowPercent}
-                    totalConvoTokens={totalConvoTokens}
-                    compactedMsgCount={compactedMsgCount}
-                    compactingConvo={compactingConvo}
-                    canCompactConvo={
-                      !isDraftConvo && activeConversation?.convo_uuid !== 'draft'
-                    }
-                    onCompactConversation={() => {
-                      void handleCompactConversation()
-                    }}
-                    onStartFreshChatWithMemory={() => {
-                      void handleStartFreshChatWithMemory()
-                    }}
-                  />
+                    <ChatComposer
+                      variant="docked"
+                      theme={store.theme}
+                      composerFileInputRef={composerFileInputRef}
+                      promptInput={promptInput}
+                      onPromptInputChange={setPromptInput}
+                      stagedAttachments={stagedAttachments}
+                      onRemoveStagedAttachment={(id) =>
+                        setStagedAttachments((prev) => prev.filter((item) => item.id !== id))
+                      }
+                      onUploadFiles={(files) => {
+                        handlePromptChatAttachments(files)
+                      }}
+                      extractingAttachment={extractingTempAttachments}
+                      onSendMessage={() => {
+                        void handleSendMessage()
+                      }}
+                      onStopResponse={() => {
+                        void handleStopResponse()
+                      }}
+                      sendingMessage={sendingMessage}
+                      stoppingMessage={stoppingMessage}
+                      includedDocsCount={includedDocuments.length}
+                      totalDocsCount={projectDocuments.length}
+                      dailyLlmCalls={project.daily_llm_calls}
+                      selectedModel={selectedModel}
+                      onSelectModel={handleSelectModel}
+                      selectedEffort={selectedEffort}
+                      onSelectEffort={setSelectedEffort}
+                      researchMode={researchMode}
+                      onChangeResearchMode={setResearchMode}
+                      selectedResearchSuite={selectedResearchSuite}
+                      onSelectResearchSuite={handleSelectResearchSuite}
+                      modelSetOverrides={modelSetOverrides}
+                      deepResearchWebEnabled={deepResearchWebEnabled}
+                      onToggleDeepResearchWeb={setDeepResearchWebEnabled}
+                      executionMode={executionMode}
+                      onChangeExecutionMode={setExecutionMode}
+                      webSearchConfigured={webSearchConfigured}
+                      onOpenKeysSettings={() => openSettingsDialog('keys')}
+                      isConvoWindowFull={isConvoWindowFull}
+                      convoMessageCount={convoMessageCount}
+                      maxConvoMessages={maxConvoMessages}
+                      contextPercent={contextPercent}
+                      convoWindowPercent={convoWindowPercent}
+                      totalConvoTokens={totalConvoTokens}
+                      compactedMsgCount={compactedMsgCount}
+                      compactingConvo={compactingConvo}
+                      canCompactConvo={
+                        !isDraftConvo && activeConversation?.convo_uuid !== 'draft'
+                      }
+                      onCompactConversation={() => {
+                        void handleCompactConversation()
+                      }}
+                      onStartFreshChatWithMemory={() => {
+                        void handleStartFreshChatWithMemory()
+                      }}
+                    />
                   )}
                 </>
               )}
