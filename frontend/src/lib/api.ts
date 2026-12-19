@@ -1925,8 +1925,6 @@ async function consumeChatSseResponse(
   res: Response,
   onTraceStep?: (step: ConversationTraceStepApiRecord) => void,
   onInit?: (init: StreamMessageInitEvent) => void,
-  onTokenDelta?: (delta: string) => void,
-  onTokenReset?: () => void,
 ): Promise<ConversationMessageTurnResponse> {
   if (!res.ok || !res.body) {
     return readApiResponse<ConversationMessageTurnResponse>(res, 'Failed to send message')
@@ -1955,13 +1953,6 @@ async function consumeChatSseResponse(
       onInit?.(parsed as StreamMessageInitEvent)
     } else if (eventName === 'trace') {
       onTraceStep?.(parsed as ConversationTraceStepApiRecord)
-    } else if (eventName === 'token') {
-      const delta = (parsed as { delta?: string } | null)?.delta
-      if (typeof delta === 'string' && delta) {
-        onTokenDelta?.(delta)
-      }
-    } else if (eventName === 'token_reset') {
-      onTokenReset?.()
     } else if (eventName === 'done') {
       finalPayload = parsed as ConversationMessageTurnResponse
     } else if (eventName === 'cancelled') {
@@ -2058,8 +2049,6 @@ export async function sendConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
-    onTokenDelta?: (delta: string) => void
-    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const captured = { messageUuid: null as string | null }
@@ -2102,13 +2091,7 @@ export async function sendConversationMessageStreamApi(
       },
     )
 
-    return await consumeChatSseResponse(
-      res,
-      onTraceStep,
-      handleInit,
-      options?.onTokenDelta,
-      options?.onTokenReset,
-    )
+    return await consumeChatSseResponse(res, onTraceStep, handleInit)
   } catch (err) {
     const resumeMsgId = captured.messageUuid
     if (!resumeMsgId || !isResumableStreamDropError(err)) {
@@ -2118,19 +2101,13 @@ export async function sendConversationMessageStreamApi(
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       await sleepWithAbort(Math.min(2000, 500 * attempt), options?.signal)
       try {
-        options?.onTokenReset?.()
         return await resumeConversationMessageStreamApi(
           idToken,
           projectUuid,
           convoUuid,
           resumeMsgId,
           onTraceStep,
-          {
-            signal: options?.signal,
-            onInit: handleInit,
-            onTokenDelta: options?.onTokenDelta,
-            onTokenReset: options?.onTokenReset,
-          },
+          { signal: options?.signal, onInit: handleInit },
         )
       } catch (resumeErr) {
         if (!isResumableStreamDropError(resumeErr)) {
@@ -2152,8 +2129,6 @@ export async function resumeConversationMessageStreamApi(
   options?: {
     signal?: AbortSignal
     onInit?: (init: StreamMessageInitEvent) => void
-    onTokenDelta?: (delta: string) => void
-    onTokenReset?: () => void
   },
 ): Promise<ConversationMessageTurnResponse> {
   const res = await apiFetch(
@@ -2166,13 +2141,7 @@ export async function resumeConversationMessageStreamApi(
       retryNetwork: true,
     },
   )
-  return consumeChatSseResponse(
-    res,
-    onTraceStep,
-    options?.onInit,
-    options?.onTokenDelta,
-    options?.onTokenReset,
-  )
+  return consumeChatSseResponse(res, onTraceStep, options?.onInit)
 }
 
 export async function cancelConversationMessageApi(

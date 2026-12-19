@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from contextlib import nullcontext
 
 from sqlalchemy import text
 
@@ -244,19 +245,24 @@ async def chunker(row):
                         },
                         idempotency_key=f"graph_sync:{doc_uuid_str}",
                     )
-                    await emit_pg_job_notify(post_session, "graph_sync")
                     try:
-                        await enqueue_project_summary_refresh(
-                            post_session,
-                            project_uuid=proj_id_str,
-                            user_uuid=str(row["user_uuid"]),
-                            trigger="ingest",
-                            use_queue_worker=True,
-                        )
+                        sp = post_session.begin_nested() if hasattr(post_session, "begin_nested") else nullcontext()
+                        async with sp:
+                            await enqueue_project_summary_refresh(
+                                post_session,
+                                project_uuid=proj_id_str,
+                                user_uuid=str(row["user_uuid"]),
+                                trigger="ingest",
+                                use_queue_worker=True,
+                                commit=False,
+                                trigger_dispatch=False,
+                                return_summary=False,
+                            )
                         summary_enqueued = True
                     except Exception as sum_exc:  # noqa: BLE001
                         logging.getLogger(__name__).debug("Project summary enqueue skipped after ingest: %s", sum_exc)
-                        await post_session.commit()
+                    await emit_pg_job_notify(post_session, "graph_sync")
+                    await post_session.commit()
                 queued_graph = True
                 notify_job_enqueued("graph_sync")
                 if summary_enqueued:
@@ -287,7 +293,7 @@ async def chunker(row):
                 chunks=chunks,
             )
 
-    if not summary_enqueued:
+    if not summary_enqueued and not queued_graph:
         try:
             async with SessionLocal() as summary_session:
                 await enqueue_project_summary_refresh(
@@ -296,7 +302,10 @@ async def chunker(row):
                     user_uuid=str(row["user_uuid"]) if row.get("user_uuid") else None,
                     trigger="ingest",
                     use_queue_worker=True,
+                    trigger_dispatch=False,
+                    return_summary=False,
                 )
             notify_job_enqueued("project_summary")
+            trigger_worker_background()
         except Exception as exc:  # noqa: BLE001
             logging.getLogger(__name__).debug("Project summary enqueue skipped after ingest: %s", exc)

@@ -443,7 +443,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
   const lastSubmittedPromptRef = useRef<string>('')
   const [usageSummary, setUsageSummary] = useState<UsageSummaryRecord | null>(null)
   const [pendingTraceSteps, setPendingTraceSteps] = useState<MessageTraceStep[]>([])
-  const [pendingStreamingText, setPendingStreamingText] = useState('')
 
   // Sidebar visibility states (resizable panes on >= 1280px, slide-over Sheets below 1280px)
   const isDesktopLayout = useMediaQuery('(min-width: 1280px)')
@@ -2080,8 +2079,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
     }
 
     let liveSteps: MessageTraceStep[] = []
-    let hadLiveTokens = false
-    setPendingStreamingText('')
     const onTrace = (step: MessageTraceStep) => {
       const idx = liveSteps.findIndex((s) => s.id === step.id)
       if (idx >= 0) {
@@ -2101,17 +2098,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
           targetConvoUuid,
           inFlightMsg.message_uuid,
           onTrace,
-          {
-            signal: controller.signal,
-            onTokenDelta: (delta) => {
-              hadLiveTokens = true
-              setPendingStreamingText((prev) => prev + delta)
-            },
-            onTokenReset: () => {
-              hadLiveTokens = false
-              setPendingStreamingText('')
-            },
-          },
+          { signal: controller.signal },
         )
       } catch (streamErr) {
         if (streamErr instanceof DOMException && streamErr.name === 'AbortError') {
@@ -2210,7 +2197,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         input_tokens: data.metrics?.input_tokens ?? inFlightMsg.input_tokens,
         output_tokens: data.metrics?.output_tokens ?? inFlightMsg.output_tokens,
       }
-      if (!data.cancelled && !hadLiveTokens) {
+      if (!data.cancelled) {
         setStreamingMessageUuid(aiMsg.message_uuid)
       }
       const nextGeneratedTitle =
@@ -2292,7 +2279,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
       setStoppingMessage(false)
       setPendingAiMessageId(null)
       setPendingTraceSteps([])
-      setPendingStreamingText('')
     }
   }
 
@@ -2648,7 +2634,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
     setSendingMessage(true)
     setStoppingMessage(false)
     setPendingTraceSteps([])
-    setPendingStreamingText('')
     const abortController = new AbortController()
     activeAbortControllerRef.current = abortController
 
@@ -2857,7 +2842,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
         return
       }
 
-      let hadLiveTokens = false
       const response = await queryWorkspaceAgent({
         idToken: token,
         projectUuid: project.project_uuid,
@@ -2884,14 +2868,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
           }
         },
         onTraceUpdate: (steps) => setPendingTraceSteps(steps),
-        onTokenDelta: (delta) => {
-          hadLiveTokens = true
-          setPendingStreamingText((prev) => prev + delta)
-        },
-        onTokenReset: () => {
-          hadLiveTokens = false
-          setPendingStreamingText('')
-        },
       })
 
       const aiMessage: WorkspaceMessage = {
@@ -2916,7 +2892,7 @@ export function ProjectWorkspacePage(): React.ReactElement {
         created_at: new Date().toISOString(),
       }
 
-      if (!response.cancelled && !hadLiveTokens) {
+      if (!response.cancelled) {
         setStreamingMessageUuid(aiMessage.message_uuid)
       }
 
@@ -3053,7 +3029,6 @@ export function ProjectWorkspacePage(): React.ReactElement {
       setStoppingMessage(false)
       setPendingAiMessageId(null)
       setPendingTraceSteps([])
-      setPendingStreamingText('')
     }
   }
 
@@ -4685,92 +4660,84 @@ export function ProjectWorkspacePage(): React.ReactElement {
                                         </span>
                                       </div>
                                       {isThinkingMsg ? (
-                                        <>
-                                          {pendingTraceSteps.length > 0 ? (
-                                            <Trace>
-                                              {pendingTraceSteps.map((step) => {
-                                                const isGraphHint =
-                                                  step.kind === 'graph_query' ||
-                                                  step.title.toLowerCase().includes('graph')
-                                                const StepIcon =
-                                                  step.kind === 'rag_hybrid'
-                                                    ? SearchCheckIcon
-                                                    : isGraphHint
-                                                      ? DatabaseIcon
-                                                      : step.kind === 'web_search'
-                                                        ? GlobeIcon
-                                                        : CpuIcon
-                                                if (step.status !== 'running' && step.output) {
-                                                  return (
-                                                    <TraceCollapsible key={step.id}>
-                                                      <TraceCollapsibleTrigger>
-                                                        <TraceLine status={step.status}>
-                                                          <TraceIcon>
-                                                            <StepIcon />
-                                                          </TraceIcon>
-                                                          <TraceTitle>{step.title}</TraceTitle>
-                                                          {step.description && (
-                                                            <TraceDescription>
-                                                              {step.description}
-                                                            </TraceDescription>
-                                                          )}
-                                                        </TraceLine>
-                                                      </TraceCollapsibleTrigger>
-                                                      <TraceCollapsibleContent>
-                                                        <CodeBlock size="sm" className="my-1">
-                                                          <CodeBlockHeader>
-                                                            <CodeBlockTitle>
-                                                              {isGraphHint
-                                                                ? 'Knowledge Graph Lookup'
-                                                                : step.kind === 'rag_hybrid'
-                                                                  ? 'Document Passage Search'
-                                                                  : step.kind === 'web_search'
-                                                                    ? 'Web Search Lookup'
-                                                                    : 'Reasoning Step'}
-                                                            </CodeBlockTitle>
-                                                          </CodeBlockHeader>
-                                                          <CodeBlockContent wrap>
-                                                            {step.output}
-                                                          </CodeBlockContent>
-                                                        </CodeBlock>
-                                                      </TraceCollapsibleContent>
-                                                    </TraceCollapsible>
-                                                  )
-                                                }
+                                        pendingTraceSteps.length > 0 ? (
+                                          <Trace>
+                                            {pendingTraceSteps.map((step) => {
+                                              const isGraphHint =
+                                                step.kind === 'graph_query' ||
+                                                step.title.toLowerCase().includes('graph')
+                                              const StepIcon =
+                                                step.kind === 'rag_hybrid'
+                                                  ? SearchCheckIcon
+                                                  : isGraphHint
+                                                    ? DatabaseIcon
+                                                    : step.kind === 'web_search'
+                                                      ? GlobeIcon
+                                                      : CpuIcon
+                                              if (step.status !== 'running' && step.output) {
                                                 return (
-                                                  <TraceLine key={step.id} status={step.status}>
-                                                    <TraceIcon>
-                                                      {step.status === 'running' ? (
-                                                        <Spinner className="size-3.5" />
-                                                      ) : (
-                                                        <StepIcon />
-                                                      )}
-                                                    </TraceIcon>
-                                                    <TraceTitle>{step.title}</TraceTitle>
-                                                    {step.description && (
-                                                      <TraceDescription>{step.description}</TraceDescription>
-                                                    )}
-                                                  </TraceLine>
+                                                  <TraceCollapsible key={step.id}>
+                                                    <TraceCollapsibleTrigger>
+                                                      <TraceLine status={step.status}>
+                                                        <TraceIcon>
+                                                          <StepIcon />
+                                                        </TraceIcon>
+                                                        <TraceTitle>{step.title}</TraceTitle>
+                                                        {step.description && (
+                                                          <TraceDescription>
+                                                            {step.description}
+                                                          </TraceDescription>
+                                                        )}
+                                                      </TraceLine>
+                                                    </TraceCollapsibleTrigger>
+                                                    <TraceCollapsibleContent>
+                                                      <CodeBlock size="sm" className="my-1">
+                                                        <CodeBlockHeader>
+                                                          <CodeBlockTitle>
+                                                            {isGraphHint
+                                                              ? 'Knowledge Graph Lookup'
+                                                              : step.kind === 'rag_hybrid'
+                                                                ? 'Document Passage Search'
+                                                                : step.kind === 'web_search'
+                                                                  ? 'Web Search Lookup'
+                                                                  : 'Reasoning Step'}
+                                                          </CodeBlockTitle>
+                                                        </CodeBlockHeader>
+                                                        <CodeBlockContent wrap>
+                                                          {step.output}
+                                                        </CodeBlockContent>
+                                                      </CodeBlock>
+                                                    </TraceCollapsibleContent>
+                                                  </TraceCollapsible>
                                                 )
-                                              })}
-                                            </Trace>
-                                          ) : (
-                                            <Trace>
-                                              <TraceLine status="running">
-                                                <TraceIcon>
-                                                  <Spinner className="size-3.5" />
-                                                </TraceIcon>
-                                                <TraceTitle>Preparing retrieval &amp; tools...</TraceTitle>
-                                              </TraceLine>
-                                            </Trace>
-                                          )}
-                                          {pendingStreamingText && (
-                                            <AgentMarkdown
-                                              content={pendingStreamingText}
-                                              allowMermaid={false}
-                                            />
-                                          )}
-                                        </>
+                                              }
+                                              return (
+                                                <TraceLine key={step.id} status={step.status}>
+                                                  <TraceIcon>
+                                                    {step.status === 'running' ? (
+                                                      <Spinner className="size-3.5" />
+                                                    ) : (
+                                                      <StepIcon />
+                                                    )}
+                                                  </TraceIcon>
+                                                  <TraceTitle>{step.title}</TraceTitle>
+                                                  {step.description && (
+                                                    <TraceDescription>{step.description}</TraceDescription>
+                                                  )}
+                                                </TraceLine>
+                                              )
+                                            })}
+                                          </Trace>
+                                        ) : (
+                                          <Trace>
+                                            <TraceLine status="running">
+                                              <TraceIcon>
+                                                <Spinner className="size-3.5" />
+                                              </TraceIcon>
+                                              <TraceTitle>Preparing retrieval &amp; tools...</TraceTitle>
+                                            </TraceLine>
+                                          </Trace>
+                                        )
                                       ) : msg.research_run_uuid &&
                                         researchRunsByUuid[msg.research_run_uuid] ? (
                                         <DeepResearchPanel

@@ -91,6 +91,9 @@ async def enqueue_project_summary_refresh(
     user_uuid: str | None,
     trigger: str = "auto",
     use_queue_worker: bool = True,
+    commit: bool = True,
+    trigger_dispatch: bool = True,
+    return_summary: bool = True,
 ) -> dict[str, Any]:
     """Queue an asynchronous project summary refresh, deduplicating already-queued jobs."""
     pid = str(project_uuid)
@@ -150,9 +153,10 @@ async def enqueue_project_summary_refresh(
             {"p": pid},
         )
 
-    await session.commit()
+    if commit:
+        await session.commit()
 
-    if not already_queued and job_id:
+    if trigger_dispatch and not already_queued and job_id:
         if use_queue_worker:
             try:
                 await trigger_worker()
@@ -161,7 +165,7 @@ async def enqueue_project_summary_refresh(
         else:
             launch_detached_project_summary_job(job_id=job_id, project_uuid=pid, user_uuid=resolved_user)
 
-    summary = await get_project_summary(session, pid)
+    summary = await get_project_summary(session, pid) if return_summary else None
     return {
         "job_id": job_id,
         "already_queued": already_queued,

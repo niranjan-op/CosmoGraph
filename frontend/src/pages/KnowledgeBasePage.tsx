@@ -319,9 +319,10 @@ export function KnowledgeBasePage(): React.ReactElement {
     if (!token) return undefined
     let cancelled = false
     const timer = window.setInterval(() => {
+      if (document.hidden) return
       void Promise.all([
-        fetchProjectDocumentsApi(token, projectId),
-        fetchProjectJobsApi(token, projectId, true).catch(() => []),
+        fetchProjectDocumentsApi(token, projectId, { forceRefresh: true }),
+        fetchProjectJobsApi(token, projectId, true, { forceRefresh: true }).catch(() => []),
         fetchKnowledgeBaseStatsApi(token, projectId).catch(() => null),
       ])
         .then(([apiDocs, jobs, statsData]) => {
@@ -409,8 +410,8 @@ export function KnowledgeBasePage(): React.ReactElement {
       const token = getEffectiveIdToken(user?.idToken)
       if (token) {
         const [apiDocs, jobs, statsData] = await Promise.all([
-          fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
-          fetchProjectJobsApi(token, project.project_uuid, true).catch(() => null),
+          fetchProjectDocumentsApi(token, project.project_uuid, { forceRefresh: true }).catch(() => null),
+          fetchProjectJobsApi(token, project.project_uuid, true, { forceRefresh: true }).catch(() => null),
           fetchKnowledgeBaseStatsApi(token, project.project_uuid).catch(() => null),
         ])
         if (jobs) setActiveJobs(jobs)
@@ -473,8 +474,8 @@ export function KnowledgeBasePage(): React.ReactElement {
     try {
       await cancelJobApi(token, jobId)
       const [apiDocs, jobs, statsData] = await Promise.all([
-        fetchProjectDocumentsApi(token, project.project_uuid).catch(() => null),
-        fetchProjectJobsApi(token, project.project_uuid, true).catch(() => []),
+        fetchProjectDocumentsApi(token, project.project_uuid, { forceRefresh: true }).catch(() => null),
+        fetchProjectJobsApi(token, project.project_uuid, true, { forceRefresh: true }).catch(() => []),
         fetchKnowledgeBaseStatsApi(token, project.project_uuid).catch(() => null),
       ])
       setActiveJobs(jobs)

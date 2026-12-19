@@ -1834,8 +1834,6 @@ export async function queryWorkspaceAgent(params: {
     research_run_uuid?: string | null
   }) => void
   onTraceUpdate?: (steps: MessageTraceStep[]) => void
-  onTokenDelta?: (delta: string) => void
-  onTokenReset?: () => void
   onResearchRunUpdate?: (run: ResearchRun) => void
 }): Promise<{
   content: string
@@ -1876,8 +1874,6 @@ export async function queryWorkspaceAgent(params: {
     signal,
     onInit,
     onTraceUpdate,
-    onTokenDelta,
-    onTokenReset,
     onResearchRunUpdate,
   } = params
 
@@ -2012,8 +2008,6 @@ export async function queryWorkspaceAgent(params: {
               message_uuid: init.message_uuid,
               human_message_uuid: init.human_message_uuid,
             }),
-          onTokenDelta,
-          onTokenReset,
         },
       )
     } catch (streamErr) {

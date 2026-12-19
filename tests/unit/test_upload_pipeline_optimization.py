@@ -567,3 +567,151 @@ async def test_graph_sync_job_enriches_description_and_tolerates_describe_error(
         }
     )
     assert res2["nodes_processed"] == 2
+
+
+# --- Final Review Fix Pass: Important #2 (single trigger + savepoint isolation) ---
+
+from contextlib import asynccontextmanager
+from src.kc.modules.chat import project_summary as project_summary_mod
+
+
+@pytest.mark.asyncio
+async def test_chunker_post_ready_single_bg_trigger_and_savepoint_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    committed_statements: list[str] = []
+    bg_triggers = 0
+    sync_triggers = 0
+    inline_graph_called = False
+
+    class _FakeRes:
+        def __init__(self, row=None):
+            self._row = row
+
+        def mappings(self):
+            return self
+
+        def first(self):
+            return self._row
+
+        def scalar_one_or_none(self):
+            return self._row
+
+    class _FakeTxSess:
+        fail_summary = False
+
+        def __init__(self) -> None:
+            self.pending: list[str] = []
+            self.aborted = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            snap = list(self.pending)
+            try:
+                yield self
+            except Exception:
+                self.pending = snap
+                self.aborted = False
+                raise
+
+        async def execute(self, stmt, params=None):
+            if self.aborted:
+                raise RuntimeError("InFailedSQLTransactionError")
+            sql = " ".join(str(stmt).split())
+            if "SELECT filename" in sql:
+                return _FakeRes(
+                    {
+                        "filename": "spec.md",
+                        "mime_type": "text/markdown",
+                        "size_bytes": 32,
+                        "storage_path": "p1/d-sp.md",
+                    }
+                )
+            if self.fail_summary and "type = 'project_summary'" in sql:
+                self.aborted = True
+                raise RuntimeError("transient summary DB failure")
+            self.pending.append(sql)
+            if "INSERT INTO jobs" in sql:
+                return _FakeRes("job-new-1")
+            return _FakeRes(None)
+
+        async def commit(self):
+            if self.aborted:
+                raise RuntimeError("PendingRollbackError")
+            committed_statements.extend(self.pending)
+            self.pending.clear()
+
+    async def _fake_parse(data, fn, mt, doc_uuid, storage_path=None, user_uuid=None):
+        return {
+            "page_count": 1,
+            "doc_kind": "other",
+            "description": "Parsed spec.md",
+            "chunks": [
+                {
+                    "chunk_id": "c1",
+                    "ordinal": 0,
+                    "kind": "text",
+                    "heading_path": "H",
+                    "page_start": 1,
+                    "page_end": 1,
+                    "text": "hello",
+                    "embed_text": "hello",
+                    "text_hash": "h1",
+                    "payload": {},
+                }
+            ],
+        }
+
+    async def _fail_sync_trigger():
+        nonlocal sync_triggers
+        sync_triggers += 1
+        raise AssertionError("enqueue_project_summary_refresh must not call blocking trigger_worker() from chunker()")
+
+    def _count_bg_trigger():
+        nonlocal bg_triggers
+        bg_triggers += 1
+
+    async def _fail_get_summary(*_a, **_kw):
+        raise AssertionError("chunker() should not trigger an extra get_project_summary() SELECT")
+
+    monkeypatch.setattr(ingestion_mod, "SessionLocal", lambda: _FakeTxSess())
+    monkeypatch.setattr(ingestion_mod, "parse_and_chunk", _fake_parse)
+    monkeypatch.setattr(ingestion_mod, "embed_document", lambda _t: _async_val([0.1] * 768))
+    monkeypatch.setattr(ingestion_mod, "set_job_stage_and_check_cancel", lambda _j, _s: _async_val(False))
+    monkeypatch.setattr(ingestion_mod, "trigger_worker_background", _count_bg_trigger)
+    monkeypatch.setattr(project_summary_mod, "trigger_worker", _fail_sync_trigger)
+    monkeypatch.setattr(project_summary_mod, "get_project_summary", _fail_get_summary)
+
+    # Case 1: normal path -> zero blocking trigger_worker calls, exactly 1 background trigger, no extra summary SELECT
+    storage.clear_upload_byte_cache()
+    storage.stash_upload_bytes("p1/d-sp.md", b"# Spec\nhello")
+    await ingestion_mod.chunker({"job_id": "j1", "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d-sp"})
+    assert sync_triggers == 0
+    assert bg_triggers == 1
+
+    # Case 2: summary enqueue fails -> savepoint rolls back only summary, graph_sync still commits cleanly
+    committed_statements.clear()
+    _FakeTxSess.fail_summary = True
+    storage.stash_upload_bytes("p1/d-sp.md", b"# Spec\nhello")
+
+    # Ensure inline graph fallback is NOT triggered
+    orig_extract = ingestion_mod.extract_and_sync_document_graph
+
+    async def _spy_inline_graph(**kwargs):
+        nonlocal inline_graph_called
+        inline_graph_called = True
+        return await orig_extract(**kwargs)
+
+    # Keep __module__ == "src.kc.modules.graph.extractor" so chunker takes the queued path
+    _spy_inline_graph.__module__ = "src.kc.modules.graph.extractor"
+    monkeypatch.setattr(ingestion_mod, "extract_and_sync_document_graph", _spy_inline_graph)
+
+    await ingestion_mod.chunker({"job_id": "j2", "project_uuid": "p1", "user_uuid": "u1", "doc_uuid": "d-sp"})
+    assert inline_graph_called is False
+    assert any("INSERT INTO jobs" in s for s in committed_statements)

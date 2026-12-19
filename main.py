@@ -45,7 +45,7 @@ from src.kc.core.cache import (
 from src.kc.core.config import settings
 from src.kc.core.db import SessionLocal, engine, get_session
 from src.kc.core.llm import install_secret_redaction_filter, scrub_secrets
-from src.kc.core.models import allowed_models_for_set, close_shared_llm_http_clients
+from src.kc.core.models import allowed_models_for_set
 from src.kc.core.rate_limit import query_rate_limiter
 from src.kc.core.storage import download_file, upload_bytes, upload_file
 from src.kc.core.trigger import trigger_worker, trigger_worker_background
@@ -141,11 +141,7 @@ from src.kc.modules.chat.project_summary import (
     enqueue_project_summary_refresh,
     get_project_summary,
 )
-from src.kc.modules.chat.turns import (
-    canvas_turn_manager,
-    chat_turn_manager,
-    post_turn_tasks,
-)
+from src.kc.modules.chat.turns import canvas_turn_manager, chat_turn_manager
 from src.kc.modules.exports import (
     MEDIA_TYPES,
     ArtifactExportFormat,
@@ -261,10 +257,7 @@ from src.kc.modules.vault.schema import (
     VAULT_SCHEMA_VERSION,
     stage_progress,
 )
-from src.kc.modules.websearch.service import (
-    WebSearchRestrictedError,
-    close_shared_websearch_http_clients,
-)
+from src.kc.modules.websearch.service import WebSearchRestrictedError
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 install_secret_redaction_filter()
@@ -338,7 +331,6 @@ async def lifespan(app: FastAPI):
     yield
     await chat_turn_manager.shutdown()
     await canvas_turn_manager.shutdown()
-    await post_turn_tasks.shutdown()
     await detached_research_runner.shutdown()
     await artifact_task_registry.shutdown()
     await vault_task_registry.shutdown()
@@ -347,8 +339,6 @@ async def lifespan(app: FastAPI):
     await asyncio.gather(*tasks, return_exceptions=True)
     for lane, ev in registered_wakeups:
         unregister_lane_wakeup(lane, ev)
-    await close_shared_llm_http_clients()
-    await close_shared_websearch_http_clients()
     await close_checkpointer()
     await engine.dispose()
 
@@ -2429,14 +2419,10 @@ async def stream_conversation_message(
     use_detached_db = get_session not in app.dependency_overrides and hasattr(session, "execute")
     pre_human_uuid: str | None = None
     pre_ai_uuid: str | None = None
-    pre_window_state: dict[str, Any] | None = None
-    pre_source_scope: list[str] | None = None
-    pre_excluded_docs: list[str] | None = None
-    pre_docs_meta: dict[str, dict[str, Any]] | None = None
     if use_detached_db:
         try:
-            pre_window_state = await assert_conversation_within_window_limit(session, str(convo_uuid))
-            pre_source_scope, pre_excluded_docs, pre_docs_meta = await compute_source_scope(
+            await assert_conversation_within_window_limit(session, str(convo_uuid))
+            source_scope, _, _ = await compute_source_scope(
                 session,
                 project_uuid=str(project_uuid),
                 convo_uuid=str(convo_uuid),
@@ -2449,7 +2435,7 @@ async def stream_conversation_message(
                 user_query=body.query.strip(),
                 mode=body.mode,
                 model=(body.model or "").strip() or settings.chat_model,
-                source_scope=pre_source_scope,
+                source_scope=source_scope,
                 ai_status="streaming",
             )
             await session.commit()
@@ -2472,12 +2458,6 @@ async def stream_conversation_message(
 
     async def _on_trace(step: dict[str, Any]) -> None:
         chat_turn_manager.publish_trace(turn_id, step)
-
-    async def _on_token(delta: str) -> None:
-        chat_turn_manager.publish_token(turn_id, delta)
-
-    async def _on_token_reset() -> None:
-        chat_turn_manager.reset_tokens(turn_id)
 
     async def _run_turn() -> None:
         async def _execute_with_session(active_session: AsyncSession) -> None:
@@ -2509,19 +2489,10 @@ async def stream_conversation_message(
                     else None,
                     "attached_doc_names": body.attached_doc_names,
                     "on_trace": _on_trace,
-                    "on_token": _on_token,
-                    "on_token_reset": _on_token_reset,
-                    "defer_post_turn_work": use_detached_db,
                 }
                 if pre_human_uuid and pre_ai_uuid:
                     turn_kwargs["existing_human_message_uuid"] = pre_human_uuid
                     turn_kwargs["existing_ai_message_uuid"] = pre_ai_uuid
-                if pre_source_scope is not None and pre_excluded_docs is not None and pre_docs_meta is not None:
-                    turn_kwargs["precomputed_source_scope"] = pre_source_scope
-                    turn_kwargs["precomputed_excluded_docs"] = pre_excluded_docs
-                    turn_kwargs["precomputed_docs_meta"] = pre_docs_meta
-                if pre_window_state is not None:
-                    turn_kwargs["precomputed_window_state"] = pre_window_state
                 res = await run_agentic_turn(**turn_kwargs)
                 await active_session.commit()
                 chat_turn_manager.finish_done(turn_id, res)
@@ -5068,7 +5039,6 @@ async def stream_canvas_turn_route(
                     base_url=body.base_url,
                     search_limits_override=body.search_limits,
                     on_event=_on_event,
-                    defer_post_turn_work=use_detached_db,
                 )
             except asyncio.CancelledError:
                 canvas_turn_manager.finish_cancelled(turn_id)
