@@ -204,7 +204,6 @@ async def test_run_worker_wakes_immediately_on_notify_job_enqueued(monkeypatch: 
         if claimed_calls >= 2:
             woke_fast.set()
             stop.set()
-        return None
 
     monkeypatch.setattr(runner_mod, "setup_checkpointer", _fake_setup_cp)
     monkeypatch.setattr(runner_mod, "get_circuit_breaker_status", _fake_cb)

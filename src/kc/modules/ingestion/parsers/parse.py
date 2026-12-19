@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from typing import Any, Literal
 
 from sqlalchemy import text
@@ -69,8 +70,8 @@ async def emit_pg_job_notify(session: AsyncSession, job_type: str) -> None:
             text("SELECT pg_notify('kc_jobs', :lane)"),
             {"lane": lane_for_job_type(job_type)},
         )
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).debug("Postgres NOTIFY kc_jobs skipped: %s", exc)
 
 
 class JobCancelledError(RuntimeError):

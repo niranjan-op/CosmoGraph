@@ -25,7 +25,7 @@ from src.kc.modules.ingestion.parsers.local_formats import (
     parse_txt,
     parse_xlsx_doc,
 )
-from src.kc.modules.ingestion.parsers.models import ParsedDocument, PdfComplexityReport
+from src.kc.modules.ingestion.parsers.models import ParsedDocument
 from src.kc.modules.ingestion.parsers.pdf_cloud import (
     CloudParserError,
     parse_pdf_llamaparse,

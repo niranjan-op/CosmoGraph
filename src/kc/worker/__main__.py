@@ -66,8 +66,8 @@ async def _listen_for_job_notifications(stop: asyncio.Event) -> None:
             if conn is not None:
                 try:
                     await conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as close_exc:  # noqa: BLE001
+                    logger.debug("Ignoring LISTEN connection close error: %s", close_exc)
 
 
 async def main(daemon: bool = False):

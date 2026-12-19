@@ -13,6 +13,7 @@ def _run_job():
     AuthorizedSession(creds).post(f"https://run.googleapis.com/v2/{name}:run", json={}).raise_for_status()
 
 
+logger = logging.getLogger(__name__)
 _BACKGROUND_TRIGGER_TASKS: set[asyncio.Task[None]] = set()
 
 
@@ -23,7 +24,7 @@ async def trigger_worker():
     try:
         await asyncio.to_thread(_run_job)
     except Exception:
-        logging.exception("could not start Cloud Run Job")
+        logger.exception("could not start Cloud Run Job")
 
 
 def trigger_worker_background() -> asyncio.Task[None] | None:
