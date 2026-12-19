@@ -572,6 +572,7 @@ async def test_graph_sync_job_enriches_description_and_tolerates_describe_error(
 # --- Final Review Fix Pass: Important #2 (single trigger + savepoint isolation) ---
 
 from contextlib import asynccontextmanager
+
 from src.kc.modules.chat import project_summary as project_summary_mod
 
 
