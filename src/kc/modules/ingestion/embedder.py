@@ -17,6 +17,7 @@ from src.kc.core.config import settings
 
 EMBED_DIMS = 768
 EMBED_MAX_LENGTH = 512
+EMBED_MINIBATCH_SIZE = 16
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 _MODEL_LOCK = threading.Lock()
@@ -96,40 +97,51 @@ def preload_embedder(model_name: str | None = None) -> None:
     _download_onnx_assets(repo_id, onnx_filename)
 
 
+def warm_embedder(model_name: str | None = None) -> None:
+    """Eagerly load tokenizer and ONNX InferenceSession into memory at ingest worker startup."""
+    _get_local_embedder(model_name or settings.embed_model)
+
+
 def _encode_texts_sync(texts: list[str], model_name: str) -> list[list[float]]:
     if not texts:
         return []
 
     tokenizer, session, input_names = _get_local_embedder(model_name)
+    indexed = sorted(range(len(texts)), key=lambda i: len(texts[i])) if len(texts) > 1 else [0]
+    results: list[list[float] | None] = [None] * len(texts)
+
     with _INFER_LOCK:
-        encodings = tokenizer.encode_batch(texts)
-        input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
-        attention_mask = np.asarray([enc.attention_mask for enc in encodings], dtype=np.int64)
+        for start in range(0, len(indexed), EMBED_MINIBATCH_SIZE):
+            batch_idx = indexed[start : start + EMBED_MINIBATCH_SIZE]
+            batch_texts = [texts[i] for i in batch_idx]
+            encodings = tokenizer.encode_batch(batch_texts)
+            input_ids = np.asarray([enc.ids for enc in encodings], dtype=np.int64)
+            attention_mask = np.asarray([enc.attention_mask for enc in encodings], dtype=np.int64)
 
-        feed: dict[str, np.ndarray] = {}
-        if "input_ids" in input_names:
-            feed["input_ids"] = input_ids
-        if "attention_mask" in input_names:
-            feed["attention_mask"] = attention_mask
-        if "token_type_ids" in input_names:
-            feed["token_type_ids"] = np.asarray([enc.type_ids for enc in encodings], dtype=np.int64)
+            feed: dict[str, np.ndarray] = {}
+            if "input_ids" in input_names:
+                feed["input_ids"] = input_ids
+            if "attention_mask" in input_names:
+                feed["attention_mask"] = attention_mask
+            if "token_type_ids" in input_names:
+                feed["token_type_ids"] = np.asarray([enc.type_ids for enc in encodings], dtype=np.int64)
 
-        outputs = session.run(None, feed)
-        token_embeddings = np.asarray(outputs[0], dtype=np.float32)
+            outputs = session.run(None, feed)
+            token_embeddings = np.asarray(outputs[0], dtype=np.float32)
 
-    # BGE models use CLS pooling (first token of last_hidden_state) + L2 normalization.
-    if token_embeddings.ndim == 3:
-        pooled = token_embeddings[:, 0, :]
-    else:
-        pooled = token_embeddings
+            # BGE models use CLS pooling (first token of last_hidden_state) + L2 normalization.
+            pooled = token_embeddings[:, 0, :] if token_embeddings.ndim == 3 else token_embeddings
 
-    if pooled.shape[-1] != EMBED_DIMS:
-        raise ValueError(
-            f"Embedding model {model_name!r} returned {pooled.shape[-1]} dims, expected EMBED_DIMS={EMBED_DIMS}"
-        )
-    norms = np.linalg.norm(pooled, axis=1, keepdims=True)
-    normalized = pooled / np.maximum(norms, 1e-12)
-    return normalized.tolist()
+            if pooled.shape[-1] != EMBED_DIMS:
+                raise ValueError(
+                    f"Embedding model {model_name!r} returned {pooled.shape[-1]} dims, expected EMBED_DIMS={EMBED_DIMS}"
+                )
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            normalized = (pooled / np.maximum(norms, 1e-12)).tolist()
+            for orig_i, vec in zip(batch_idx, normalized, strict=True):
+                results[orig_i] = vec
+
+    return [v for v in results if v is not None]
 
 
 async def embed_documents(texts: list[str]) -> list[list[float]]:

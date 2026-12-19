@@ -126,8 +126,13 @@ def _filter_non_decorative_pdf_images(
     return out
 
 
-def inspect_pdf_complexity(data: bytes) -> PdfComplexityReport:
-    """Fast local PDF pre-flight to decide Smart Skip (0 credits) vs. cloud/vision cascade."""
+def inspect_and_maybe_parse_simple_pdf(
+    data: bytes,
+    filename: str,
+    *,
+    allow_smart_skip: bool = True,
+) -> tuple[PdfComplexityReport, ParsedDocument | None]:
+    """Single-pass PDF pre-flight; immediately builds ParsedDocument on Smart Skip without re-opening pdfplumber."""
     import pdfplumber
 
     page_count = count_pdf_pages(data)
@@ -211,35 +216,63 @@ def inspect_pdf_complexity(data: bytes) -> PdfComplexityReport:
                 if _is_multi_column_page(words, page_w):
                     multi_column_pages.append(page_no)
 
-    meaningful_imgs = _filter_non_decorative_pdf_images(raw_page_images, page_count)
-    raster_image_pages = sorted(meaningful_imgs.keys())
+        meaningful_imgs = _filter_non_decorative_pdf_images(raw_page_images, page_count)
+        raster_image_pages = sorted(meaningful_imgs.keys())
 
-    # If the entire PDF has almost no extractable text at all, treat page 1+ as scanned
-    if sum(page_char_counts) < SCANNED_PAGE_MAX_CHARS and not scanned_pages and any(page_has_visuals):
-        scanned_pages = [i + 1 for i, has_v in enumerate(page_has_visuals) if has_v]
+        # If the entire PDF has almost no extractable text at all, treat page 1+ as scanned
+        if sum(page_char_counts) < SCANNED_PAGE_MAX_CHARS and not scanned_pages and any(page_has_visuals):
+            scanned_pages = [i + 1 for i, has_v in enumerate(page_has_visuals) if has_v]
 
-    reasons: list[str] = []
-    if scanned_pages:
-        reasons.append(f"scanned_or_low_text_pages={scanned_pages[:5]}")
-    if raster_image_pages:
-        reasons.append(f"embedded_image_pages={raster_image_pages[:5]}")
-    if diagram_pages:
-        reasons.append(f"vector_diagram_pages={diagram_pages[:5]}")
-    if table_pages:
-        reasons.append(f"table_pages={table_pages[:5]}")
-    if multi_column_pages:
-        reasons.append(f"multi_column_pages={multi_column_pages[:5]}")
+        reasons: list[str] = []
+        if scanned_pages:
+            reasons.append(f"scanned_or_low_text_pages={scanned_pages[:5]}")
+        if raster_image_pages:
+            reasons.append(f"embedded_image_pages={raster_image_pages[:5]}")
+        if diagram_pages:
+            reasons.append(f"vector_diagram_pages={diagram_pages[:5]}")
+        if table_pages:
+            reasons.append(f"table_pages={table_pages[:5]}")
+        if multi_column_pages:
+            reasons.append(f"multi_column_pages={multi_column_pages[:5]}")
 
-    return PdfComplexityReport(
-        page_count=max(1, page_count),
-        is_simple_text_only=len(reasons) == 0,
-        reasons=reasons,
-        scanned_pages=scanned_pages,
-        diagram_pages=diagram_pages,
-        raster_image_pages=raster_image_pages,
-        table_pages=table_pages,
-        multi_column_pages=multi_column_pages,
-    )
+        report = PdfComplexityReport(
+            page_count=max(1, page_count),
+            is_simple_text_only=len(reasons) == 0,
+            reasons=reasons,
+            scanned_pages=scanned_pages,
+            diagram_pages=diagram_pages,
+            raster_image_pages=raster_image_pages,
+            table_pages=table_pages,
+            multi_column_pages=multi_column_pages,
+        )
+
+        parsed_doc: ParsedDocument | None = None
+        if allow_smart_skip and report.is_simple_text_only:
+            median_font = _compute_median_font_size(pdf)
+            pages = [
+                ParsedPage(
+                    page_no=page_no,
+                    markdown=_page_lines_with_headings(page, median_font, []),
+                    tables=[],
+                    figures=[],
+                )
+                for page_no, page in enumerate(pdf.pages, start=1)
+            ]
+            parsed_doc = ParsedDocument(
+                filename=filename,
+                page_count=max(1, len(pages), report.page_count),
+                pages=pages or [ParsedPage(page_no=1, markdown="")],
+                doc_kind="other",
+                parser_tier="local_smart_skip",
+            )
+
+        return report, parsed_doc
+
+
+def inspect_pdf_complexity(data: bytes) -> PdfComplexityReport:
+    """Fast local PDF pre-flight to decide Smart Skip (0 credits) vs. cloud/vision cascade."""
+    report, _ = inspect_and_maybe_parse_simple_pdf(data, "", allow_smart_skip=False)
+    return report
 
 
 def _compute_median_font_size(pdf: Any) -> float:

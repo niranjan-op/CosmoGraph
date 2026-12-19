@@ -248,3 +248,92 @@ def test_is_transaction_pooler_detection() -> None:
     assert not worker_main._is_transaction_pooler(
         "postgresql+psycopg://kc_app:pw@/appdb?host=/cloudsql/proj:us-central1:kc-pg"
     )
+
+
+# --- Task 3: Single-pass Smart-Skip PDF and warm length-sorted ONNX embedder ---
+
+import numpy as np
+from fpdf import FPDF
+
+from src.kc.modules.ingestion import embedder as embedder_mod
+from src.kc.modules.ingestion.parsers import pdf_local
+
+
+def _make_simple_pdf_bytes() -> bytes:
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 18)
+    pdf.cell(0, 12, "Architecture Overview", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 11)
+    pdf.multi_cell(0, 6, "Knowledge Cartographer indexes documents into chunks for hybrid retrieval.")
+    return bytes(pdf.output())
+
+
+def test_single_pass_smart_skip_opens_pdfplumber_once_and_matches_two_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pdfplumber
+
+    pdf_bytes = _make_simple_pdf_bytes()
+    expected_report = pdf_local.inspect_pdf_complexity(pdf_bytes)
+    assert expected_report.is_simple_text_only is True
+    expected_doc = pdf_local.parse_pdf_local(
+        pdf_bytes,
+        "simple.pdf",
+        complexity=expected_report,
+        include_vision_crops=False,
+        parser_tier="local_smart_skip",
+    )
+
+    open_count = 0
+    real_open = pdfplumber.open
+
+    def _counting_open(*args, **kwargs):
+        nonlocal open_count
+        open_count += 1
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(pdfplumber, "open", _counting_open)
+    report, parsed = pdf_local.inspect_and_maybe_parse_simple_pdf(pdf_bytes, "simple.pdf")
+
+    assert open_count == 1
+    assert report.is_simple_text_only is True
+    assert parsed is not None
+    assert parsed.parser_tier == "local_smart_skip"
+    assert [p.markdown for p in parsed.pages] == [p.markdown for p in expected_doc.pages]
+
+
+def test_embedder_length_sorted_minibatching_preserves_order_and_splits_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    batch_sizes: list[int] = []
+
+    class _FakeEncoding:
+        def __init__(self, text: str) -> None:
+            val = sum(ord(c) for c in text) % 1000
+            self.ids = [val, len(text)]
+            self.attention_mask = [1, 1]
+            self.type_ids = [0, 0]
+
+    class _FakeTokenizer:
+        def encode_batch(self, batch: list[str]):
+            batch_sizes.append(len(batch))
+            return [_FakeEncoding(t) for t in batch]
+
+    class _FakeSession:
+        def run(self, _outputs, feed):
+            ids = feed["input_ids"]
+            out = np.zeros((ids.shape[0], 1, embedder_mod.EMBED_DIMS), dtype=np.float32)
+            for i in range(ids.shape[0]):
+                out[i, 0, 0] = float(ids[i, 0]) + 1.0
+                out[i, 0, 1] = float(ids[i, 1]) + 1.0
+            return [out]
+
+    monkeypatch.setattr(
+        embedder_mod,
+        "_get_local_embedder",
+        lambda _m: (_FakeTokenizer(), _FakeSession(), {"input_ids", "attention_mask"}),
+    )
+
+    texts = ["long " * 40, "a", "medium text here", "bb", *([f"chunk-{i}" for i in range(18)])]
+    vecs = embedder_mod._encode_texts_sync(texts, "BAAI/bge-base-en-v1.5")
+
+    assert len(vecs) == len(texts)
+    assert batch_sizes == [16, 6]
+    assert vecs[0][1] > vecs[1][1]

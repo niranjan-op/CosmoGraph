@@ -205,7 +205,7 @@ async def parse_pdf_llamaparse(
 
         # 2. Poll until completion
         deadline = time.monotonic() + poll_timeout_s
-        poll_delay = 1.0
+        poll_delay = 0.5
         while True:
             try:
                 status_resp = await http.get(f"/api/v2/parse/{job_id}", headers=headers)
@@ -230,7 +230,7 @@ async def parse_pdf_llamaparse(
                 raise CloudParserError("llamaparse", f"job {job_id} timed out after {poll_timeout_s:.0f}s")
 
             await asyncio.sleep(poll_delay)
-            poll_delay = min(3.0, poll_delay + 0.5)
+            poll_delay = min(2.5, poll_delay + 0.5)
 
         # 3. Retrieve normalized markdown + structured items
         try:

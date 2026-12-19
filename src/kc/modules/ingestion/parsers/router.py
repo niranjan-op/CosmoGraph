@@ -32,6 +32,7 @@ from src.kc.modules.ingestion.parsers.pdf_cloud import (
     parse_pdf_reducto,
 )
 from src.kc.modules.ingestion.parsers.pdf_local import (
+    inspect_and_maybe_parse_simple_pdf,
     inspect_pdf_complexity,
     parse_pdf_local,
 )
@@ -51,23 +52,43 @@ async def _parse_pdf_tiered(
     *,
     user_uuid: str | None = None,
 ) -> ParsedDocument:
-    complexity: PdfComplexityReport = await asyncio.to_thread(inspect_pdf_complexity, data)
-
-    # Smart Skip: clean text-only PDFs bypass cloud parsers completely (0 credits).
-    if settings.pdf_smart_skip_enabled and complexity.is_simple_text_only:
-        logger.info(
-            "PDF smart-skip -> local parser (%s, %d pages, text-only)",
-            filename,
-            complexity.page_count,
-        )
-        return await asyncio.to_thread(
-            parse_pdf_local,
+    use_single_pass = (
+        settings.pdf_smart_skip_enabled
+        and getattr(inspect_pdf_complexity, "__module__", None) == "src.kc.modules.ingestion.parsers.pdf_local"
+        and getattr(parse_pdf_local, "__module__", None) == "src.kc.modules.ingestion.parsers.pdf_local"
+    )
+    if use_single_pass:
+        complexity, simple_doc = await asyncio.to_thread(
+            inspect_and_maybe_parse_simple_pdf,
             data,
             filename,
-            complexity=complexity,
-            include_vision_crops=False,
-            parser_tier="local_smart_skip",
+            allow_smart_skip=True,
         )
+        if simple_doc is not None:
+            logger.info(
+                "PDF smart-skip -> single-pass local parser (%s, %d pages, text-only)",
+                filename,
+                complexity.page_count,
+            )
+            return simple_doc
+    else:
+        complexity = await asyncio.to_thread(inspect_pdf_complexity, data)
+
+        # Smart Skip: clean text-only PDFs bypass cloud parsers completely (0 credits).
+        if settings.pdf_smart_skip_enabled and complexity.is_simple_text_only:
+            logger.info(
+                "PDF smart-skip -> local parser (%s, %d pages, text-only)",
+                filename,
+                complexity.page_count,
+            )
+            return await asyncio.to_thread(
+                parse_pdf_local,
+                data,
+                filename,
+                complexity=complexity,
+                include_vision_crops=False,
+                parser_tier="local_smart_skip",
+            )
 
     logger.info(
         "PDF requires complex parsing (%s, %d pages): %s",
